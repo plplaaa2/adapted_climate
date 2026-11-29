@@ -2360,6 +2360,26 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             decision = self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now)
             self.assertEqual(decision.state, "HEATING")
             self.assertEqual(self.runtime.hybrid_control_support["reason"], "BELOW_TARGET")
+        # Verify the shortfall extension remains reserved while residual control can recover half; related: runtime.py.
+        self.runtime._clear_runtime_off_schedule()
+        with patch.object(model, "shortfall_minimum", return_value=42), patch.object(
+            self.runtime, "_hybrid_peak", return_value=(forecast, 4)
+        ):
+            heating = Decision(True, "HEATING")
+            self.assertEqual(self.runtime._apply_curve_prediction(heating, now).state, "HEATING")
+            plan = self.runtime.runtime_off_plan
+            self.assertEqual(plan["planned_minutes"], 42)
+            base = plan["runtime_shutdown_limits"]["model_minutes"]
+            midpoint = (base + 42) / 2
+            eligible = self.runtime.actuator.changed_at + midpoint * 60
+            self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible - 1).state, "HEATING")
+            self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible + 1).state, "PREDICTIVE_OFF")
+            self.assertEqual(self.runtime.hybrid_control_support["action"], "early_off")
+            self.assertEqual(self.runtime.runtime_off_plan["planned_minutes"], 42)
+            with patch.object(self.runtime, "_hybrid_peak", return_value=(None, 0)):
+                self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible + 1).state, "HEATING")
+                cutoff = self.runtime.actuator.changed_at + 42 * 60
+                self.assertEqual(self.runtime._apply_curve_prediction(heating, cutoff).state, "PREDICTIVE_OFF")
         self.runtime.last_off_prediction = {"off_at": wall, "predictions": {"curve": forecast["predicted_peak"]},
                                             "off_model": "hybrid", "peak_forecast": forecast,
                                             "off_control": control,
