@@ -22,6 +22,19 @@ function afhOffControlText(control, english) {
     : english ? "Residual prediction withheld" : "잔열 예측 보류";
   return [actions[control.action], comparable, reason].filter(Boolean);
 }
+// Show what set the reserved runtime; related: runtime.py and storage.py.
+function afhRuntimePlanEvidence(control, english) {
+  const limits = control.reserved_runtime_shutdown_limits ?? control.runtime_shutdown_limits;
+  if (!Number.isFinite(limits?.model_minutes) || !Number.isFinite(control.planned_minutes)) return null;
+  const reasons = english
+    ? {model:"model estimate",shortfall:"target shortfall adjustment",configured_minimum:"configured minimum runtime",average_floor:"average runtime floor",measured_support:"measured runtime floor",long_term_bracket:"long-term runtime floor"}
+    : {model:"모델 계산값 적용",shortfall:"목표 미달 보정 적용",configured_minimum:"설정 최소 가동시간 적용",average_floor:"평균 가동시간 하한 적용",measured_support:"실측 가동시간 하한 적용",long_term_bracket:"장기 학습 가동시간 하한 적용"};
+  const reason = Object.hasOwn(reasons, limits.planned_by) ? reasons[limits.planned_by] : null;
+  if (!reason) return null;
+  const model = limits.model_minutes.toFixed(1), planned = control.planned_minutes.toFixed(1);
+  return english ? `Model estimate ${model} min → ${reason} → planned stop ${planned} min`
+    : `모델 계산 ${model}분 → ${reason} → 정지 계획 ${planned}분`;
+}
 // Format the same live ON evidence on both tabs; related: runtime.py, climate.py.
 function afhStartPredictionText(start, unit) {
   if (!start) return "확인 불가";
@@ -935,7 +948,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const lastControl = !unavailable ? off.off_control : null;
     const english = /^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
     if (lastControl) {
-      if (numeric(lastControl.planned_minutes)) {
+      const planEvidence = afhRuntimePlanEvidence(lastControl, english);
+      if (planEvidence) {
+        lastDetails.push(planEvidence);
+      } else if (numeric(lastControl.planned_minutes)) {
         const initial = lastControl.planned_minutes.toFixed(1);
         lastDetails.push(english ? `Initial runtime: ${initial} min` : `초기 가동 계획 ${initial}분`);
       }
@@ -1324,7 +1340,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const control = comparison?.off_control;
       if (control) {
         const metadata = [["정지 판단",afhOffControlText(control, english).join(" · ")]];
-        if (numeric(control.planned_minutes)) {
+        const planEvidence = afhRuntimePlanEvidence(control, english);
+        if (planEvidence) {
+          metadata.push([english ? "Runtime plan basis" : "정지 계획 근거", planEvidence]);
+        } else if (numeric(control.planned_minutes)) {
           const minutes = control.planned_minutes.toFixed(1);
           metadata.push(["초기 OFF 계획",english ? `${minutes} min` : `${minutes}분`]);
         }
