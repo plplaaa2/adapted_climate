@@ -1564,14 +1564,25 @@ class HeatingRuntime:
             "forecast_available": forecast is not None,
         }
         self.hybrid_control_support = control
+        # Let residual forecasts recover half of the shortfall extension; related: curve_learning.py and test_runtime.py.
+        live = self.off_prediction or {}
+        early_minimum = max(live.get("runtime_control_minimum") or 0, live.get("shortfall_minimum") or 0)
+        reserved_limits = plan.get("runtime_shutdown_limits", {}) if plan else {}
+        if reserved_limits.get("planned_by") == "shortfall":
+            bracket = reserved_limits["long_term_bracket_minimum"]
+            learned = reserved_limits["minimum"] if bracket is None else reserved_limits["average_floor"]
+            base = max(reserved_limits["model_minutes"], reserved_limits["configured_minimum"],
+                       learned or 0, bracket or 0)
+            early_minimum = (base + planned_minutes) / 2
+            live_limits = live.get("runtime_shutdown_limits") or {}
+            live_bracket = live_limits.get("long_term_bracket_minimum")
+            live_learned = live_limits.get("minimum") if live_bracket is None else live_limits.get("average_floor")
+            early_minimum = max(early_minimum, live_learned or 0, live_bracket or 0)
         if forecast is None:
             control["reason"] = "INSUFFICIENT_HYBRID_EVIDENCE"
         elif plan is None:
             control["reason"] = "NO_RUNTIME_PLAN"
-        elif not at_cutoff and (minimum_on or (now - self.actuator.changed_at) / 60 < max(
-            (self.off_prediction or {}).get("runtime_control_minimum") or 0,
-            (self.off_prediction or {}).get("shortfall_minimum") or 0,
-        )):
+        elif not at_cutoff and (minimum_on or (now - self.actuator.changed_at) / 60 < early_minimum):
             control["reason"] = "BELOW_MEASURED_RUNTIME"
         elif not at_cutoff and forecast["predicted_peak"] < target:
             control["reason"] = "BELOW_TARGET"
