@@ -1120,6 +1120,12 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                         "learning": {"applied": accepted, "before": before, "after": after,
                                      "promoted": any(count > old_promotions.get(key, 0)
                                                      for key, count in new_promotions.items())}}
+            # Solar-rise windows end before a physical Peak; do not label them as Peak-confirmed.
+            # Related: curve_learning.py SolarGainObservation and frontend/panel.js.
+            if result.curve_type == "SOLAR_GAIN":
+                evidence.pop("peak_confirmation", None)
+                if result.solar_observation is not None:
+                    evidence["solar_observation"] = result.solar_observation
             # Expose the recorded OFF threshold inputs to frontend/panel.js; related: curve_learning.py.
             if result.off_setpoint is not None:
                 evidence["off_setpoint"] = result.off_setpoint

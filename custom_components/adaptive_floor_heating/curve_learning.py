@@ -16,7 +16,9 @@ from .peak_prediction import HEATING_OUTDOOR_GROUPS, heating_outdoor_bucket
 BUCKET_SECONDS = 300.0
 MIN_RUNTIME_SAMPLES = 3
 SOLAR_START_DELAY_SECONDS = 3600
-SOLAR_PEAK_WAIT_SECONDS = 3600
+SOLAR_RISE_MINIMUM_C = 0.1
+SOLAR_RISE_MINIMUM_SPAN_SECONDS = 10 * 60
+SOLAR_RISE_WINDOW_SECONDS = 3600
 # Integrate a fully covered ON interval; related: runtime.py, peak_migration.py.
 def heating_outdoor_mean(reports, start: float, end: float) -> float | None:
     covered = start
@@ -228,6 +230,7 @@ class CurveResult:
     outdoor_mean: float | None = None
     outdoor_end: float | None = None
     solar_samples: list | None = None
+    solar_observation: dict | None = None
     off_setpoint: float | None = None
     off_stop_tolerance: float | None = None
     heating_learning_checks: tuple[dict, ...] = ()
@@ -278,51 +281,88 @@ def heating_outcome(result: CurveResult) -> tuple[str | None, float | None]:
     return "partial", None
 
 
-# Collect one continuously covered morning; related: history.py, runtime.py, curve_storage.py.
-# Delay solar peak confirmation without changing heating peak tracking.
-# Related: runtime.py, history.py, curve_storage.py.
+# Collect one continuously covered early-rise window; related: runtime.py, curve_storage.py.
+# Preserve weather and recent heating context for Issue #31; related: runtime.py, curve_api.py.
 @dataclass
 class SolarGainObservation:
     sunrise_at: float
     samples: list = field(default_factory=list)
-    tracker: PeakTracker | None = None
-    peak_confirmation: tuple[int, float, float] | None = None
+    minimum_temperature: float | None = None
+    minimum_at: float | None = None
+    rise_candidate_at: float | None = None
+    rise_candidate_temperature: float | None = None
+    rise_started_at: float | None = None
+    rise_detected_at: float | None = None
+    rise_detected_temperature: float | None = None
+    window_ended_at: float | None = None
 
     @property
     def starts_at(self) -> float:
         return self.sunrise_at + SOLAR_START_DELAY_SECONDS
 
-    def sample(self, now, temperature, elevation, sunny):
-        if self.tracker is None:
-            self.tracker = PeakTracker(self.starts_at, now, temperature, temperature)
-        self.samples.append({"at": now, "temperature": temperature, "elevation": elevation, "sunny": sunny})
-        tracker = self.tracker
-        if tracker.report(temperature, now) and tracker.confirmation_extra_drop is not None:
-            self.peak_confirmation = (
-                tracker.decline_reports,
-                tracker.peak_temperature - temperature,
-                tracker.confirmation_extra_drop,
-            )
-        elif not tracker.decline_reports:
-            self.peak_confirmation = None
-        return self.peak_confirmation is not None and now - tracker.peak_at >= SOLAR_PEAK_WAIT_SECONDS
+    def sample(self, now, temperature, elevation, sunny, *, outdoor_temperature=None,
+               heater_off_at=None, heater_peak_at=None, heater_peak_temperature=None):
+        if self.window_ended_at is not None:
+            return True
+        sample = {
+            "at": now, "temperature": temperature, "elevation": elevation, "sunny": sunny,
+            "outdoor_temperature": outdoor_temperature, "heater_off_at": heater_off_at,
+            "heater_peak_at": heater_peak_at, "heater_peak_temperature": heater_peak_temperature,
+        }
+        self.samples.append(sample)
+        if self.rise_started_at is None:
+            if self.minimum_temperature is None or temperature < self.minimum_temperature:
+                self.minimum_temperature, self.minimum_at = temperature, now
+                self.rise_candidate_at = self.rise_candidate_temperature = None
+            elif temperature > self.minimum_temperature:
+                if self.rise_candidate_at is None:
+                    self.rise_candidate_at = now
+                    self.rise_candidate_temperature = temperature
+                if (now - self.starts_at >= SOLAR_RISE_MINIMUM_SPAN_SECONDS
+                        and temperature - self.minimum_temperature >= SOLAR_RISE_MINIMUM_C):
+                    self.rise_started_at = self.rise_candidate_at
+                    self.rise_detected_at = now
+                    self.rise_detected_temperature = temperature
+            else:
+                self.rise_candidate_at = self.rise_candidate_temperature = None
+        if (self.rise_started_at is not None
+                and now - self.rise_started_at >= SOLAR_RISE_WINDOW_SECONDS):
+            self.window_ended_at = now
+            return True
+        return False
 
     def result(self, now, mode, preset):
-        tracker = self.tracker
-        reports, drop, extra_drop = self.peak_confirmation
+        rise_start_at = self.rise_started_at
+        baseline = self.minimum_temperature
+        ended_at = self.window_ended_at if self.window_ended_at is not None else now
+        rise_samples = [sample for sample in self.samples if sample["at"] >= rise_start_at]
         buckets = {
             index: right["temperature"] - left["temperature"]
-            for index, (left, right) in enumerate(zip(self.samples, self.samples[1:]))
-            if right["at"] <= tracker.peak_at
+            for index, (left, right) in enumerate(zip(rise_samples, rise_samples[1:]))
+            if right["at"] <= ended_at
+        }
+        # Keep the observed window end separate from an unconfirmed natural peak.
+        observation = {
+            "sunrise_at": self.sunrise_at,
+            "rise_baseline_at": self.minimum_at,
+            "rise_started_at": rise_start_at,
+            "rise_detected_at": self.rise_detected_at,
+            "rise_baseline_temperature": baseline,
+            "rise_started_temperature": next(
+                sample["temperature"] for sample in rise_samples if sample["at"] == rise_start_at
+            ),
+            "rise_detected_temperature": self.rise_detected_temperature,
+            "window_ended_at": ended_at,
+            "window_end_temperature": rise_samples[-1]["temperature"],
+            "window_seconds": SOLAR_RISE_WINDOW_SECONDS,
         }
         return CurveResult(
-            f"solar-{int(self.sunrise_at)}", "SOLAR_GAIN", "SUNRISE", "NOT_APPLICABLE",
-            "PEAK_CONFIRMED", mode, self.starts_at, None, tracker.peak_at, now,
-            buckets, None, None, preset, start_temperature=self.samples[0]["temperature"],
-            peak_temperature=tracker.peak_temperature, solar_samples=self.samples,
-            peak_confirmation_reports=reports,
-            peak_confirmation_drop=drop,
-            peak_confirmation_extra_drop=extra_drop,
+            f"solar-{int(self.sunrise_at)}", "SOLAR_GAIN", "RISE_DETECTED", "NOT_APPLICABLE",
+            "RISE_WINDOW_COMPLETE", mode, rise_start_at, None, None, ended_at,
+            buckets, None, None, preset,
+            start_temperature=next(sample["temperature"] for sample in rise_samples
+                                   if sample["at"] == rise_start_at),
+            solar_samples=self.samples, solar_observation=observation,
         )
 
 
