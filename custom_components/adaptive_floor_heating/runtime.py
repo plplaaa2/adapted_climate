@@ -940,11 +940,15 @@ class HeatingRuntime:
 
         observation = self._solar_observation
         pending_peak = self.curve_tracker.cycle
+        no_rise_limit_expired = (
+            (observation is None or observation.rise_started_at is None)
+            and wall_now - starts_at >= self.peak_observation_seconds
+        )
         if (self.actuator.observed is not False or self._aggregate_heater_state() is not False
                 or self.actuator.pending is not None or self._learning_outage_deadline is not None
                 or self.preset == "away"
                 or (pending_peak is not None and pending_peak.peak_at is None)
-                or wall_now - starts_at >= self.peak_observation_seconds):
+                or no_rise_limit_expired):
             self._solar_finished = sunrise
             self._solar_observation = None
             return None
@@ -964,7 +968,21 @@ class HeatingRuntime:
         weather = self._sensor_samples.get(self.sunrise_weather_entity)
         sunny = (int(weather.state == "sunny") if weather is not None
                  and weather.state not in ("unknown", "unavailable") else None)
-        if observation.sample(wall_now, temperature, elevation, sunny):
+        outdoor_temperature = self._optional_temperature(self.outdoor_sensor, now)
+        # Pair each solar sample with weather and recent heater evidence for Issue #31 analysis.
+        # Related: curve_learning.py SolarGainObservation, curve_storage.py, frontend/panel.js.
+        heat_cycle = self.curve_tracker.cycle
+        if heat_cycle is None and self.curve_tracker._cooling_tail is not None:
+            heat_cycle = self.curve_tracker._cooling_tail.cycle
+        heater_off_at = (heat_cycle.off_at if heat_cycle is not None and heat_cycle.off_at is not None
+                         else self.curve_tracker.last_off_at)
+        heater_peak_at = heat_cycle.peak_at if heat_cycle is not None else None
+        heater_peak_temperature = heat_cycle.peak_temperature if heat_cycle is not None else None
+        if observation.sample(
+            wall_now, temperature, elevation, sunny, outdoor_temperature=outdoor_temperature,
+            heater_off_at=heater_off_at, heater_peak_at=heater_peak_at,
+            heater_peak_temperature=heater_peak_temperature,
+        ):
             self._solar_finished = sunrise
             self._solar_observation = None
             result = observation.result(wall_now, self.controller.mode, self.preset)

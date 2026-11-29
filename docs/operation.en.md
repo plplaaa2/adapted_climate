@@ -74,7 +74,7 @@ The schedule follows Home Assistant local time and can cross midnight. Equal sta
 
 Sunrise saving calculates its predictive stop runtime floor from dedicated samples. While those samples are limited, it scales the regular heating average to the temperature rise needed for Sunrise saving. The configured minimum ON time applies to both modes.
 
-The **Solar gain** curve starts observing 60 minutes after Home Assistant's sunrise time. It records indoor temperature, solar elevation, and sunny conditions every five minutes while the heater is off. The peak is confirmed once at least 60 minutes have passed since the last peak reading and the temperature meets the decline criteria. A repeat reading at that maximum or a higher reading restarts the 60-minute wait. If the heater turns on, that observation ends.
+The **Solar gain** curve starts observing 60 minutes after Home Assistant's sunrise time. While the heater is off, it records indoor and outdoor temperatures, solar elevation, sunny conditions, and recent heater OFF and Peak context every five minutes. A rise is confirmed once a reading is at least 0.1°C above the lowest reading and ten minutes have elapsed. The first rising reading anchors the one-hour temperature window; collection does not wait for a physical Peak or decline. If no rise is detected, the configured observation limit ends the attempt. Once a rise is detected, the full hour is collected even if that extends beyond the no-rise limit. Heater activity or a sampling gap also ends it. These samples support Issue #31's analysis of solar rise amount and onset by outdoor temperature and weather, while retaining heater history to separate sunlight from residual heat.
 
 ## Learning readiness
 
