@@ -47,6 +47,8 @@ MAX_HYBRID_INTERPOLATION_MINUTES = 10
 MAX_RUNTIME_SUMMARY_RISE = 20.0
 OUTDOOR_GROUPS = ("WARM", "NORMAL", "COLD", "VERY_COLD")
 RUNTIME_SAMPLE_QUALITY = ("ACCEPTED", "INSUFFICIENT_BUCKETS", "CURVE_DEVIATION")
+STOP_TARGET_TOLERANCE = 0.1
+SHORTFALL_RELIEF_MINUTES = 2.0
 DEVIATION_BUCKET_DELTA = 0.35
 DEVIATION_TOTAL_MIN = 0.8
 DEVIATION_TOTAL_PER_BUCKET = 0.12
@@ -235,6 +237,33 @@ class CurveResult:
     heating_learning_checks: tuple[dict, ...] = ()
 
 
+# Measure confirmed stop performance separately from forecast accuracy; related: curve_storage.py, panel.js.
+def stop_target_error(target: float | None, peak: float | None) -> float | None:
+    if any(type(value) not in (int, float) or not isfinite(value) for value in (target, peak)):
+        return None
+    return peak - target
+
+
+def stop_target_outcome(error: float | None) -> str | None:
+    if error is None:
+        return None
+    # Treat float32 representations of an exact 0.1 C sensor step as on the boundary.
+    if abs(error) <= STOP_TARGET_TOLERANCE + 1e-5:
+        return "within"
+    return "overshoot" if error > 0 else "undershoot"
+
+
+@dataclass(frozen=True)
+class StopTargetSample:
+    off_at: str
+    ended: float
+    start: float
+    target: float
+    outdoor: float | None
+    error: float
+    shortfall_extended: bool
+
+
 # Grade confirmed outcomes separately from incomplete observations; related: curve_storage.py, runtime.py.
 def heating_outcome(result: CurveResult) -> tuple[str | None, float | None]:
     target = result.target_peak_temperature
@@ -327,6 +356,7 @@ class CurveStandards:
         self.runtime_average_samples: list[float] = []
         self.runtime_accepted_cycles = 0
         self.shortfall_samples: list[tuple[float, float, float, float | None, float]] = []
+        self.stop_target_samples: list[StopTargetSample] = []
         # Completed normal-cycle additive features; related: peak_prediction.py, curve_storage.py.
         self.peak_samples: list[dict] = []
         # Keep measured weather with the runtime sample; related: curve_storage.py and runtime.py.
@@ -449,6 +479,7 @@ class CurveStandards:
         self.peak_samples = [row for row in self.peak_samples if row["completed"] >= cutoff]
         self.runtime_samples = [row for row in self.runtime_samples if row[3] is None or row[3] >= cutoff]
         self.shortfall_samples = [row for row in self.shortfall_samples if row[4] >= cutoff]
+        self.stop_target_samples = [row for row in self.stop_target_samples if row.ended >= cutoff]
         self._prune_runtime_weights()
 
     def load_runtime_samples(self, samples: list[tuple[float, ...]]) -> None:
@@ -626,13 +657,30 @@ class CurveStandards:
                 "average_floor": (average * .6 if average is not None else None),
                 "accepted_cycles": count, "base_reduction": base, "correction_reduction": correction}
 
-    def shortfall_minimum(self, start: float, target: float, outdoor: float | None, now: float) -> float:
-        """Bound carryover to recent failures under comparable heating demand and weather."""
+    # Allow one bounded reduction after repeated overshoot; related: curve_storage.py, runtime.py.
+    def shortfall_minimum(self, start: float, target: float, outdoor: float | None, now: float,
+                          *, started_at: float | None = None) -> float:
+        """Keep the shortfall fallback and relax a single extension when later outcomes support it."""
         bucket = heating_outdoor_bucket(outdoor)
-        return max((minutes + 5 for minutes, baseline, goal, weather, ended in self.shortfall_samples
-                    if 0 <= now - ended <= 14 * 86400 and abs(start - baseline) <= .5
-                    and abs(target - goal) <= .25 and heating_outdoor_bucket(weather) in (None, bucket)),
-                   default=0.0)
+        matches = [(minutes + 5, ended, weather) for minutes, baseline, goal, weather, ended in self.shortfall_samples
+                   if 0 <= now - ended <= 14 * 86400 and abs(start - baseline) <= .5
+                   and abs(target - goal) <= .25 and heating_outdoor_bucket(weather) in (None, bucket)]
+        minimum, failure_at, failure_outdoor = max(matches, key=lambda item: item[0], default=(0.0, 0.0, None))
+        if (len(matches) != 1 or bucket is None or heating_outdoor_bucket(failure_outdoor) is None
+                or started_at is None or failure_at >= started_at):
+            return minimum
+        recent = {}
+        for sample in self.stop_target_samples:
+            if (failure_at < sample.ended < started_at and started_at - sample.ended <= 14 * 86400
+                    and abs(sample.start - start) <= .5 and abs(sample.target - target) <= .25
+                    and sample.outdoor is not None and abs(sample.outdoor - outdoor) <= 5):
+                recent.setdefault(sample.off_at, sample)
+                if len(recent) == 2:
+                    break
+        if (len(recent) == 2 and all(stop_target_outcome(sample.error) == "overshoot" for sample in recent.values())
+                and any(sample.shortfall_extended for sample in recent.values())):
+            return minimum - SHORTFALL_RELIEF_MINUTES
+        return minimum
 
     def _runtime_segment(self, value: float, *, inverse: bool,
                          points: list[tuple[float, float]]) -> tuple[float, float, float, float] | None:
