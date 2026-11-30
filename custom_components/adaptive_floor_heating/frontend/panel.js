@@ -32,8 +32,11 @@ function afhRuntimePlanEvidence(control, english) {
   const reason = Object.hasOwn(reasons, limits.planned_by) ? reasons[limits.planned_by] : null;
   if (!reason) return null;
   const model = limits.model_minutes.toFixed(1), planned = control.planned_minutes.toFixed(1);
-  return english ? `Model estimate ${model} min → ${reason} → planned stop ${planned} min`
+  const plan = english ? `Model estimate ${model} min → ${reason} → planned stop ${planned} min`
     : `모델 계산 ${model}분 → ${reason} → 정지 계획 ${planned}분`;
+  if (!Number.isFinite(limits.shortfall_relief_minutes) || limits.shortfall_relief_minutes <= 0) return plan;
+  const relief = limits.shortfall_relief_minutes.toFixed(1);
+  return plan + (english ? ` · Shortfall floor eased by ${relief} min` : ` · 미달 보정 하한 ${relief}분 완화`);
 }
 // Format the same live ON evidence on both tabs; related: runtime.py, climate.py.
 function afhStartPredictionText(start, unit) {
@@ -1278,12 +1281,28 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     root.querySelector('[data-accuracy="mae"]').textContent=status!=="ready"?"—":numeric(accuracy?.mean_absolute_error)?`${(accuracy.mean_absolute_error*factor).toFixed(2)} ${unit}`:"비교 기록 없음";
     const accuracyList = root.querySelector(".prediction-accuracy dl");
     accuracyList.querySelectorAll("[data-model-accuracy]").forEach(node => node.remove());
+    const locale = this._hass?.language || this._hass?.locale?.language || "";
+    const english = /^en(?:-|$)/i.test(locale);
+    // Keep the retained stop outcome separate from forecast accuracy; related: curve_storage.py.
+    const stopAccuracy = this.predictionHistory?.stop_accuracy;
+    if (stopAccuracy && stopAccuracy.overshoot + stopAccuracy.within + stopAccuracy.undershoot > 0) {
+      const term = document.createElement("dt"), amount = document.createElement("dd");
+      term.dataset.modelAccuracy = amount.dataset.modelAccuracy = "stop_accuracy";
+      term.textContent = english ? "Retained predictive stops" : "보존된 예측 정지 성과";
+      const {overshoot, within, undershoot, mean_overshoot: mean} = stopAccuracy;
+      amount.textContent = english ? `Over ${overshoot} · Within ${within} · Under ${undershoot}`
+        : `초과 ${overshoot}회 · 적정 ${within}회 · 미달 ${undershoot}회`;
+      if (numeric(mean)) {
+        const value = `${(mean * factor).toFixed(2)} ${unit}`;
+        amount.textContent += english ? ` · Mean overshoot ${value}` : ` · 평균 초과폭 ${value}`;
+      }
+      accuracyList.append(term, amount);
+    }
     const coverage = this.predictionHistory?.residual_coverage;
     if (numeric(coverage?.predicted) && numeric(coverage?.withheld)) {
       const term=document.createElement("dt"),amount=document.createElement("dd");
       term.dataset.modelAccuracy=amount.dataset.modelAccuracy="residual_coverage";
       term.textContent="보존 회차의 잔열 예측 범위";
-      const english = /^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
       amount.textContent=english ? `Predicted: ${coverage.predicted} · Withheld: ${coverage.withheld}`
         : `예측 ${coverage.predicted}회 · 보류 ${coverage.withheld}회`;
       accuracyList.append(term,amount);
@@ -1307,8 +1326,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       accuracyList.append(term,amount);
     }
     const rows=root.querySelector(".prediction-history-rows");
-    const locale = this._hass?.language || this._hass?.locale?.language || "";
-    const english = /^en(?:-|$)/i.test(locale);
     const latestComparison = this.selectedState()?.attributes?.last_peak_comparison;
     const signature=JSON.stringify([this.predictionHistory,latestComparison,unit,this._hass?.config?.time_zone,locale]);
     if(rows.historySignature===signature)return;
@@ -1325,6 +1342,22 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const errorText=numeric(difference)?`${difference>0?"+":""}${(difference*factor).toFixed(2)} ${unit}`:"비교 불가";
       const details=document.createElement("details"),heading=document.createElement("summary"),list=document.createElement("dl");
       heading.textContent=`${timestamp(cycle.off_at||cycle.ended_at)} · 예상 ${temperature(predicted)} → 실제 ${temperature(actual)} · 오차 ${errorText}`;
+      const stopError = cycle.stop_target_error;
+      const outcomeLabels = english ? {overshoot:"Over", within:"Within", undershoot:"Under"}
+        : {overshoot:"초과", within:"적정", undershoot:"미달"};
+      const stopLabel = english ? "Stop error" : "정지 오차";
+      const comparable = numeric(stopError) && Object.hasOwn(outcomeLabels, cycle.stop_target_outcome);
+      const stopText = comparable
+        ? `${stopError > 0 ? "+" : ""}${(stopError * factor).toFixed(2)} ${unit} · ${outcomeLabels[cycle.stop_target_outcome]}`
+        : english ? "Unavailable" : "비교 불가";
+      heading.textContent += ` · ${stopLabel} ${stopText}`;
+      for (const [label, value] of [[english ? "Stop target" : "당시 정지 기준", temperature(cycle.target_peak_temperature)],
+                                    [stopLabel, stopText]]) {
+        const term = document.createElement("dt"), amount = document.createElement("dd");
+        term.textContent = label;
+        amount.textContent = value;
+        list.append(term, amount);
+      }
       if (AFH_OFF_MODEL_LABELS[comparison?.off_model]) {
         const term = document.createElement("dt"), amount = document.createElement("dd");
         term.textContent = "예측 모델";

@@ -17,7 +17,8 @@ from math import isfinite
 from .curve_learning import (
     BUCKET_SECONDS, CURVE_TYPES, HYBRID_BIN_MINUTES, MAX_HYBRID_RUNTIME_MINUTES,
     MAX_RESIDUAL_RISE, MAX_RUNTIME_SUMMARY_RISE, NEW_CYCLE_WEIGHT, RUNTIME_SAMPLE_QUALITY,
-    CurveResult, CurveStandards, cooling_decline_profile, heating_outcome,
+    CurveResult, CurveStandards, StopTargetSample, cooling_decline_profile, heating_outcome,
+    stop_target_error, stop_target_outcome,
 )
 from .curve_memory import CurveMemory
 from .peak_prediction import control_hold, heating_outdoor_bucket, long_term_control_supported
@@ -594,14 +595,14 @@ class CurveStore:
             if version < 15:
                 self._rebuild_control_learning(conn)
                 memories = conn.execute("SELECT curve_type, payload FROM curve_memory").fetchall()
-            runtime_samples, peak_samples, shortfalls = self._control_samples(conn)
+            runtime_samples, peak_samples, shortfalls, stop_targets = self._control_samples(conn)
             average = self._runtime_average_state(conn)
             memories.append(("runtime_average_state", json.dumps(average)))
             outdoor_cooling = conn.execute(
                 "SELECT outdoor_group, bucket_index, mean_delta_c, sample_count FROM outdoor_cooling_buckets"
             ).fetchall()
             return (rows, counts, features, profiles, memories, runtime_samples, peak_samples,
-                    shortfalls, outdoor_cooling, self._control_feedback(conn), self._sunrise_runtime(conn))
+                    shortfalls, stop_targets, outdoor_cooling, self._control_feedback(conn), self._sunrise_runtime(conn))
 
     # Rebuild retained OFF evidence from the same candidates on migration and save.
     # Related: peak_prediction.py, runtime.py, frontend/panel.js.
@@ -627,7 +628,7 @@ class CurveStore:
         holds = {rowid: control_hold(item, candidates.values()) for rowid, item in candidates.items()}
         conn.executemany("UPDATE cycles SET control_learning_hold=? WHERE rowid=?",
                          [(hold, rowid) for rowid, hold in holds.items()])
-        runtime, peaks, shortfalls = self._control_samples(conn)
+        runtime, peaks, shortfalls, stop_targets = self._control_samples(conn)
         summary = CurveStandards(self.max_peak_wait_minutes)
         for item in peaks:
             summary.learn_runtime_rise({**item, "outdoor": item["outdoor_mean"]})
@@ -665,7 +666,7 @@ class CurveStore:
                         ELSE excluded.payload END""", payloads)
         else:
             conn.executemany("INSERT OR REPLACE INTO curve_memory VALUES (?,?)", payloads)
-        return runtime, peaks, shortfalls, summary
+        return runtime, peaks, shortfalls, stop_targets, summary
 
     # Freeze admission against completed evidence available before ON; preserve across raw/cycle TTL.
     # Related: curve_learning.py runtime_shutdown_limits, runtime.py and learning reset.
@@ -768,7 +769,35 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 AND heating_outcome IN ('missed','restarted_below_target')
                 AND heating_duration_minutes > 0 AND start_temperature IS NOT NULL
                 AND target_peak_temperature IS NOT NULL ORDER BY ended_at DESC LIMIT 200""").fetchall()
-            return runtime_samples, list(peak_samples), shortfalls
+            # Derive recent stop outcomes from committed cycle evidence; related: curve_learning.py, runtime.py.
+            stop_targets = []
+            for off_at, ended_at, start, target, peak, outdoor, extended in conn.execute("""
+                SELECT off_at, ended_at, start_temperature, target_peak_temperature, peak_temperature,
+                       outdoor_mean, CASE
+                           WHEN json_valid(analysis_json) THEN
+                               json_extract(analysis_json, '$.prediction_comparison.off_control.action')='plan_off'
+                               AND COALESCE(json_extract(analysis_json,
+                                   '$.prediction_comparison.off_control.reserved_runtime_shutdown_limits.planned_by'),
+                                   json_extract(analysis_json,
+                                   '$.prediction_comparison.off_control.runtime_shutdown_limits.planned_by'))='shortfall'
+                           ELSE 0 END
+                FROM cycles
+                WHERE curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING') AND preset!='away'
+                  AND accepted=1 AND control_learning_hold IS NULL AND off_reason='PREDICTIVE_STOP'
+                  AND off_at IS NOT NULL AND peak_at>=off_at AND start_temperature IS NOT NULL
+                  AND target_peak_temperature IS NOT NULL AND peak_temperature IS NOT NULL
+                  AND outdoor_mean IS NOT NULL
+                ORDER BY ended_at DESC, rowid DESC LIMIT 200"""):
+                error = stop_target_error(target, peak)
+                if (error is not None and type(start) in (int, float) and isfinite(start)
+                        and heating_outdoor_bucket(outdoor) is not None):
+                    try:
+                        ended = datetime.fromisoformat(ended_at).timestamp()
+                    except (ValueError, TypeError, OSError, OverflowError):
+                        continue
+                    stop_targets.append(StopTargetSample(
+                        off_at, ended, start, target, outdoor, error, bool(extended)))
+            return runtime_samples, list(peak_samples), shortfalls, stop_targets
 
     # Reclassify only retained cycles with Recorder evidence; related: peak_migration.py, runtime.py.
     def _outdoor_migration_rows(self) -> list:
@@ -809,7 +838,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
     # Refresh the model before releasing a committed migration; related: runtime.py and save().
     async def _reload_locked(self) -> None:
         (rows, counts, features, profiles, memories, runtime_samples, peak_samples,
-         shortfalls, outdoor_cooling, self.control_feedback,
+         shortfalls, stop_targets, outdoor_cooling, self.control_feedback,
          self.sunrise_runtime_model) = await asyncio.to_thread(self._open_sync)
         self.heating_metrics = await asyncio.to_thread(self._read_heating_metrics)
         self.model = CurveStandards(self.max_peak_wait_minutes)
@@ -821,6 +850,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         self.model.load_runtime_samples(runtime_samples)
         self.model.peak_samples = peak_samples
         self.model.shortfall_samples = list(reversed(shortfalls))
+        self.model.stop_target_samples = stop_targets
         max_index = MAX_HYBRID_RUNTIME_MINUTES // HYBRID_BIN_MINUTES
         summaries = {
             OUTDOOR_COOLING_MEMORY: (self.model.outdoor_cooling_memory, None, 3),
@@ -997,8 +1027,9 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                        if result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING") else None)
             if control is not None:
                 state = self._runtime_average_state(conn)
-                control[3].runtime_average_samples = state["samples"]
-                control[3].runtime_accepted_cycles = state["accepted_cycles"]
+                *_, summary = control
+                summary.runtime_average_samples = state["samples"]
+                summary.runtime_accepted_cycles = state["accepted_cycles"]
             metrics = self._read_heating_metrics(conn) if control is not None else None
             sunrise = self._sunrise_runtime(conn) if result.curve_type == "SUNRISE_HEATING" else None
             return True, (metrics, control, self._control_feedback(conn) if control is not None else None, sunrise)
@@ -1141,12 +1172,13 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                     self.model.rejected[result.curve_type] += 1
                 if control is not None:
                     self.control_feedback = feedback
-                    runtime, peaks, shortfalls, summary = control
+                    runtime, peaks, shortfalls, stop_targets, summary = control
                     self.model.load_runtime_samples(runtime)
                     self.model.runtime_average_samples = summary.runtime_average_samples
                     self.model.runtime_accepted_cycles = summary.runtime_accepted_cycles
                     self.model.peak_samples = peaks
                     self.model.shortfall_samples = list(reversed(shortfalls))
+                    self.model.stop_target_samples = stop_targets
                     self.model.hybrid_residual_memory = summary.hybrid_residual_memory
                     self.model.hybrid_duration_memory = summary.hybrid_duration_memory
                     self.model.runtime_rise_memory = summary.runtime_rise_memory
@@ -1237,6 +1269,15 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                     cycle["analysis"] = analysis if isinstance(analysis, dict) else None
                 except (ValueError, TypeError):
                     cycle["analysis"] = None
+                # Read the original stop target even for records whose raw buckets have expired.
+                # Related: curve_learning.py stop_target_error, frontend/panel.js.
+                if (cycle["curve_type"] in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING", "SUNRISE_HEATING")
+                        and cycle["off_at"] and cycle["peak_at"] and cycle["peak_at"] >= cycle["off_at"]):
+                    error = stop_target_error(cycle["target_peak_temperature"], cycle["peak_temperature"])
+                else:
+                    error = None
+                cycle["stop_target_error"] = error
+                cycle["stop_target_outcome"] = stop_target_outcome(error)
                 # Timestamps are exact stored UTC values; legacy durations need no temperature reconstruction.
                 for field, end, start in (("heating_duration_minutes", "off_at", "started_at"),
                                           ("peak_delay_minutes", "peak_at", "off_at")):
@@ -1263,12 +1304,29 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                    AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
                    AND json_valid(analysis_json) AND peak_at IS NOT NULL
                    GROUP BY 1""", parameters) if available in (0, 1)}
+            stop_counts = {"overshoot": 0, "within": 0, "undershoot": 0}
+            total_overshoot = 0.0
+            for target, peak in conn.execute(
+                """SELECT target_peak_temperature, peak_temperature FROM cycles""" + where + """
+                   AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
+                   AND accepted=1 AND off_reason='PREDICTIVE_STOP'
+                   AND off_at IS NOT NULL AND peak_at>=off_at
+                   AND target_peak_temperature IS NOT NULL AND peak_temperature IS NOT NULL""", parameters):
+                error = stop_target_error(target, peak)
+                outcome = stop_target_outcome(error)
+                if outcome is not None:
+                    stop_counts[outcome] += 1
+                    if outcome == "overshoot":
+                        total_overshoot += error
             return {"status": "ready", "unit": "°C", "cycles": cycles,
                     "accuracy": {"count": accuracy[0] if accuracy else 0,
                                  "mean_absolute_error": accuracy[1]/accuracy[0] if accuracy and accuracy[0] else None},
                     "accuracy_by_model": model_accuracy,
                     "hybrid_summary_accuracy": paired_accuracy,
                     "residual_coverage": {"predicted": coverage.get(1, 0), "withheld": coverage.get(0, 0)},
+                    "stop_accuracy": {**stop_counts,
+                                      "mean_overshoot": (total_overshoot / stop_counts["overshoot"]
+                                                         if stop_counts["overshoot"] else None)},
                     "total": total, "limit": limit, "offset": offset,
                     "snapshot": snapshot, "raw_retention_days": RAW_RETENTION_DAYS,
                     "cycle_retention_days": CYCLE_RETENTION_DAYS}

@@ -43,6 +43,10 @@ The measured runtime floor may be relaxed by up to 20% before ten accepted heati
 
 For regular heating, the final runtime respects the configured minimum ON time, 60% of the latest ten eligible runtimes, and the existing shortfall floor. Only accepted cycles without a control-learning hold enter the average. A runtime below 60% of the average available when heating starts is excluded from the average. Eligibility for prediction learning is assessed independently. The average is shared across outdoor bands and survives restarts and detail cleanup.
 
+A floor set by a single shortfall can be reduced by up to two minutes after two successive confirmed overshoots under similar conditions. At least one of those cycles must have stopped on a schedule extended by the shortfall. Both cycles must have been confirmed before the current heating run started.
+
+In **Prediction Analysis**, the stop error is the measured peak minus the stop target saved for that cycle. Errors within ±0.1°C are within range. Larger positive or negative errors are overshoots or undershoots. Retained cycles count when both the stop target and confirmed peak are available.
+
 ## Peak confirmation and observation termination
 
 A real sensor report must fall **at least 0.1°C below the maximum**, followed by another real report falling **at least 0.1°C from the previous report**. For `23.9 → 23.8 → 23.7°C`, 23.9°C becomes the confirmed Peak. Repeated low values or elapsed time alone do not confirm it. An actual heating response must also have been observed.

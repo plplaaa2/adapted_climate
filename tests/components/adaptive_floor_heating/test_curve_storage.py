@@ -396,6 +396,54 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('prediction_comparison', response['cycles'][0]['analysis'])
         self.assertEqual(response['accuracy'], {'count': 0, 'mean_absolute_error': None})
 
+    # Cover repeated stop evidence, raw retention, and idempotent restoration; related: curve_learning.py, runtime.py.
+    async def test_retained_stop_outcomes_relax_only_one_shortfall(self):
+        start = 100
+        base = CurveResult(
+            "single-shortfall", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "COMFORT", start, start + 3600, start + 5400, start + 6000,
+            {0: 0, 1: .1}, .7, None, start_temperature=22.5, off_temperature=22.6,
+            peak_temperature=23.3, target_peak_temperature=23.5, outdoor_mean=7,
+        )
+
+        def shifted(cycle_id, shift, peak):
+            return replace(base, cycle_id=cycle_id, started_at=base.started_at + shift,
+                           off_at=base.off_at + shift, peak_at=base.peak_at + shift,
+                           ended_at=base.ended_at + shift, peak_temperature=peak,
+                           off_temperature=peak - .7)
+
+        over1 = shifted("over-one", 7000, 23.8)
+        over2 = shifted("over-two", 14000, 23.7)
+        await self.store.save(base)
+        await self.store.save(over1, {"off_at": over1.off_at, "actual_peak": over1.peak_temperature,
+                                      "off_model": "runtime", "off_control": {
+                                          "action": "plan_off", "reserved_runtime_shutdown_limits": {
+                                              "planned_by": "shortfall"}}})
+        await self.store.save(over2)
+        await self.store.save(over2)
+        for reload in (False, True):
+            if reload:
+                await self.store.cleanup(now=datetime.fromtimestamp(21000, UTC) + timedelta(days=8))
+                await self.store.open()
+            with self.subTest(reload=reload):
+                model = self.store.model
+                self.assertEqual(model.shortfall_minimum(22.5, 23.5, 7, 23000, started_at=13900), 65)
+                self.assertEqual(model.shortfall_minimum(22.5, 23.5, 7, 23000, started_at=21000), 63)
+                self.assertEqual(model.shortfall_minimum(22.5, 23.5, 7, 23000), 65)
+        within = shifted("within", 21000, 23.6000003814697)
+        unknown = replace(shifted("unknown", 28000, 23.7), target_peak_temperature=None)
+        await self.store.save(within)
+        await self.store.save(unknown)
+        self.assertEqual(self.store.model.shortfall_minimum(22.5, 23.5, 7, 36000, started_at=35000), 65)
+        history = await self.store.read_cycles(1, heating_only=True)
+        self.assertIsNone(history["cycles"][0]["stop_target_error"])
+        self.assertEqual(history["stop_accuracy"],
+                         {"overshoot": 2, "within": 1, "undershoot": 1, "mean_overshoot": .25})
+        rows = {row["id"]: row for row in (await self.store.read_cycles())["cycles"]}
+        self.assertEqual(rows["over-one"]["raw_status"], "expired")
+        self.assertAlmostEqual(rows["over-one"]["stop_target_error"], .3)
+        self.assertEqual(rows["within"]["stop_target_outcome"], "within")
+
     # Accuracy totals outlive the visible five rounds and raw TTL; related: runtime.py, curve_api.py.
     async def test_prediction_history_and_all_time_absolute_error_are_durable(self):
         base = CurveResult('forecast', 'WARM_HEATING', 'THRESHOLD_START', 'TARGET_REACHED',
