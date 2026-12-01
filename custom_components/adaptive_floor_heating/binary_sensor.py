@@ -4,8 +4,8 @@ from homeassistant.components.binary_sensor import BinarySensorEntity, BinarySen
 from homeassistant.const import EntityCategory
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 
-from .const import DOMAIN, NAME
-from .entity_naming import entity_id
+from .const import DOMAIN
+from .entity_naming import device_name, entity_id
 
 
 READY_KEYS = ("predictive_off_ready", "predictive_on_ready", "sunrise_saving_ready")
@@ -31,7 +31,7 @@ class PredictionReadySensor(BinarySensorEntity):
         self._attr_unique_id = f"{entry.entry_id}_{key}"
         self.entity_id = entity_id(self._runtime.hass, entry, "binary_sensor", key)
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)}, name=entry.title or NAME,
+            identifiers={(DOMAIN, entry.entry_id)}, name=device_name(self._runtime.hass, entry),
             entry_type=DeviceEntryType.SERVICE,
         )
 

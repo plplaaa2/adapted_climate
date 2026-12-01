@@ -140,11 +140,12 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
                 fields = {name for _, name, _, _ in Formatter().parse(description) if name is not None}
                 self.assertEqual(fields, set(form["description_placeholders"]))
 
-    async def finish_setup(self, flow):
+    async def finish_setup(self, flow, **name_input):
         """Complete the ordered heating, preset, sensor, and confirmation pages."""
         heating = await flow.async_step_heating_settings({
             "cold_tolerance": 0.5, "hot_tolerance": 0.5,
             "heat_hot_tolerance": 0.0,
+            **name_input,
         })
         self.assertEqual(heating["step_id"], "operating_times")
         self.assertNotIn("cold_tolerance", {str(key) for key in heating["data_schema"].schema})
@@ -175,8 +176,10 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["step_id"], "heating_settings")
         result = await self.finish_setup(self.flow)
         self.assertEqual(result["type"], "create_entry")
-        self.assertEqual(result["title"], "Adaptive Floor Heating Climate")
-        self.assertEqual(result["data"], {"mode": "standalone", **self.pair(1)})
+        self.assertEqual(result["title"], "Adaptive Heating Climate")
+        self.assertEqual(result["data"], {
+            "mode": "standalone", "device_name": "Adaptive Heating Climate", **self.pair(1),
+        })
         self.assertEqual(result["options"]["home_temperature"], 23.0)
         self.assertIsNone(result["options"]["outdoor_temperature_sensor"])
 
@@ -222,6 +225,7 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["type"], "create_entry")
         self.assertEqual(result["data"], {
             "mode": "multi_zone_integrated", "room_count": 2,
+            "device_name": "Adaptive Heating Climate",
             "zones": [{"zone_id": "1", "heater": "switch.room_1"},
                       {"zone_id": "2", "heater": "switch.room_2"}],
             "temperature_sensor": "sensor.room_10",
@@ -336,10 +340,11 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             result = await self.flow.async_step_integrated_room({"heater": f"switch.room_{i}"})
             if i < 3:
                 self.assertEqual(result["type"], "form")
-        result = await self.finish_setup(self.flow)
+        result = await self.finish_setup(self.flow, device_name="  거실 난방  ")
         self.assertEqual(result["type"], "create_entry")
+        self.assertEqual(result["title"], "거실 난방")
         self.assertEqual(result["data"], {
-            "mode": "multi_zone_integrated", "room_count": 3,
+            "mode": "multi_zone_integrated", "room_count": 3, "device_name": "거실 난방",
             "zones": [{"zone_id": str(i), "heater": f"switch.room_{i}"} for i in range(1, 4)],
             "temperature_sensor": "sensor.room_10",
         })

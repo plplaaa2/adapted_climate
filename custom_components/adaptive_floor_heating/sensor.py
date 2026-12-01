@@ -8,13 +8,13 @@ from homeassistant.const import EntityCategory
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 
-from .const import DOMAIN, NAME
+from .const import DOMAIN
 from .curve_storage import HEATING_METRIC_WINDOW, PEAK_ERROR_TOLERANCE
 from .diagnostics import (
     HEATING_DIAGNOSTIC_STATUSES, diagnostic_attributes, diagnostic_snapshot,
     heating_diagnostic_status,
 )
-from .entity_naming import entity_id
+from .entity_naming import device_name, entity_id
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -106,7 +106,7 @@ class HeatingDiagnosticSensor(SensorEntity):
         self.entity_id = entity_id(runtime.hass, entry, "sensor", description.key)
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
-            name=entry.title or NAME,
+            name=device_name(runtime.hass, entry),
             entry_type=DeviceEntryType.SERVICE,
         )
 

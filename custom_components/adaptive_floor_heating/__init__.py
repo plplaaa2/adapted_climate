@@ -92,9 +92,6 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         await hass.config_entries.async_forward_entry_setups(
             entry, [Platform.CLIMATE, Platform.SENSOR, Platform.BINARY_SENSOR, Platform.SELECT, Platform.NUMBER, Platform.SWITCH, Platform.BUTTON, Platform.TIME]
         )
-        # Keep all room prefixes current when the second entry is added.
-        from .entity_naming import update_registered_ids
-        update_registered_ids(hass)
     except BaseException:
         if await runtime.async_stop():
             for heater in heaters:
