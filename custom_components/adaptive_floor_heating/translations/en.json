@@ -40,6 +40,7 @@
       "heating_settings": {
         "title": "Heating temperature offsets",
         "data": {
+          "device_name": "Device name",
           "cold_tolerance": "Heating start offset below target (°C)",
           "hot_tolerance": "AUTO mode stop offset above target (°C)",
           "heat_hot_tolerance": "HEAT mode stop offset above target (°C)"
@@ -78,6 +79,7 @@
       }
     },
     "error": {
+      "invalid_device_name": "Enter a device name.",
       "invalid_climate": "Select an external thermostat that supports heat mode and setting and reporting a single target temperature.", "invalid_climate_target": "Enter a target within the thermostat’s supported temperature range.", "invalid_climate_order": "The upper target must be higher than the lower target.",
       "invalid_integrated_room_count": "Enter a whole number from 2 to 32 for integrated control.",
       "invalid_setting": "Enter a value within the allowed range. Durations must be whole numbers.",

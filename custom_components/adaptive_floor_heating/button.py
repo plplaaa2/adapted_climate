@@ -5,8 +5,8 @@ from homeassistant.const import EntityCategory
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 
-from .const import DOMAIN, NAME
-from .entity_naming import entity_id
+from .const import DOMAIN
+from .entity_naming import device_name, entity_id
 
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
@@ -28,7 +28,7 @@ class LearningResetButton(ButtonEntity):
         self._attr_unique_id = f"{entry.entry_id}_learning_reset"
         self.entity_id = entity_id(runtime.hass, entry, "button", "learning_reset")
         self._attr_device_info = DeviceInfo(
-            identifiers={(DOMAIN, entry.entry_id)}, name=entry.title or NAME,
+            identifiers={(DOMAIN, entry.entry_id)}, name=device_name(runtime.hass, entry),
             entry_type=DeviceEntryType.SERVICE,
         )
 

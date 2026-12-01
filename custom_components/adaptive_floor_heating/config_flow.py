@@ -21,6 +21,7 @@ from homeassistant.helpers import entity_registry, selector
 from .const import (
     CONF_AWAY_TEMPERATURE,
     CONF_COLD_TOLERANCE,
+    CONF_DEVICE_NAME,
     CONF_CLIMATE_HIGH,
     CONF_CLIMATE_COMMAND_WAIT,
     DEFAULT_CLIMATE_COMMAND_WAIT,
@@ -45,13 +46,13 @@ from .const import (
     CONTEXT_HEATERS,
     DEFAULT_CLIMATE_HIGH,
     DEFAULT_CLIMATE_LOW,
+    DEFAULT_DEVICE_NAME,
     DOMAIN,
     MAX_ROOMS,
     MIN_CONFIG_MIN_OFF,
     MODE_MULTI_ZONE_INTEGRATED,
     MIN_INTEGRATED_ROOMS,
     MODE_STANDALONE,
-    NAME,
 )
 from .controller import Settings
 
@@ -73,7 +74,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         self._zones: list[dict[str, str]] = []
         self._shared_sensor: str | None = None
         self._entry_data: dict[str, Any] = {}
-        self._entry_title = ""
         self._options_draft = {**vars(Settings()), CONF_MIN_OFF: 60 * 60}
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None):
@@ -97,7 +97,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 errors[CONF_HEATER] = "duplicate_heater"
             if not errors:
                 self.context[CONTEXT_HEATERS] = [heater]
-                self._entry_title = NAME
                 self._entry_data = {CONF_MODE: MODE_STANDALONE, **self._pair_data(user_input)}
                 self._options_draft.update({key: user_input[key] for key in _CLIMATE_TARGETS})
                 return await self.async_step_heating_settings()
@@ -119,7 +118,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             if not errors:
                 pair = self._pair_data(user_input)
                 self.context[CONTEXT_HEATERS] = [pair[CONF_HEATER]]
-                self._entry_title = NAME
                 self._entry_data = {CONF_MODE: MODE_STANDALONE, **pair}
                 return await self.async_step_heating_settings()
         return self.async_show_form(
@@ -212,7 +210,6 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                         return self.async_abort(reason="entities_changed")
                     heaters = [zone[CONF_HEATER] for zone in self._zones]
                     self.context[CONTEXT_HEATERS] = heaters
-                    self._entry_title = f"{NAME} ({self._room_count} rooms)"
                     self._entry_data = {
                         CONF_MODE: MODE_MULTI_ZONE_INTEGRATED, CONF_ROOM_COUNT: self._room_count,
                         CONF_ZONES: self._zones, CONF_TEMPERATURE_SENSOR: self._shared_sensor,
@@ -235,19 +232,31 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     async def async_step_heating_settings(self, user_input=None):
         # Validate offsets before collecting durations; related: controller.py, translations/*.json.
+        # Collect the initial device name only during setup. Related: const.py, entity_naming.py.
         errors = {}
         if user_input is not None:
-            candidate = {**self._options_draft, **user_input}
+            candidate = dict(user_input)
+            name = candidate.pop(CONF_DEVICE_NAME, DEFAULT_DEVICE_NAME)
+            if not isinstance(name, str) or not name.strip():
+                errors[CONF_DEVICE_NAME] = "invalid_device_name"
+            candidate = {**self._options_draft, **candidate}
             try:
                 settings = Settings.from_options(candidate)
             except ValueError as err:
                 errors[str(err)] = "invalid_setting"
             else:
-                self._options_draft = {**candidate, **vars(settings)}
-                return await self.async_step_operating_times()
+                if not errors:
+                    self._entry_data[CONF_DEVICE_NAME] = name.strip()
+                    self._options_draft = {**candidate, **vars(settings)}
+                    return await self.async_step_operating_times()
         return self.async_show_form(
             step_id="heating_settings",
-            data_schema=_settings_schema(self._options_draft, _HEATING_SETTING_FIELDS),
+            data_schema=_settings_schema(self._options_draft, _HEATING_SETTING_FIELDS).extend({
+                vol.Required(
+                    CONF_DEVICE_NAME, default=DEFAULT_DEVICE_NAME,
+                    description={"suggested_value": (user_input or {}).get(CONF_DEVICE_NAME)},
+                ): str,
+            }),
             errors=errors,
         )
 
@@ -311,7 +320,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         """Review all setup selections before creating the config entry."""
         if user_input is not None:
             return self.async_create_entry(
-                title=self._entry_title,
+                title=self._entry_data[CONF_DEVICE_NAME],
                 data=self._entry_data,
                 options=self._options_draft,
             )

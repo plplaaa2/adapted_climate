@@ -40,6 +40,7 @@
       "heating_settings": {
         "title": "난방 온도 편차",
         "data": {
+          "device_name": "기기명",
           "cold_tolerance": "목표보다 낮을 때 난방 시작 편차 (°C)",
           "hot_tolerance": "AUTO 모드 목표 초과 정지 편차 (°C)",
           "heat_hot_tolerance": "HEAT 모드 목표 초과 정지 편차 (°C)"
@@ -78,6 +79,7 @@
       }
     },
     "error": {
+      "invalid_device_name": "기기명을 입력하세요.",
       "invalid_climate": "난방 모드와 단일 목표온도 설정·보고를 지원하는 외부 온도조절기를 선택하세요.", "invalid_climate_target": "온도조절기가 지원하는 범위의 목표온도를 입력하세요.", "invalid_climate_order": "상한은 하한보다 높아야 합니다.",
       "invalid_integrated_room_count": "통합 제어 방 수는 2~32 사이의 정수로 입력하세요.",
       "invalid_setting": "허용 범위의 값을 입력하세요. 시간은 정수여야 합니다.",

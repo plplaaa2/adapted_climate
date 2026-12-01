@@ -2,6 +2,8 @@
 
 DOMAIN = "adaptive_floor_heating"
 NAME = "Adaptive Floor Heating Climate"
+CONF_DEVICE_NAME = "device_name"
+DEFAULT_DEVICE_NAME = "Adaptive Heating Climate"
 
 CONF_MODE = "mode"
 CONF_HEATER = "heater"

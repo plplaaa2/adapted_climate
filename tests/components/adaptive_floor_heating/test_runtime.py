@@ -80,6 +80,7 @@ def boundary_modules():
         "homeassistant.components.sensor",
         "homeassistant.components.binary_sensor",
         "homeassistant.helpers.device_registry",
+        "homeassistant.util",
         "homeassistant.helpers.entity_registry",
     )}
     for name in ("homeassistant", "homeassistant.helpers", "homeassistant.components"):
@@ -88,6 +89,10 @@ def boundary_modules():
     modules["homeassistant.helpers.storage"].Store = FakeStore
     # Mirror device metadata imports used by climate.py.
     modules["homeassistant.helpers.device_registry"].DeviceInfo = dict
+    modules["homeassistant.helpers.device_registry"].async_get = lambda hass: (
+        SimpleNamespace(async_get_device=lambda **kwargs: getattr(hass, "registered_device", None))
+    )
+    modules["homeassistant.util"].slugify = lambda name: name.lower().replace(" ", "_")
     modules["homeassistant.helpers.device_registry"].DeviceEntryType = SimpleNamespace(SERVICE="service")
     modules["homeassistant.helpers.entity_registry"].async_get = lambda hass: hass.entity_registry
     modules["homeassistant.helpers.entity_registry"].async_entries_for_config_entry = (
@@ -3138,35 +3143,25 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.last_peak_comparison["predictions"], {})
         self.assertEqual(self.calls, [])
 
-    def test_entity_ids_gain_room_numbers_when_second_entry_is_added(self):
-        from custom_components.adaptive_floor_heating.entity_naming import entity_id, update_registered_ids
+    def test_device_naming_preserves_registered_name_and_ignores_entry_count_for_new_ids(self):
+        from custom_components.adaptive_floor_heating.entity_naming import device_name, entity_id
 
         second = self.new_entry("two")
+        second.data["device_name"] = "Kitchen Heating"
+        self.assertEqual(device_name(self.hass, self.entry), self.entry.title)
+        self.assertEqual(device_name(self.hass, second), "Kitchen Heating")
+        self.hass.registered_device = SimpleNamespace(name="Original name", name_by_user="My heating")
+        self.assertEqual(device_name(self.hass, self.entry), "Original name")
         self.hass.config_entries.async_entries = lambda domain: [self.entry, second]
         self.assertEqual(
-            entity_id(self.hass, self.entry, "sensor", "learning_status"),
-            "sensor.adaptive_heating_climate_room_1_learning_status",
+            entity_id(self.hass, second, "climate", ""),
+            "climate.kitchen_heating",
         )
+        self.hass.config_entries.async_entries = lambda domain: [second]
         self.assertEqual(
-            entity_id(self.hass, second, "select", "prediction_mode"),
-            "select.adaptive_heating_climate_room_2_prediction_mode",
+            entity_id(self.hass, second, "sensor", "learning_status"),
+            "sensor.kitchen_heating_learning_status",
         )
-        first_sensor = SimpleNamespace(
-            unique_id="one_learning_status", platform="adaptive_floor_heating",
-            domain="sensor", entity_id="sensor.adaptive_heating_climate_learning_status",
-        )
-        updates = []
-        self.hass.entity_registry = SimpleNamespace(
-            entries={"one": [first_sensor], "two": []},
-            async_update_entity=lambda old, *, new_entity_id: updates.append((old, new_entity_id)),
-        )
-        from homeassistant.helpers import entity_registry as er
-        with patch.object(er, "async_entries_for_config_entry", side_effect=lambda reg, ident: reg.entries[ident]):
-            update_registered_ids(self.hass)
-        self.assertEqual(updates, [(
-            "sensor.adaptive_heating_climate_learning_status",
-            "sensor.adaptive_heating_climate_room_1_learning_status",
-        )])
 
     async def test_predictive_off_waits_for_minimum_on_time(self):
         from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
