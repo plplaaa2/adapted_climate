@@ -1,5 +1,7 @@
 // English panel copy; related: panel.js, panel.py.
 export default {
+  "최근 온도 변화율": "Recent temperature slope",
+  "최근 온도 변화 관측 부족": "Insufficient recent temperature observations",
   "가동 구간만 학습 · 최고점 미확정": "Heating interval learned · peak unconfirmed",
   "실제 난방 가동시간": "Actual heating runtime",
   "난방 중 완료된 5분 구간": "Completed five-minute heating intervals",

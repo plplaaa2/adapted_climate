@@ -16,7 +16,7 @@ from .const import (
     MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS,
     DEFAULT_AWAY_TEMPERATURE, DEFAULT_HOME_TEMPERATURE, DEFAULT_TARGET, DEFAULT_TOLERANCE, MAX_TARGET, MIN_TARGET,
     CONF_HOME_TEMPERATURE, CONF_AWAY_TEMPERATURE,
-    OVERHEAT_RESET, OVERHEAT_TEMPERATURE, RECOVERY_INTERVAL,
+    OVERHEAT_RESET, OVERHEAT_TEMPERATURE,
 )
 
 
@@ -103,41 +103,20 @@ class ThermostatController:
         self.temperature: float | None = None
         self.last_report: float | None = None
         self.sensor_fault = False
-        self.recovery_started: float | None = None
         self.startup_off_seen = False
         self.stopping = False
 
+    # Accept the shared checked sensor snapshot; related: runtime.py and test_controller.py.
     def report_temperature(self, temperature: float | None, now: float) -> None:
-        """Count new reports, including unchanged values, toward sensor recovery."""
-        self.expire_sensor(now)
+        """Apply the runtime's validated snapshot, including its fallback decision."""
         self.temperature = temperature
-        if temperature is None:
-            self.sensor_fault = True
-            self.recovery_started = None
-            self.last_report = None
-            return
-        self.last_report = now
-        if temperature >= OVERHEAT_TEMPERATURE:
+        self.last_report = now if temperature is not None else None
+        self.sensor_fault = temperature is None
+        if temperature is not None and temperature >= OVERHEAT_TEMPERATURE:
             self.faults.add("overheat")
-        if self.sensor_fault:
-            if self.recovery_started is None:
-                self.recovery_started = now
-            elif now - self.recovery_started >= RECOVERY_INTERVAL:
-                self.sensor_fault = False
-                self.recovery_started = None
-
-    def expire_sensor(self, now: float) -> None:
-        """Expire a report on a timer even if no new state event arrives."""
-        if (self.last_report is not None
-                and now - self.last_report >= self.settings.sensor_timeout):
-            self.sensor_fault = True
-            self.recovery_started = None
-            self.last_report = None
-            self.temperature = None
 
     def sensor_ready(self, now: float) -> bool:
-        """Require a report from this execution, with completed recovery."""
-        self.expire_sensor(now)
+        """Use the latest checked snapshot; runtime owns sensor validity timing."""
         return self.last_report is not None and not self.sensor_fault
 
     def set_target(self, value: Any) -> None:

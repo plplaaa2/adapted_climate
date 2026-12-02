@@ -76,34 +76,14 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(model.decide(2, True, 0).heating)
         self.assertIn("overheat", model.faults)
 
-    def test_stale_report_exact_boundary(self):
+    # The runtime owns missing-check timing; related: runtime.py and test_runtime.py.
+    def test_checked_snapshot_controls_fault_and_recovery(self):
         model = self.model()
-        self.assertTrue(model.sensor_ready(899))
-        self.assertFalse(model.decide(900, True, 0).heating)
-        self.assertTrue(model.sensor_fault)
-
-    def test_unchanged_reports_are_fresh_but_reads_are_not(self):
-        model = self.model()
-        model.report_temperature(22.8, 800)
-        self.assertTrue(model.sensor_ready(1000))
-        self.assertFalse(model.sensor_ready(1700))
-
-    def test_recovery_requires_two_spaced_reports(self):
-        model = self.model()
+        self.assertTrue(model.sensor_ready(10000))
         model.report_temperature(None, 1)
+        self.assertFalse(model.sensor_ready(1))
         model.report_temperature(22, 10)
-        self.assertFalse(model.sensor_ready(39))
-        model.report_temperature(22, 39)
-        self.assertFalse(model.sensor_ready(39))
-        model.report_temperature(22, 40)
-        self.assertTrue(model.sensor_ready(40))
-
-    def test_gap_resets_recovery(self):
-        model = self.model()
-        model.report_temperature(None, 1)
-        model.report_temperature(22, 10)
-        model.report_temperature(22, 910)
-        self.assertFalse(model.sensor_ready(910))
+        self.assertTrue(model.sensor_ready(10))
 
     def test_sensor_recovery_does_not_clear_latches(self):
         model = self.model(35)
