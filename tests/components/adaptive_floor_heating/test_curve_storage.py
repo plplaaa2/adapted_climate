@@ -282,7 +282,10 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         solar = SolarGainObservation(2000)
         for i, temp in enumerate((22, 22.2, 22.5, 22.35, 22.2) + (22.2,) * 10):
             confirmed = solar.sample(solar.starts_at + i * 300, temp, 5 + i, 1)
+            if confirmed:
+                break
         self.assertTrue(confirmed)
+        solar.sample(solar.starts_at + 14 * 300, 22.2, 19, 0)
         self.assertTrue((await self.store.save(solar.result(9800, "auto", "home")))[0])
         await self.store.open()
         self.assertEqual(self.store.model.runtime_samples, [])
@@ -293,8 +296,8 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         for kind in ("SOLAR_GAIN", "SUNRISE_HEATING"):
             self.assertEqual(self.store.model.accepted[kind], 1)
         row, = (await self.store.read_cycles(curve_type="SOLAR_GAIN"))["cycles"]
-        self.assertEqual(len(row["analysis"]["solar_samples"]), 15)
-        self.assertEqual(len(row["buckets"]), 2)
+        self.assertEqual(len(row["analysis"]["solar_samples"]), 14)
+        self.assertEqual(len(row["buckets"]), 12)
 
     # Exercise all persisted learning paths, including rebuilding samples on reopen; related: runtime.py.
     async def test_sunrise_round_is_recorded_without_changing_shared_learning(self):

@@ -1814,7 +1814,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       for(let i=0;i<4;i++){const value=min+(max-min)*i/3;add("path",{class:"grid",d:`M${left} ${y(value)}H${right}`});add("text",{x:left-6,y:y(value)+4,"text-anchor":"end"},value.toFixed(2));}
       const ticks=width<400?3:5;
       for(let i=0;i<ticks;i++){const minute=end*i/(ticks-1);add("text",{x:x(minute),y:227,"text-anchor":i===0?"start":i===ticks-1?"end":"middle"},Math.round(minute));}
-      const axis = this.learningKind === "SOLAR_GAIN" ? "일출부터 경과시간 (분)"
+      const axis = this.learningKind === "SOLAR_GAIN" ? "상승 시작부터 경과시간 (분)"
         : this.learningKind === "COOLING" ? "최고점부터 경과시간 (분)" : "난방 ON부터 경과시간 (분)";
       add("text",{x:(left+right)/2,y:251,"text-anchor":"middle"},axis);
       for(const [layer,rows] of Object.entries(layers)){
@@ -2193,9 +2193,23 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     root.append(node("p",this.cycleReason(cycle.quality_reason),"analysis-verdict"));
     if(cycle.analysis?.learning)root.append(node("p",cycle.analysis.learning.applied?`최근 커브 반영 · 장기 학습 ${cycle.analysis.learning.promoted?"반영됨":"추가 반영 없음"}`:"기준 커브에는 반영하지 않았습니다."));
     const solar = cycle.curve_type === "SOLAR_GAIN";
+    const solarObservation = solar ? cycle.analysis?.solar_observation : null;
     const timeline=node("dl",undefined,"analysis-timeline");
-    const timing = solar ? [["일출 시각","started_at"]] : [["난방 ON","started_at"],["난방 OFF","off_at"]];
-    for(const [label,field] of [...timing,["실제 최고점","peak_at"],["관측 종료","ended_at"]]){const step=node("div");step.append(node("dt",label),node("dd",this.cycleTime(cycle[field])));timeline.append(step);}root.append(timeline);
+    // Report the measured rise window separately from an unconfirmed physical peak.
+    // Related: curve_learning.py SolarGainObservation, curve_storage.py, panel.en.js.
+    if (solar && solarObservation) {
+      for (const [label, seconds] of [["일출 시각",solarObservation.sunrise_at],
+        ["온도 상승 시작",solarObservation.rise_started_at],
+        ["상승 확인",solarObservation.rise_detected_at],
+        ["초기 상승 관측 종료",solarObservation.window_ended_at]]) {
+        const step=node("div"), display=numeric(seconds)?this.cycleTime(new Date(seconds*1000).toISOString()):"기록 없음";
+        step.append(node("dt",label),node("dd",display));timeline.append(step);
+      }
+    } else {
+      const timing = solar ? [["일출 시각","started_at"]] : [["난방 ON","started_at"],["난방 OFF","off_at"]];
+      for(const [label,field] of [...timing,["실제 최고점","peak_at"],["관측 종료","ended_at"]]){const step=node("div");step.append(node("dt",label),node("dd",this.cycleTime(cycle[field])));timeline.append(step);}
+    }
+    root.append(timeline);
     const metrics=node("dl",undefined,"analysis-evidence");
     if(cycle.analysis?.sunrise_saving){
       const prediction=cycle.analysis.sunrise_prediction;
@@ -2204,7 +2218,16 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       else metrics.append(node("dt","예측 OFF 모델"),node("dd",AFH_OFF_MODEL_LABELS[prediction?.off_model]||"기록 없음"),
         node("dt","예측 최고온도"),node("dd",value(prediction?.predicted_peak,unit,true)));
     }
-    if (solar) {
+    if (solar && solarObservation) {
+      const sunriseToRise=(solarObservation.rise_started_at-solarObservation.sunrise_at)/60;
+      const riseAmount=solarObservation.window_end_temperature-solarObservation.rise_started_temperature;
+      metrics.append(node("dt","일출 후 상승 시작까지"),node("dd",value(sunriseToRise,"분")),
+        node("dt","상승 기준 온도"),node("dd",value(solarObservation.rise_baseline_temperature,unit,true)),
+        node("dt","상승 시작 온도"),node("dd",value(solarObservation.rise_started_temperature,unit,true)),
+        node("dt","상승 확인 온도"),node("dd",value(solarObservation.rise_detected_temperature,unit,true)),
+        node("dt","초기 1시간 상승량"),node("dd",delta(riseAmount)),
+        node("dt","관측 종료 온도"),node("dd",value(solarObservation.window_end_temperature,unit,true)));
+    } else if (solar) {
       const minutes = (Date.parse(cycle.peak_at) - Date.parse(cycle.started_at)) / 60000;
       metrics.append(node("dt","일출 → 최고점"),node("dd",value(minutes,"분")),
         node("dt","시작 온도"),node("dd",value(cycle.start_temperature,unit,true)),
@@ -2224,10 +2247,20 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     };
     if (solar && Array.isArray(cycle.analysis?.solar_samples)) {
       const samples = node("details");
-      samples.append(node("summary","일출 5분 관측"), table(["시각","실내온도","태양 고도","맑음"], cycle.analysis.solar_samples.map(sample => [
-        this.cycleTime(new Date(sample.at * 1000).toISOString()), value(sample.temperature,unit,true),
-        value(sample.elevation,"°"), sample.sunny === 0 || sample.sunny === 1 ? sample.sunny : "—",
-      ])));
+      const solarElapsed=sample=>solarObservation?.rise_started_at != null
+        ? `${((sample.at-solarObservation.rise_started_at)/60).toFixed(0)}` : "—";
+      const heaterElapsed=sample=>numeric(sample.heater_off_at)
+        ? `${((sample.at-sample.heater_off_at)/60).toFixed(0)}` : "—";
+      const heaterPeakElapsed=sample=>numeric(sample.heater_peak_at)
+        ? `${((sample.at-sample.heater_peak_at)/60).toFixed(0)}` : "—";
+      samples.append(node("summary","일출 5분 관측"), table(
+        ["시각","상승 시작 후 분","실내온도","외기온도","태양 고도","맑음","난방 OFF 후 분","난방 최고점 후 분","난방 최고온도"],
+        cycle.analysis.solar_samples.map(sample => [
+          this.cycleTime(new Date(sample.at * 1000).toISOString()), solarElapsed(sample),
+          value(sample.temperature,unit,true), value(sample.outdoor_temperature,unit,true),
+          value(sample.elevation,"°"), sample.sunny === 0 || sample.sunny === 1 ? sample.sunny : "—",
+          heaterElapsed(sample), heaterPeakElapsed(sample), value(sample.heater_peak_temperature,unit,true),
+        ])));
       root.append(samples);
     }
     // Display the saved cooling profile even after the raw observations expire; related: curve_storage.py.

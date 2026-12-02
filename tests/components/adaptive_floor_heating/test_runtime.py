@@ -172,12 +172,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.runtime._sunrise_peak_baseline(1000))
         self.runtime.curve_store = None
 
-    # Cover delayed solar sampling and a later peak after an initial decline; related: runtime.py.
-    async def test_solar_sampling_waits_for_later_peak_and_stops_on_heater_activity(self):
+    # Cover first-rise timing, Issue #31 context capture, and heater interruption; related: runtime.py, curve_learning.py.
+    async def test_solar_sampling_saves_one_hour_after_rise_and_stops_on_heater_activity(self):
         runtime = self.runtime
         runtime.curve_store = object()
         runtime.actuator.observed = False
         runtime._aggregate_heater_state = lambda: False
+        runtime._optional_temperature = lambda *_: -3.5
+        runtime.peak_observation_seconds = 3600
+        runtime.curve_tracker.last_off_at = 3500
         runtime.sunrise_weather_entity = "weather.home"
         sun = self.states["sun.sun"] = SimpleNamespace(state="below_horizon", attributes={
             "next_rising": datetime.fromtimestamp(1000, UTC).isoformat(), "elevation": 0,
@@ -190,7 +193,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         sun.attributes["next_rising"] = datetime.fromtimestamp(87400, UTC).isoformat()
         self.assertEqual(runtime._observe_solar_gain(100, 1000), 3700)
         self.assertIsNone(runtime._solar_observation)
-        temperatures = (22, 22.15, 22.4, 22.25, 22.1, 22.55, 22.4, 22.25) + (22.25,) * 10
+        temperatures = (22, 22.15, 22.4, 22.25, 22.1, 22.55, 22.4, 22.25) + (22.25,) * 6
         for index, temperature in enumerate(temperatures):
             runtime.controller.temperature = temperature
             if index == 1:
@@ -198,16 +201,22 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             elif index == 2:
                 runtime._sensor_samples["weather.home"] = SimpleNamespace(state="cloudy")
             deadline = runtime._observe_solar_gain(3700 + index * 300, 4600 + index * 300)
-            if index < len(temperatures) - 1:
+            if index < 13:
                 self.assertEqual(deadline, 3700 + (index + 1) * 300)
                 self.assertFalse(runtime._curve_tasks)
         await asyncio.gather(*runtime._curve_tasks)
         solar = save.await_args.args[0]
-        self.assertEqual(solar.started_at, 4600)
-        self.assertEqual(solar.peak_at, 6100)
-        self.assertEqual(solar.ended_at, 9700)
-        self.assertEqual(set(solar.buckets), set(range(5)))
+        self.assertEqual(solar.started_at, 4900)
+        self.assertIsNone(solar.peak_at)
+        self.assertEqual(solar.ended_at, 8500)
+        self.assertEqual(set(solar.buckets), set(range(12)))
+        self.assertEqual(solar.solar_observation["rise_baseline_at"], 4600)
+        self.assertEqual(solar.solar_observation["rise_started_at"], 4900)
+        self.assertEqual(solar.solar_observation["rise_detected_at"], 5200)
+        self.assertEqual(solar.solar_observation["window_seconds"], 3600)
         self.assertEqual([x["sunny"] for x in solar.solar_samples[:3]], [1, None, 0])
+        self.assertEqual(solar.solar_samples[0]["outdoor_temperature"], -3.5)
+        self.assertEqual(solar.solar_samples[0]["heater_off_at"], 3500)
         self.assertEqual(runtime._observe_solar_gain(8810, 9710), 90100)
         runtime._observe_solar_gain(90100, 91000)
         self.assertIsNotNone(runtime._solar_observation)
