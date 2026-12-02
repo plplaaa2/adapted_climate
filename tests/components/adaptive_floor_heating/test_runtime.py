@@ -11,6 +11,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from custom_components.adaptive_floor_heating.const import DOMAIN
 from custom_components.adaptive_floor_heating.controller import Settings
 from custom_components.adaptive_floor_heating.runtime import HeatingRuntime
 
@@ -90,7 +91,12 @@ def boundary_modules():
     # Mirror device metadata imports used by climate.py.
     modules["homeassistant.helpers.device_registry"].DeviceInfo = dict
     modules["homeassistant.helpers.device_registry"].async_get = lambda hass: (
-        SimpleNamespace(async_get_device=lambda **kwargs: getattr(hass, "registered_device", None))
+        SimpleNamespace(
+            async_get_device_by_identifier=lambda identifier, config_entry_id: (
+                setattr(hass, "registered_device_lookup", (identifier, config_entry_id))
+                or getattr(hass, "registered_device", None)
+            )
+        )
     )
     modules["homeassistant.util"].slugify = lambda name: name.lower().replace(" ", "_")
     modules["homeassistant.helpers.device_registry"].DeviceEntryType = SimpleNamespace(SERVICE="service")
@@ -3158,6 +3164,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         second = self.new_entry("two")
         second.data["device_name"] = "Kitchen Heating"
         self.assertEqual(device_name(self.hass, self.entry), self.entry.title)
+        self.assertEqual(
+            self.hass.registered_device_lookup,
+            ((DOMAIN, self.entry.entry_id), self.entry.entry_id),
+        )
         self.assertEqual(device_name(self.hass, second), "Kitchen Heating")
         self.hass.registered_device = SimpleNamespace(name="Original name", name_by_user="My heating")
         self.assertEqual(device_name(self.hass, self.entry), "Original name")
