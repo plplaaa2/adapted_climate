@@ -441,6 +441,8 @@ class ControlOptionsFlow(config_entries.OptionsFlow):
                 self._options_draft.pop(key, None)
             for key in _OPTIONAL_SENSOR_FIELDS:
                 self._options_draft.setdefault(key, None)
+            # Preserve the original indoor sensor until the user selects another; related: runtime.py, __init__.py.
+            self._options_draft.setdefault(CONF_TEMPERATURE_SENSOR, self.config_entry.data.get(CONF_TEMPERATURE_SENSOR))
         heater = self.config_entry.data.get(CONF_HEATER, "")
         if heater.startswith("climate."):
             return await self.async_step_climate_targets(user_input)
@@ -536,14 +538,22 @@ class ControlOptionsFlow(config_entries.OptionsFlow):
             _validate_optional_sensors(self.hass, candidate)
             if user_input is not None else {}
         )
+        if user_input is not None and CONF_TEMPERATURE_SENSOR in candidate:
+            errors.update(_validate_temperature_entity(self.hass, candidate[CONF_TEMPERATURE_SENSOR], CONF_TEMPERATURE_SENSOR))
         if user_input is not None and not errors:
             self._options_draft.update({
                 key: candidate.get(key) or None for key in _OPTIONAL_SENSOR_FIELDS
             })
+            if CONF_TEMPERATURE_SENSOR in candidate:
+                self._options_draft[CONF_TEMPERATURE_SENSOR] = candidate[CONF_TEMPERATURE_SENSOR]
             return await self.async_step_confirm()
         return self.async_show_form(
             step_id="optional_sensors",
-            data_schema=_optional_sensor_schema(self._options_draft),
+            data_schema=_optional_sensor_schema(self._options_draft).extend({
+                vol.Required(CONF_TEMPERATURE_SENSOR, description={
+                    "suggested_value": candidate.get(CONF_TEMPERATURE_SENSOR, self._options_draft.get(CONF_TEMPERATURE_SENSOR))
+                }): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor", device_class="temperature")),
+            }),
             errors=errors,
         )
 
@@ -553,7 +563,8 @@ class ControlOptionsFlow(config_entries.OptionsFlow):
             return self.async_create_entry(title="", data=self._options_draft)
         return self.async_show_form(
             step_id="confirm",
-            description_placeholders=_summary_placeholders(self._options_draft),
+            description_placeholders={**_summary_placeholders(self._options_draft),
+                                      CONF_TEMPERATURE_SENSOR: self._options_draft.get(CONF_TEMPERATURE_SENSOR) or "—"},
         )
 
 

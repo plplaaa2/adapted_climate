@@ -47,7 +47,7 @@ Enter **maximum continuous runtime** in minutes and the other operating and prot
 | AUTO stop differential | 0.5°C | Upper tolerance for the AUTO basic stop threshold and predictive stop target. |
 | HEAT stop differential | 0.0°C | HEAT stops at the target plus this value. |
 | Minimum ON time | 15 min | Minimum normal heating duration. The allowed range is 0–60 minutes. |
-| Maximum continuous runtime | 60 min | Limits each run from the time the heater confirms ON. The allowed range is 60–180 minutes. |
+| Maximum continuous runtime | 60 min | Limits each run from the time the heater confirms ON. The allowed range is 30–180 minutes. |
 | Heater outage grace period for learning | 60 s | Delays the decision to exclude an active learning cycle for a heater outage. The allowed range is 0–300 seconds. Set it to 0 to exclude the cycle immediately. |
 | Climate command confirmation delay | 1 s | For Climate control, wait this long after an ON or OFF request before checking the latest target temperature. The allowed range is 1–300 seconds. |
 | Base minimum OFF time | 60 min | Default for new installations. The setup form allows 30–60 minutes, and existing saved values are preserved. |

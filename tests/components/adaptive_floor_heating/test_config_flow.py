@@ -332,6 +332,19 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(cleared["data"]["sunrise_weather_entity"])
         self.assertEqual(cleared["data"]["outdoor_temperature_sensor"], "sensor.room_3")
 
+    # Validate and persist a replacement indoor sensor; related: config_flow.py, runtime.py.
+    async def test_options_change_indoor_sensor(self):
+        flow = self.flow_module.ControlOptionsFlow()
+        flow.config_entry = SimpleNamespace(data=self.pair(1), options={})
+        flow.hass = self.hass
+        await flow.async_step_init()
+        form = await flow.async_step_optional_sensors({"temperature_sensor": "sensor.missing"})
+        self.assertEqual(form["errors"]["temperature_sensor"], "invalid_entity")
+        form = await flow.async_step_optional_sensors({"temperature_sensor": "sensor.room_2"})
+        self.assertEqual(form["step_id"], "confirm")
+        saved = await flow.async_step_confirm({"confirm": True})
+        self.assertEqual(saved["data"]["temperature_sensor"], "sensor.room_2")
+
     async def test_three_rooms_preserve_matching_and_count(self):
         result = await self.flow.async_step_multi_zone_integrated({"room_count": 3.0})
         result = await self.flow.async_step_integrated_sensor({"temperature_sensor": "sensor.room_10"})

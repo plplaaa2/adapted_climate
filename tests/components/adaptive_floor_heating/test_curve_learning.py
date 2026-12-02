@@ -389,27 +389,21 @@ class CurveLearningTests(unittest.TestCase):
         self.assertEqual(result.end_reason, "PEAK_TIMEOUT")
         self.assertEqual(result.invalid_reason, "SUNRISE_PEAK_EXCESS")
 
-    def test_two_rises_after_first_decline_exclude_heating_curve(self):
-        for reports, expected in (
-            ((23.4, 23.5, 23.5, 23.6), "REBOUND_BEFORE_PEAK_CONFIRMATION"),
-            ((23.4, 23.5, 23.4, 23.3), "PEAK_CONFIRMED"),
-        ):
-            with self.subTest(reports=reports):
-                tracker = CurveTracker()
-                tracker.seed(False, 22.5, 0)
-                tracker.switch(True, 0)
-                tracker.switch(False, 1800)
-                tracker.report_temperature(23.6, 3600)
-                for index, temperature in enumerate(reports, start=1):
-                    tracker.report_temperature(temperature, 3600 + index * 600)
-                result, = tracker.take_results()
-                self.assertEqual(result.end_reason, expected)
-                if expected == "REBOUND_BEFORE_PEAK_CONFIRMATION":
-                    self.assertEqual(result.invalid_reason, expected)
-                    self.assertIsNone(tracker.cycle)
-                    self.assertFalse(CurveStandards().assess(result)[0])
-                else:
-                    self.assertEqual(result.peak_at, 3600)
+    # Preserve observation through a rebound and confirm the later peak; related: history.py, runtime.py.
+    def test_rebound_continues_until_later_peak_confirmation(self):
+        tracker = CurveTracker()
+        tracker.seed(False, 22.5, 0)
+        tracker.switch(True, 0)
+        tracker.switch(False, 1800)
+        for at, temperature in ((3600, 23.6), (4200, 23.4), (4800, 23.5),
+                                (5400, 23.6), (6000, 23.7)):
+            tracker.report_temperature(temperature, at)
+            self.assertEqual(tracker.take_results(), [])
+        tracker.report_temperature(23.6, 6600)
+        tracker.report_temperature(23.5, 7200)
+        result, = tracker.take_results()
+        self.assertEqual(result.end_reason, "PEAK_CONFIRMED")
+        self.assertEqual(result.peak_at, 6000)
 
     def test_unresponsive_pulse_times_out_without_valid_peak(self):
         tracker = CurveTracker()

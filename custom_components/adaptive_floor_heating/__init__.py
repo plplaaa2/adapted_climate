@@ -57,7 +57,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         heaters = [zone.get(CONF_HEATER) for zone in zones]
     else:
         heaters = [entry.data.get(CONF_HEATER)]
-    sensor = entry.data.get(CONF_TEMPERATURE_SENSOR)
+    # Resolve the editable sensor before creating the runtime; related: config_flow.py, runtime.py.
+    sensor = entry.options.get(CONF_TEMPERATURE_SENSOR, entry.data.get(CONF_TEMPERATURE_SENSOR))
     if mode == MODE_MULTI_ZONE_INTEGRATED and (
         len(heaters) != entry.data.get(CONF_ROOM_COUNT) or len(heaters) < 2
     ):
@@ -137,6 +138,7 @@ async def _async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None
             )
             if (Settings.from_options(dict(entry.options)) == runtime.controller.settings
                     and optional_sensors_match
+                    and entry.options.get(CONF_TEMPERATURE_SENSOR, entry.data.get(CONF_TEMPERATURE_SENSOR)) == runtime.sensor
                     and (runtime.climate_targets is None or runtime.climate_targets == {
                         False: entry.options.get(CONF_CLIMATE_LOW),
                         True: entry.options.get(CONF_CLIMATE_HIGH),

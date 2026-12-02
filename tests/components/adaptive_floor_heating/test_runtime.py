@@ -530,6 +530,18 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.controller.mode, "off")
         self.assertIn("external_override", self.runtime.controller.faults)
 
+    # Reload only when the selected indoor sensor changes; related: __init__.py, config_flow.py.
+    async def test_indoor_sensor_option_requests_reload_and_is_used_by_new_runtime(self):
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        self.assertEqual(self.runtime.sensor, "sensor.room")
+        self.hass.config_entries.async_reload = AsyncMock()
+        self.entry.options["temperature_sensor"] = "sensor.other"
+        await self.integration._async_update_options(self.hass, self.entry)
+        self.hass.config_entries.async_reload.assert_awaited_once_with(self.entry.entry_id)
+        replacement = self.make_runtime(self.runtime.controller.settings)
+        self.assertEqual(replacement.sensor, "sensor.other")
+
     async def test_new_idle_climate_can_heat_without_skipping_later_cooldown(self):
         self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
         self.entry.data["heater"] = "climate.boiler"

@@ -75,7 +75,8 @@ class HeatingRuntime:
         # floor, while a long floor-heating run gets twice its runtime to coast.
         self._minimum_off_until: float | None = None
         self._reload_off_until = 0.0
-        self.sensor = entry.data[CONF_TEMPERATURE_SENSOR]
+        # Follow the selected indoor sensor after the safe reload; related: __init__.py, config_flow.py.
+        self.sensor = entry.options.get(CONF_TEMPERATURE_SENSOR, entry.data[CONF_TEMPERATURE_SENSOR])
         self.temperature_last_reported = None
         options = entry.options
         self.outdoor_sensor = options.get(CONF_OUTDOOR_TEMPERATURE_SENSOR)
@@ -745,9 +746,8 @@ class HeatingRuntime:
         self.curve_tracker.report_temperature(
             temperature, wall_now, outdoor_temperature=outdoor
         )
-        # Exclude the same rebound from measured peak learning; related: curve_learning.py, history.py.
-        if curve_cycle is not None and (curve_cycle.peak_rebound_reports >= 2 or
-                (curve_cycle.sunrise_peak_excess or {}).get("first_at") == wall_now):
+        # Keep the sunrise excess exclusion in both observers; related: curve_learning.py, history.py.
+        if curve_cycle is not None and (curve_cycle.sunrise_peak_excess or {}).get("first_at") == wall_now:
             self.observation.invalidate_cycle(self.curve_tracker.heater)
         self._queue_curve_results()
         self._update_sunrise_diagnostic(temperature, wall_now)
