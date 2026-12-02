@@ -59,7 +59,8 @@ CONF_HEAT_HOT_TOLERANCE = "heat_hot_tolerance"
 CONF_MIN_ON = "minimum_on_time"
 # Keep the persisted option key while applying the cap to every run; related: controller.py, runtime.py.
 CONF_INITIAL_MAX_ON_MINUTES = "initial_maximum_on_minutes"
-MIN_INITIAL_MAX_ON_MINUTES = 60
+MIN_INITIAL_MAX_ON_MINUTES = 30
+DEFAULT_INITIAL_MAX_ON_MINUTES = 60
 MAX_INITIAL_MAX_ON_MINUTES = 180
 CONF_MIN_OFF = "minimum_off_time"
 CONF_SENSOR_TIMEOUT = "sensor_timeout"

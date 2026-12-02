@@ -58,7 +58,7 @@ Confirmation time differs from Peak time: Peak time is the last real report of t
 | MAE over up to ten recent comparisons is greater than 0.5°C, or required evidence is missing | Apply the observation limit: six hours by default, adjustable from 1–12 hours in predictive operation settings. |
 | MAE is at most 0.5°C and the original forecast and sunrise information exist | Do not apply that time limit. After sunrise, more than 0.5°C above the frozen predicted Peak ends observation and excludes learning. |
 
-The policy is selected from evidence at OFF. Manual interruptions, invalid sensors, pre-Peak rebound and other termination rules also remain active.
+The policy is selected from evidence at OFF. Manual interruptions, invalid sensors and other termination rules also remain active.
 
 ## Sustained cooling observations
 

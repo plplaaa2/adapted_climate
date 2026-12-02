@@ -41,8 +41,6 @@ NEW_CYCLE_WEIGHT = 0.2
 MAX_RESIDUAL_RISE = 5.0
 MAX_BUCKET_DELTA = 3.0
 MAX_COOLING_SECONDS = 3 * 3600
-# Preserve rebound cancellation independently of Peak confirmation sensitivity; related: history.py.
-PEAK_REBOUND_DROP = 0.2
 HYBRID_BIN_MINUTES = 5
 MAX_HYBRID_RUNTIME_MINUTES = 1440
 MAX_HYBRID_INTERPOLATION_MINUTES = 10
@@ -136,8 +134,6 @@ class CurveCycle:
     slope_at_off: float | None = None
     off_context: dict | None = None
     peak_tracker: PeakTracker | None = None
-    peak_decline_seen: bool = False
-    peak_rebound_reports: int = 0
     sunrise_peak_excess: dict | None = None
     outdoor_temperature: float | None = None
     heating_outdoor_reports: list[tuple[float, float | None, float]] = field(default_factory=list)
@@ -1272,26 +1268,7 @@ class CurveTracker:
             if cycle.peak_tracker is not None:
                 cycle.candidate_peak_at = cycle.peak_tracker.peak_at
                 cycle.candidate_peak_temperature = cycle.peak_tracker.peak_temperature
-                # Reject two rises after an initial decline; related: history.py, frontend/panel.js.
-                if not confirmed and previous is not None and now > previous[0]:
-                    change = self.temperature - previous[1]
-                    if cycle.peak_decline_seen and change > 1e-9:
-                        cycle.peak_rebound_reports += 1
-                    elif change < -1e-9:
-                        cycle.peak_rebound_reports = 0
-                    cycle.peak_decline_seen |= (
-                        cycle.peak_tracker.decline_reports == 1
-                        and cycle.peak_tracker.peak_temperature - self.temperature >= PEAK_REBOUND_DROP - 1e-9
-                    )
-                    if cycle.peak_rebound_reports >= 2:
-                        reason = "REBOUND_BEFORE_PEAK_CONFIRMATION"
-                        cycle.invalid_reason = cycle.invalid_reason or reason
-                        if cycle.heating_saved:
-                            self._finish_late_hold(now, reason)
-                        else:
-                            self._finish_heating(now, reason)
-                        self.cycle = None
-                        return
+                # Continue observing rebounds until Peak or another termination; related: history.py, runtime.py.
             if cycle.hold_settings is None and self._finish_sunrise_cooling(now, cycle):
                 return
             self.advance(now)
