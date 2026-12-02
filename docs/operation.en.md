@@ -78,6 +78,8 @@ The schedule follows Home Assistant local time and can cross midnight. Equal sta
 
 Sunrise saving calculates its predictive stop runtime floor from dedicated samples. While those samples are limited, it scales the regular heating average to the temperature rise needed for Sunrise saving. The configured minimum ON time applies to both modes.
 
+If heating stops briefly and starts again during Sunrise Saving, the first run may have been too short to leave enough residual heat to bring the room to its target. In that case, initially set **Minimum heating time** to about 30 minutes and check whether the indoor temperature actually rises from residual heat after the heater stops. Then adjust the minimum heating time for the system based on the observed rise and whether the room reaches its target. This minimum also applies to regular heating, so check temperature changes in both modes after adjusting it.
+
 The **Solar gain** curve starts observing 60 minutes after Home Assistant's sunrise time. It records indoor temperature, solar elevation, and sunny conditions every five minutes while the heater is off. The peak is confirmed once at least 60 minutes have passed since the last peak reading and the temperature meets the decline criteria. A repeat reading at that maximum or a higher reading restarts the 60-minute wait. If the heater turns on, that observation ends.
 
 ## Learning readiness
