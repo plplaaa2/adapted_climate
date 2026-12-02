@@ -35,7 +35,7 @@ def _valid_runtime_limits(value) -> bool:
         "minimum", "measured_minimum", "average_minutes", "average_samples", "average_floor",
         "accepted_cycles", "base_reduction", "correction_reduction", "regular_average_minutes",
         "target_rise_ratio", "sample_count", "model_minutes", "configured_minimum", "shortfall_minimum",
-        "long_term_bracket_minimum", "applied_minimum",
+        "long_term_bracket_minimum", "applied_minimum", "shortfall_relief_minutes",
     }
     return (isinstance(value, dict) and set(labels).issubset(value)
             and all(value[key] in allowed for key, allowed in labels.items())

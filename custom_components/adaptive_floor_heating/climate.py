@@ -7,8 +7,8 @@ from homeassistant.const import ATTR_TEMPERATURE, UnitOfTemperature
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 
-from .const import DOMAIN, MAX_TARGET, MIN_TARGET, NAME
-from .entity_naming import entity_id
+from .const import DOMAIN, MAX_TARGET, MIN_TARGET
+from .entity_naming import device_name, entity_id
 from .curve_api import heating_curve_preview
 from .diagnostics import learning_summary
 
@@ -57,7 +57,7 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
         # Register the software thermostat; related: const.py and config_flow.py.
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
-            name=entry.title or NAME,
+            name=device_name(runtime.hass, entry),
             entry_type=DeviceEntryType.SERVICE,
         )
 

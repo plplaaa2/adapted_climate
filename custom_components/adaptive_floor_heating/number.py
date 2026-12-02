@@ -12,9 +12,8 @@ from .const import (
     DOMAIN,
     MAX_PEAK_OBSERVATION_HOURS,
     MIN_PEAK_OBSERVATION_HOURS,
-    NAME,
 )
-from .entity_naming import entity_id
+from .entity_naming import device_name, entity_id
 
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
@@ -43,7 +42,7 @@ class PeakObservationHoursNumber(NumberEntity):
         self.entity_id = entity_id(runtime.hass, entry, "number", "peak_observation_hours")
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)},
-            name=entry.title or NAME,
+            name=device_name(runtime.hass, entry),
             entry_type=DeviceEntryType.SERVICE,
         )
 

@@ -11,6 +11,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+from custom_components.adaptive_floor_heating.const import DOMAIN
 from custom_components.adaptive_floor_heating.controller import Settings
 from custom_components.adaptive_floor_heating.runtime import HeatingRuntime
 
@@ -80,6 +81,7 @@ def boundary_modules():
         "homeassistant.components.sensor",
         "homeassistant.components.binary_sensor",
         "homeassistant.helpers.device_registry",
+        "homeassistant.util",
         "homeassistant.helpers.entity_registry",
     )}
     for name in ("homeassistant", "homeassistant.helpers", "homeassistant.components"):
@@ -88,6 +90,15 @@ def boundary_modules():
     modules["homeassistant.helpers.storage"].Store = FakeStore
     # Mirror device metadata imports used by climate.py.
     modules["homeassistant.helpers.device_registry"].DeviceInfo = dict
+    modules["homeassistant.helpers.device_registry"].async_get = lambda hass: (
+        SimpleNamespace(
+            async_get_device_by_identifier=lambda identifier, config_entry_id: (
+                setattr(hass, "registered_device_lookup", (identifier, config_entry_id))
+                or getattr(hass, "registered_device", None)
+            )
+        )
+    )
+    modules["homeassistant.util"].slugify = lambda name: name.lower().replace(" ", "_")
     modules["homeassistant.helpers.device_registry"].DeviceEntryType = SimpleNamespace(SERVICE="service")
     modules["homeassistant.helpers.entity_registry"].async_get = lambda hass: hass.entity_registry
     modules["homeassistant.helpers.entity_registry"].async_entries_for_config_entry = (
@@ -518,6 +529,18 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertEqual(self.runtime.controller.mode, "off")
         self.assertIn("external_override", self.runtime.controller.faults)
+
+    # Reload only when the selected indoor sensor changes; related: __init__.py, config_flow.py.
+    async def test_indoor_sensor_option_requests_reload_and_is_used_by_new_runtime(self):
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        self.assertEqual(self.runtime.sensor, "sensor.room")
+        self.hass.config_entries.async_reload = AsyncMock()
+        self.entry.options["temperature_sensor"] = "sensor.other"
+        await self.integration._async_update_options(self.hass, self.entry)
+        self.hass.config_entries.async_reload.assert_awaited_once_with(self.entry.entry_id)
+        replacement = self.make_runtime(self.runtime.controller.settings)
+        self.assertEqual(replacement.sensor, "sensor.other")
 
     async def test_new_idle_climate_can_heat_without_skipping_later_cooldown(self):
         self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
@@ -2360,6 +2383,26 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             decision = self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now)
             self.assertEqual(decision.state, "HEATING")
             self.assertEqual(self.runtime.hybrid_control_support["reason"], "BELOW_TARGET")
+        # Verify the shortfall extension remains reserved while residual control can recover half; related: runtime.py.
+        self.runtime._clear_runtime_off_schedule()
+        with patch.object(model, "shortfall_minimum", return_value=42), patch.object(
+            self.runtime, "_hybrid_peak", return_value=(forecast, 4)
+        ):
+            heating = Decision(True, "HEATING")
+            self.assertEqual(self.runtime._apply_curve_prediction(heating, now).state, "HEATING")
+            plan = self.runtime.runtime_off_plan
+            self.assertEqual(plan["planned_minutes"], 42)
+            base = plan["runtime_shutdown_limits"]["model_minutes"]
+            midpoint = (base + 42) / 2
+            eligible = self.runtime.actuator.changed_at + midpoint * 60
+            self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible - 1).state, "HEATING")
+            self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible + 1).state, "PREDICTIVE_OFF")
+            self.assertEqual(self.runtime.hybrid_control_support["action"], "early_off")
+            self.assertEqual(self.runtime.runtime_off_plan["planned_minutes"], 42)
+            with patch.object(self.runtime, "_hybrid_peak", return_value=(None, 0)):
+                self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible + 1).state, "HEATING")
+                cutoff = self.runtime.actuator.changed_at + 42 * 60
+                self.assertEqual(self.runtime._apply_curve_prediction(heating, cutoff).state, "PREDICTIVE_OFF")
         self.runtime.last_off_prediction = {"off_at": wall, "predictions": {"curve": forecast["predicted_peak"]},
                                             "off_model": "hybrid", "peak_forecast": forecast,
                                             "off_control": control,
@@ -3118,35 +3161,29 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.last_peak_comparison["predictions"], {})
         self.assertEqual(self.calls, [])
 
-    def test_entity_ids_gain_room_numbers_when_second_entry_is_added(self):
-        from custom_components.adaptive_floor_heating.entity_naming import entity_id, update_registered_ids
+    def test_device_naming_preserves_registered_name_and_ignores_entry_count_for_new_ids(self):
+        from custom_components.adaptive_floor_heating.entity_naming import device_name, entity_id
 
         second = self.new_entry("two")
+        second.data["device_name"] = "Kitchen Heating"
+        self.assertEqual(device_name(self.hass, self.entry), self.entry.title)
+        self.assertEqual(
+            self.hass.registered_device_lookup,
+            ((DOMAIN, self.entry.entry_id), self.entry.entry_id),
+        )
+        self.assertEqual(device_name(self.hass, second), "Kitchen Heating")
+        self.hass.registered_device = SimpleNamespace(name="Original name", name_by_user="My heating")
+        self.assertEqual(device_name(self.hass, self.entry), "Original name")
         self.hass.config_entries.async_entries = lambda domain: [self.entry, second]
         self.assertEqual(
-            entity_id(self.hass, self.entry, "sensor", "learning_status"),
-            "sensor.adaptive_heating_climate_room_1_learning_status",
+            entity_id(self.hass, second, "climate", ""),
+            "climate.kitchen_heating",
         )
+        self.hass.config_entries.async_entries = lambda domain: [second]
         self.assertEqual(
-            entity_id(self.hass, second, "select", "prediction_mode"),
-            "select.adaptive_heating_climate_room_2_prediction_mode",
+            entity_id(self.hass, second, "sensor", "learning_status"),
+            "sensor.kitchen_heating_learning_status",
         )
-        first_sensor = SimpleNamespace(
-            unique_id="one_learning_status", platform="adaptive_floor_heating",
-            domain="sensor", entity_id="sensor.adaptive_heating_climate_learning_status",
-        )
-        updates = []
-        self.hass.entity_registry = SimpleNamespace(
-            entries={"one": [first_sensor], "two": []},
-            async_update_entity=lambda old, *, new_entity_id: updates.append((old, new_entity_id)),
-        )
-        from homeassistant.helpers import entity_registry as er
-        with patch.object(er, "async_entries_for_config_entry", side_effect=lambda reg, ident: reg.entries[ident]):
-            update_registered_ids(self.hass)
-        self.assertEqual(updates, [(
-            "sensor.adaptive_heating_climate_learning_status",
-            "sensor.adaptive_heating_climate_room_1_learning_status",
-        )])
 
     async def test_predictive_off_waits_for_minimum_on_time(self):
         from custom_components.adaptive_floor_heating.curve_learning import CurveStandards

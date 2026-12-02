@@ -10,7 +10,7 @@
 
 ## Configuration changes
 
-Integration options let you change temperature differentials, operating and protection times, HOME/AWAY temperatures, the outdoor temperature sensor, and the weather entity used for sunrise learning. Climate options also let you change the external thermostat's lower and upper setpoints. Review the summary on the final **Confirm settings** screen before saving. Saving options stops heating and reloads the integration, so wait for active learning to finish.
+Integration options let you change temperature differentials, operating and protection times, HOME/AWAY temperatures, the indoor and outdoor temperature sensors, and the weather entity used for sunrise learning. Climate options also let you change the external thermostat's lower and upper setpoints. Review the summary on the final **Confirm settings** screen before saving. Saving options stops heating and reloads the integration, so wait for active learning to finish.
 
 Use the Climate or panel for routine target, mode and preset changes. Predictive operation settings contain Predictive ON, the Peak observation limit and the sunrise-saving schedule.
 

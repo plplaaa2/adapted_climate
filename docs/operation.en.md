@@ -43,6 +43,10 @@ The measured runtime floor may be relaxed by up to 20% before ten accepted heati
 
 For regular heating, the final runtime respects the configured minimum ON time, 60% of the latest ten eligible runtimes, and the existing shortfall floor. Only accepted cycles without a control-learning hold enter the average. A runtime below 60% of the average available when heating starts is excluded from the average. Eligibility for prediction learning is assessed independently. The average is shared across outdoor bands and survives restarts and detail cleanup.
 
+A floor set by a single shortfall can be reduced by up to two minutes after two successive confirmed overshoots under similar conditions. At least one of those cycles must have stopped on a schedule extended by the shortfall. Both cycles must have been confirmed before the current heating run started.
+
+In **Prediction Analysis**, the stop error is the measured peak minus the stop target saved for that cycle. Errors within ±0.1°C are within range. Larger positive or negative errors are overshoots or undershoots. Retained cycles count when both the stop target and confirmed peak are available.
+
 ## Peak confirmation and observation termination
 
 A real sensor report must fall **at least 0.1°C below the maximum**, followed by another real report falling **at least 0.1°C from the previous report**. For `23.9 → 23.8 → 23.7°C`, 23.9°C becomes the confirmed Peak. Repeated low values or elapsed time alone do not confirm it. An actual heating response must also have been observed.
@@ -54,7 +58,7 @@ Confirmation time differs from Peak time: Peak time is the last real report of t
 | MAE over up to ten recent comparisons is greater than 0.5°C, or required evidence is missing | Apply the observation limit: six hours by default, adjustable from 1–12 hours in predictive operation settings. |
 | MAE is at most 0.5°C and the original forecast and sunrise information exist | Do not apply that time limit. After sunrise, more than 0.5°C above the frozen predicted Peak ends observation and excludes learning. |
 
-The policy is selected from evidence at OFF. Manual interruptions, invalid sensors, pre-Peak rebound and other termination rules also remain active.
+The policy is selected from evidence at OFF. Manual interruptions, invalid sensors and other termination rules also remain active.
 
 ## Sustained cooling observations
 
@@ -73,6 +77,8 @@ Enable Sunrise saving in predictive operation settings and save both start and e
 The schedule follows Home Assistant local time and can cross midnight. Equal start and end times disable the scheduled window. Sunrise-saving cycles contribute their heating intervals to the dedicated **Sunrise saving heating** curve in Learning Analysis. Confirmed peaks near the setpoint contribute separate residual samples, with an initial goal of 10.
 
 Sunrise saving calculates its predictive stop runtime floor from dedicated samples. While those samples are limited, it scales the regular heating average to the temperature rise needed for Sunrise saving. The configured minimum ON time applies to both modes.
+
+If heating stops briefly and starts again during Sunrise Saving, the first run may have been too short to leave enough residual heat to bring the room to its target. In that case, initially set **Minimum heating time** to about 30 minutes and check whether the indoor temperature actually rises from residual heat after the heater stops. Then adjust the minimum heating time for the system based on the observed rise and whether the room reaches its target. This minimum also applies to regular heating, so check temperature changes in both modes after adjusting it.
 
 The **Solar gain** curve starts observing 60 minutes after Home Assistant's sunrise time. It records indoor temperature, solar elevation, and sunny conditions every five minutes while the heater is off. The peak is confirmed once at least 60 minutes have passed since the last peak reading and the temperature meets the decline criteria. A repeat reading at that maximum or a higher reading restarts the 60-minute wait. If the heater turns on, that observation ends.
 

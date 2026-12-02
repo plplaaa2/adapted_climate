@@ -1,12 +1,21 @@
 """Build short entity IDs; related: __init__.py, climate.py, sensor.py, select.py."""
 
-import logging
+from .const import CONF_DEVICE_NAME, DOMAIN, MODE_MULTI_ZONE_INTEGRATED, MODE_STANDALONE, NAME
 
-from .const import DOMAIN, MODE_MULTI_ZONE_INTEGRATED, MODE_STANDALONE
-
-_LOGGER = logging.getLogger(__name__)
 _PREFIX = "adaptive_heating_climate"
 _MODES = (MODE_STANDALONE, MODE_MULTI_ZONE_INTEGRATED)
+
+
+def device_name(hass, entry) -> str:
+    """Preserve the registered name; related: device_registry.py, test_runtime.py."""
+    from homeassistant.helpers import device_registry as dr
+
+    device = dr.async_get(hass).async_get_device_by_identifier(
+        (DOMAIN, entry.entry_id), entry.entry_id
+    )
+    if device is not None and device.name is not None:
+        return device.name
+    return entry.data.get(CONF_DEVICE_NAME) or entry.title or NAME
 
 
 def active_entries(hass):
@@ -19,6 +28,13 @@ def active_entries(hass):
 
 def entity_id(hass, entry, platform: str, key: str) -> str:
     """Suggest a compact ID without changing the stable unique ID."""
+    # HA keeps registered IDs and resolves new collisions. Related: config_flow.py, __init__.py.
+    if name := entry.data.get(CONF_DEVICE_NAME):
+        from homeassistant.util import slugify
+
+        prefix = slugify(name) or _PREFIX
+        return f"{platform}.{prefix}" + (f"_{key}" if key else "")
+
     entries = active_entries(hass)
     prefix = _PREFIX
     if len(entries) > 1:
@@ -28,27 +44,3 @@ def entity_id(hass, entry, platform: str, key: str) -> str:
         )
         prefix = f"{prefix}_room_{room_number}"
     return f"{platform}.{prefix}" + (f"_{key}" if key else "")
-
-
-def update_registered_ids(hass) -> None:
-    """Rename the first room when another config entry joins; related: __init__.py."""
-    from homeassistant.helpers import entity_registry as er
-
-    registry = er.async_get(hass)
-    for entry in active_entries(hass):
-        for registered in er.async_entries_for_config_entry(registry, entry.entry_id):
-            prefix = f"{entry.entry_id}_"
-            if not registered.unique_id.startswith(prefix) or registered.platform != DOMAIN:
-                continue
-            key = registered.unique_id[len(prefix):]
-            if registered.domain == "climate" and key == "climate":
-                key = ""
-            elif registered.domain not in ("sensor", "binary_sensor", "select", "switch", "button", "time"):
-                continue
-            desired = entity_id(hass, entry, registered.domain, key)
-            if registered.entity_id == desired:
-                continue
-            try:
-                registry.async_update_entity(registered.entity_id, new_entity_id=desired)
-            except ValueError:
-                _LOGGER.warning("Entity ID %s is occupied; keeping %s", desired, registered.entity_id)

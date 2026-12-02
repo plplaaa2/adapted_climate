@@ -75,7 +75,8 @@ class HeatingRuntime:
         # floor, while a long floor-heating run gets twice its runtime to coast.
         self._minimum_off_until: float | None = None
         self._reload_off_until = 0.0
-        self.sensor = entry.data[CONF_TEMPERATURE_SENSOR]
+        # Follow the selected indoor sensor after the safe reload; related: __init__.py, config_flow.py.
+        self.sensor = entry.options.get(CONF_TEMPERATURE_SENSOR, entry.data[CONF_TEMPERATURE_SENSOR])
         self.temperature_last_reported = None
         options = entry.options
         self.outdoor_sensor = options.get(CONF_OUTDOOR_TEMPERATURE_SENSOR)
@@ -745,9 +746,8 @@ class HeatingRuntime:
         self.curve_tracker.report_temperature(
             temperature, wall_now, outdoor_temperature=outdoor
         )
-        # Exclude the same rebound from measured peak learning; related: curve_learning.py, history.py.
-        if curve_cycle is not None and (curve_cycle.peak_rebound_reports >= 2 or
-                (curve_cycle.sunrise_peak_excess or {}).get("first_at") == wall_now):
+        # Keep the sunrise excess exclusion in both observers; related: curve_learning.py, history.py.
+        if curve_cycle is not None and (curve_cycle.sunrise_peak_excess or {}).get("first_at") == wall_now:
             self.observation.invalidate_cycle(self.curve_tracker.heater)
         self._queue_curve_results()
         self._update_sunrise_diagnostic(temperature, wall_now)
@@ -1174,14 +1174,14 @@ class HeatingRuntime:
             else:
                 self.curve_fallback_reason = None
                 decision = curve_decision
-        # Apply remembered shortfalls to every predictive OFF path, including a committed cutoff.
+        # Apply the same start-bounded shortfall evidence to every predictive OFF path.
         # Related: curve_learning.py, curve_storage.py.
         cycle = self.curve_tracker.cycle
         if (decision.state == "PREDICTIVE_OFF" and self.curve_store is not None and not self.sunrise_saving_active
                 and cycle is not None and cycle.baseline is not None):
             minimum = self.curve_store.model.shortfall_minimum(
                 cycle.baseline, self._predictive_off_target(),
-                self.curve_tracker.heating_weather(time.time()), time.time())
+                self.curve_tracker.heating_weather(time.time()), time.time(), started_at=cycle.started_at)
             if now - self.actuator.changed_at < minimum * 60:
                 self.curve_fallback_reason = "PREVIOUS_HEATING_SHORTFALL"
                 decision = Decision(True, "HEATING", self.actuator.changed_at + minimum * 60)
@@ -1546,14 +1546,25 @@ class HeatingRuntime:
             "forecast_available": forecast is not None,
         }
         self.hybrid_control_support = control
+        # Let residual forecasts recover half of the shortfall extension; related: curve_learning.py and test_runtime.py.
+        live = self.off_prediction or {}
+        early_minimum = max(live.get("runtime_control_minimum") or 0, live.get("shortfall_minimum") or 0)
+        reserved_limits = plan.get("runtime_shutdown_limits", {}) if plan else {}
+        if reserved_limits.get("planned_by") == "shortfall":
+            bracket = reserved_limits["long_term_bracket_minimum"]
+            learned = reserved_limits["minimum"] if bracket is None else reserved_limits["average_floor"]
+            base = max(reserved_limits["model_minutes"], reserved_limits["configured_minimum"],
+                       learned or 0, bracket or 0)
+            early_minimum = (base + planned_minutes) / 2
+            live_limits = live.get("runtime_shutdown_limits") or {}
+            live_bracket = live_limits.get("long_term_bracket_minimum")
+            live_learned = live_limits.get("minimum") if live_bracket is None else live_limits.get("average_floor")
+            early_minimum = max(early_minimum, live_learned or 0, live_bracket or 0)
         if forecast is None:
             control["reason"] = "INSUFFICIENT_HYBRID_EVIDENCE"
         elif plan is None:
             control["reason"] = "NO_RUNTIME_PLAN"
-        elif not at_cutoff and (minimum_on or (now - self.actuator.changed_at) / 60 < max(
-            (self.off_prediction or {}).get("runtime_control_minimum") or 0,
-            (self.off_prediction or {}).get("shortfall_minimum") or 0,
-        )):
+        elif not at_cutoff and (minimum_on or (now - self.actuator.changed_at) / 60 < early_minimum):
             control["reason"] = "BELOW_MEASURED_RUNTIME"
         elif not at_cutoff and forecast["predicted_peak"] < target:
             control["reason"] = "BELOW_TARGET"
@@ -1603,6 +1614,16 @@ class HeatingRuntime:
                 "regular_average_minutes": average, "target_rise_ratio": ratio,
                 "sample_count": len(sunrise.runtime_samples) if sunrise is not None else 0}
 
+    # Preserve the applied shortfall reduction for diagnostics; related: curve_learning.py, storage.py, panel.js.
+    def _off_shortfall_evidence(self, model, cycle, target, outdoor, wall_now):
+        if self.sunrise_saving_active:
+            return 0.0, 0.0
+        original = model.shortfall_minimum(cycle.baseline, target, outdoor, wall_now)
+        if not original:
+            return 0.0, 0.0
+        minimum = model.shortfall_minimum(cycle.baseline, target, outdoor, wall_now, started_at=cycle.started_at)
+        return minimum, max(0.0, original - minimum)
+
     def _runtime_limit_evidence(self, limits, model_minutes, shortfall, *, bracket=None):
         """Record which candidate determined the cutoff; related: curve_storage.py and panel.js."""
         configured = self.controller.settings.minimum_on_time / 60
@@ -1639,9 +1660,12 @@ class HeatingRuntime:
                     and self.runtime_off_plan is not None else None)
         outdoor = (self.runtime_off_plan.get("outdoor_temperature") if reserved is not None
                    else self._optional_temperature(self.outdoor_sensor, now))
-        failure_minimum = 0.0 if self.sunrise_saving_active else model.shortfall_minimum(
-            cycle.baseline, target, self.curve_tracker.heating_weather(time.time()), time.time())
+        wall_now = time.time()
+        failure_minimum, relief = self._off_shortfall_evidence(
+            model, cycle, target, self.curve_tracker.heating_weather(wall_now), wall_now)
         limits = self._off_runtime_limits(model, outdoor, cycle.baseline, target)
+        if relief:
+            limits["shortfall_relief_minutes"] = relief
         limits["prediction_source"] = "regular_runtime"
         if limits["source"] == "sunrise_saving":
             sunrise_model = self.curve_store.sunrise_runtime_model
@@ -1746,9 +1770,10 @@ class HeatingRuntime:
             return None
         group, (left, before), (right, after) = segment
         model_minutes = left + (right - left) * (rise - before) / (after - before)
-        failure_minimum = 0.0 if self.sunrise_saving_active else model.shortfall_minimum(
-            cycle.baseline, target, outdoor, wall_now)
+        failure_minimum, relief = self._off_shortfall_evidence(model, cycle, target, outdoor, wall_now)
         limits = self._off_runtime_limits(model, outdoor, cycle.baseline, target)
+        if relief:
+            limits["shortfall_relief_minutes"] = relief
         limits["prediction_source"] = "long_term_runtime"
         limits = self._runtime_limit_evidence(limits, model_minutes, failure_minimum, bracket=left)
         required = max(model_minutes, limits["applied_minimum"])
