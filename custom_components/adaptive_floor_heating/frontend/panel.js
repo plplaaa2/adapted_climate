@@ -50,7 +50,7 @@ function afhStartPredictionText(start, unit) {
   const reasons = {
     learning_unavailable:"학습 저장소 사용 불가", temperature_unavailable:"실내 온도 확인 불가",
     peak_unconfirmed:"이번 정지 구간의 최고점 확인 대기", observation_invalid:"이번 정지 구간의 관측 중단",
-    response_delay_missing:"난방 반응 지연 근거 부족", cooling_coverage_missing:"반응 지연 전체를 덮는 냉각 학습 부족",
+    response_delay_missing:"난방 반응 지연 근거 부족", cooling_coverage_missing:"반응 지연 전체를 덮는 냉각 학습 부족", slope_unavailable:"최근 온도 변화 관측 부족",
   };
   const reason = start.status === "insufficient_data" ? reasons[start.reason] : null;
   const parts = [reason ? `${reason} · 기본 시작 기준 사용` : status[start.status] || "대기"];
@@ -63,6 +63,7 @@ function afhStartPredictionText(start, unit) {
   const group = groups[start.outdoor_group];
   if (start.cooling_source === "outdoor") parts.push(`외기별 냉각 (${group || "현재 구간"})`);
   if (start.cooling_source === "global") parts.push(group ? `공통 냉각 (외기 ${group} 구간 근거 부족)` : "공통 냉각");
+  if (start.cooling_source === "slope") parts.push("최근 온도 변화율");
   const layers = {blended:"장기+최근 학습", long_term:"장기 학습", current:"최근 학습", legacy:"기존 평균"};
   const used = Array.isArray(start.cooling_layers) ? start.cooling_layers.map(layer => layers[layer]).filter(Boolean) : [];
   if (used.length) parts.push(`${used.join(" / ")}${used.length > 1 ? " (5분 구간별)" : ""}`);

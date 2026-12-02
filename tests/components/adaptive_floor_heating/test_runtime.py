@@ -9,7 +9,7 @@ import sys
 import types
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, PropertyMock, patch
 
 from custom_components.adaptive_floor_heating.const import DOMAIN
 from custom_components.adaptive_floor_heating.controller import Settings
@@ -446,8 +446,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(on.extra_state_attributes["required_runtime_samples"], 10)
             model.load_runtime_samples(samples + [(40, 1.2, 10)])
             model.buckets["COOLING"] = {0: (-.1, 3)}
-            self.assertFalse(on.is_on)
-            self.assertEqual(on.extra_state_attributes["reason"], "cooling_coverage_missing")
+            self.assertTrue(on.is_on)
+            self.assertEqual(on.extra_state_attributes["available_models"], ["temperature_slope"])
             model.buckets["COOLING"][1] = (-.1, 3)
             self.runtime.prediction_mode = "eco"
             self.runtime.sunrise_enabled = False
@@ -455,7 +455,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.runtime._notify()
             self.assertTrue(all(entity.is_on and entity.writes == 1 for entity in (off, on)))
             self.assertEqual(off.extra_state_attributes["sample_count"], 10)
-            self.assertEqual(on.extra_state_attributes["available_models"], ["global_cooling"])
+            self.assertEqual(on.extra_state_attributes["available_models"], ["global_cooling", "temperature_slope"])
             model.load_runtime_samples([(20, .4, 10), (30, .8, 10), (40, 1.2, 10)] * 3)
             self.assertFalse(sunrise.is_on)
             self.assertEqual(sunrise.extra_state_attributes["required_runtime_samples"], 10)
@@ -2642,7 +2642,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(model.predict_cooling_delta(5, 10), .05)
             del model.buckets["COOLING"][2]
             self.assertEqual(self.runtime._apply_curve_prediction(base, now).state, "IDLE")
-            self.assertEqual(self.runtime.start_prediction["reason"], "cooling_coverage_missing")
+            self.assertEqual(self.runtime.start_prediction["reason"], "slope_unavailable")
         model.buckets["COOLING"] = {i: (-0.1, 3) for i in range(6)}
         self.runtime._minimum_off_until = now + 60
         self.assertEqual(self.runtime._apply_curve_prediction(base, now).state, "IDLE")
@@ -2655,7 +2655,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.controller.temperature = 22.8
         with patch("custom_components.adaptive_floor_heating.runtime.time.time", return_value=wall):
             self.assertEqual(self.runtime._apply_curve_prediction(base, now).state, "IDLE")
-            self.assertEqual(self.runtime.start_prediction["reason"], "peak_unconfirmed")
+            self.assertEqual(self.runtime.start_prediction["reason"], "slope_unavailable")
             self.runtime.curve_tracker.cycle = None
             self.runtime.curve_tracker.last_off_at = wall-600
             self.assertEqual(self.runtime._apply_curve_prediction(base, now).state, "IDLE")
@@ -2666,9 +2666,41 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         model.buckets["COOLING"].clear()
         self.assertEqual(self.runtime._apply_curve_prediction(base, now).state, "IDLE")
         self.assertEqual(self.runtime.start_prediction["status"], "insufficient_data")
-        self.assertEqual(self.runtime.start_prediction["reason"], "cooling_coverage_missing")
+        self.assertEqual(self.runtime.start_prediction["reason"], "slope_unavailable")
         self.assertEqual(self.runtime.start_prediction["response_delay_minutes"], 20)
         self.assertNotIn("cooling_layers", self.runtime.start_prediction)
+        self.runtime.curve_store = None
+
+    # Use recent cooling when the current OFF period has no usable curve; related: runtime.py, history.py.
+    async def test_predictive_start_falls_back_to_recent_slope(self):
+        from custom_components.adaptive_floor_heating.controller import Decision
+        from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
+        await self.runtime.async_start()
+        now = self.hass.loop.time()
+        model = CurveStandards()
+        model.load_runtime_samples([(30, .4, 20)] * 10)
+        self.runtime.curve_store = SimpleNamespace(model=model)
+        self.runtime.prediction_mode = "comfort"
+        self.runtime.controller.target = 23
+        self.runtime.controller.temperature = 22.6
+        self.runtime.actuator.changed_at = now - 7200
+        self.runtime.curve_tracker.cycle = None
+        base = Decision(False, "IDLE")
+        with patch.object(type(self.runtime.observation), "temperature_slope", new_callable=PropertyMock) as slope:
+            for value, expected in ((-.4, "PREDICTIVE_ON"), (-.1, "IDLE"), (0, "IDLE"), (.2, "IDLE")):
+                slope.return_value = value
+                result = self.runtime._predictive_start(base, now)
+                self.assertEqual(result.state, expected)
+                self.assertEqual(self.runtime.start_prediction["cooling_source"], "slope")
+            slope.return_value = None
+            self.assertEqual(self.runtime._predictive_start(base, now), base)
+            self.assertEqual(self.runtime.start_prediction["reason"], "slope_unavailable")
+        # Exercise real five-minute observations after startup without a Peak anchor.
+        self.runtime.observation.history.clear()
+        for at, temperature in ((now - 600, 22.8), (now - 300, 22.7), (now, 22.6)):
+            self.runtime.observation.report_temperature(temperature, at)
+        self.assertEqual(self.runtime._predictive_start(base, now).state, "PREDICTIVE_ON")
+        self.assertAlmostEqual(self.runtime.start_prediction["temperature_slope"], -1.2)
         self.runtime.curve_store = None
 
     async def test_matched_off_response_does_not_control_runtime_model(self):
