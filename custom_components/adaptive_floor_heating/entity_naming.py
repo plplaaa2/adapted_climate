@@ -7,10 +7,12 @@ _MODES = (MODE_STANDALONE, MODE_MULTI_ZONE_INTEGRATED)
 
 
 def device_name(hass, entry) -> str:
-    """Preserve the registered integration name; related: all entity platforms."""
+    """Preserve the registered name; related: device_registry.py, test_runtime.py."""
     from homeassistant.helpers import device_registry as dr
 
-    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, entry.entry_id)})
+    device = dr.async_get(hass).async_get_device_by_identifier(
+        (DOMAIN, entry.entry_id), entry.entry_id
+    )
     if device is not None and device.name is not None:
         return device.name
     return entry.data.get(CONF_DEVICE_NAME) or entry.title or NAME
