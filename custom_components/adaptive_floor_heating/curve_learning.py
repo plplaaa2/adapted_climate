@@ -392,6 +392,7 @@ class CurveStandards:
         self.runtime_average_samples: list[float] = []
         self.runtime_accepted_cycles = 0
         self.shortfall_samples: list[tuple[float, float, float, float | None, float]] = []
+        self.held_shortfall_samples: list[tuple[float, float, float, float, float, float]] = []
         self.stop_target_samples: list[StopTargetSample] = []
         # Completed normal-cycle additive features; related: peak_prediction.py, curve_storage.py.
         self.peak_samples: list[dict] = []
@@ -515,6 +516,7 @@ class CurveStandards:
         self.peak_samples = [row for row in self.peak_samples if row["completed"] >= cutoff]
         self.runtime_samples = [row for row in self.runtime_samples if row[3] is None or row[3] >= cutoff]
         self.shortfall_samples = [row for row in self.shortfall_samples if row[4] >= cutoff]
+        self.held_shortfall_samples = [row for row in self.held_shortfall_samples if row[5] >= cutoff]
         self.stop_target_samples = [row for row in self.stop_target_samples if row.ended >= cutoff]
         self._prune_runtime_weights()
 
@@ -694,17 +696,41 @@ class CurveStandards:
                 "accepted_cycles": count, "base_reduction": base, "correction_reduction": correction}
 
     # Allow one bounded reduction after repeated overshoot; related: curve_storage.py, runtime.py.
+    # Corroborate held misses without changing single-miss relief; related: curve_storage.py, runtime.py.
+    def _held_shortfall_minimum(self, start: float, target: float, outdoor: float | None,
+                                started_at: float) -> float:
+        bucket = heating_outdoor_bucket(outdoor)
+        if bucket is None:
+            return 0.0
+        matches = [
+            row for row in self.held_shortfall_samples
+            if 0 < started_at - row[5] <= 14 * 86400
+            and abs(start - row[2]) <= .5 and abs(target - row[3]) <= .25
+            and heating_outdoor_bucket(row[4]) == bucket
+        ]
+        # Prioritize temperature similarity, then recency and a stable physical-stop key.
+        matches.sort(key=lambda row: (
+            abs(start - row[2]) / .5 + abs(target - row[3]) / .25 + abs(outdoor - row[4]) / 5,
+            -row[5], row[0],
+        ))
+        for index, (off_at, minutes, baseline, goal, _, _) in enumerate(matches):
+            for other in matches[index + 1:]:
+                if off_at != other[0] and abs(baseline - other[2]) <= .5 and abs(goal - other[3]) <= .25:
+                    return max(minutes, other[1]) + 5
+        return 0.0
+
     def shortfall_minimum(self, start: float, target: float, outdoor: float | None, now: float,
-                          *, started_at: float | None = None) -> float:
+                          *, started_at: float | None = None, relax: bool = True) -> float:
         """Keep the shortfall fallback and relax a single extension when later outcomes support it."""
         bucket = heating_outdoor_bucket(outdoor)
         matches = [(minutes + 5, ended, weather) for minutes, baseline, goal, weather, ended in self.shortfall_samples
                    if 0 <= now - ended <= 14 * 86400 and abs(start - baseline) <= .5
                    and abs(target - goal) <= .25 and heating_outdoor_bucket(weather) in (None, bucket)]
         minimum, failure_at, failure_outdoor = max(matches, key=lambda item: item[0], default=(0.0, 0.0, None))
-        if (len(matches) != 1 or bucket is None or heating_outdoor_bucket(failure_outdoor) is None
+        held_minimum = self._held_shortfall_minimum(start, target, outdoor, started_at if started_at is not None else now)
+        if (not relax or len(matches) != 1 or bucket is None or heating_outdoor_bucket(failure_outdoor) is None
                 or started_at is None or failure_at >= started_at):
-            return minimum
+            return max(minimum, held_minimum)
         recent = {}
         for sample in self.stop_target_samples:
             if (failure_at < sample.ended < started_at and started_at - sample.ended <= 14 * 86400
@@ -715,8 +741,8 @@ class CurveStandards:
                     break
         if (len(recent) == 2 and all(stop_target_outcome(sample.error) == "overshoot" for sample in recent.values())
                 and any(sample.shortfall_extended for sample in recent.values())):
-            return minimum - SHORTFALL_RELIEF_MINUTES
-        return minimum
+            minimum -= SHORTFALL_RELIEF_MINUTES
+        return max(minimum, held_minimum)
 
     def _runtime_segment(self, value: float, *, inverse: bool,
                          points: list[tuple[float, float]]) -> tuple[float, float, float, float] | None:

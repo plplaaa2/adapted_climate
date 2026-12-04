@@ -396,6 +396,33 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('prediction_comparison', response['cycles'][0]['analysis'])
         self.assertEqual(response['accuracy'], {'count': 0, 'mean_absolute_error': None})
 
+    # Verify held misses remain independent of ordinary learning; related: curve_learning.py, curve_storage.py.
+    async def test_held_shortfall_requires_two_confirmed_misses(self):
+        first = CurveResult(
+            "held-first", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "COMFORT", 100, 2350, 3600, 4000,
+            {0: 0, 1: .1}, .7, None, start_temperature=22.7, off_temperature=22.5,
+            peak_temperature=23.2, target_peak_temperature=23.5, outdoor_mean=5.3,
+        )
+        second = replace(
+            first, cycle_id="held-second", started_at=5000, off_at=7394, peak_at=8000,
+            ended_at=9000, peak_temperature=23.3, target_peak_temperature=23.0,
+        )
+        with patch("custom_components.adaptive_floor_heating.curve_storage.control_hold",
+                   return_value="INCONSISTENT_RESIDUAL"):
+            await self.store.save(first)
+            await self.store.save(replace(first, cycle_id="held-first-duplicate"))
+            await self.store.save(second)
+            self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000), 0)
+            await self.store.save(replace(second, cycle_id="held-second-undershoot", target_peak_temperature=23.5))
+            self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000, started_at=8500), 0)
+            self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, 4.9, 10000), 0)
+            self.assertAlmostEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000), 44.9)
+            await self.store.open()
+            self.assertAlmostEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000), 44.9)
+            self.assertEqual(self.store.model.shortfall_samples, [])
+            self.assertEqual(self.store.model.runtime_samples, [])
+
     # Cover repeated stop evidence, raw retention, and idempotent restoration; related: curve_learning.py, runtime.py.
     async def test_retained_stop_outcomes_relax_only_one_shortfall(self):
         start = 100
