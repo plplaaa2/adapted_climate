@@ -81,7 +81,7 @@ const assert=require("node:assert/strict");const path=require("node:path");
       window.panel.learningData.curves.SUNRISE_HEATING = {current, long_term:[], accepted:4, residual_samples:2};
     });
     await card.locator(".learning-kind").selectOption("SOLAR_GAIN");
-    assert.match(await card.locator("svg").textContent(), /일출부터 경과시간/);
+    assert.match(await card.locator("svg").textContent(), /상승 시작부터 경과시간/);
     assert.match(await card.locator(".sunrise-learning-samples").textContent(), /유효 일출 표본 3/);
     await card.locator(".learning-kind").selectOption("SUNRISE_HEATING");
     assert.match(await card.locator(".sunrise-learning-samples").textContent(), /유효 가동 표본 4.*유효 잔열 표본 2 \/ 10/);

@@ -1636,7 +1636,10 @@ class HeatingRuntime:
     def _off_shortfall_evidence(self, model, cycle, target, outdoor, wall_now):
         if self.sunrise_saving_active:
             return 0.0, 0.0
-        original = model.shortfall_minimum(cycle.baseline, target, outdoor, wall_now)
+        # Use the same evidence cutoff with and without relief; related: curve_learning.py.
+        original = model.shortfall_minimum(
+            cycle.baseline, target, outdoor, wall_now, started_at=cycle.started_at, relax=False,
+        )
         if not original:
             return 0.0, 0.0
         minimum = model.shortfall_minimum(cycle.baseline, target, outdoor, wall_now, started_at=cycle.started_at)
@@ -1973,10 +1976,8 @@ class HeatingRuntime:
         indoor = self._sensor_samples.get(self.sensor)
         self.temperature_last_reported = getattr(indoor, "last_reported", None)
         temperature = self._temperature(indoor)
-        self.controller.temperature = temperature
-        self.controller.last_report = now if temperature is not None else None
-        self.controller.sensor_fault = temperature is None
-        self.controller.recovery_started = None
+        # Apply the same checked snapshot to control and learning; related: controller.py.
+        self.controller.report_temperature(temperature, now)
         if learn:
             wall_now = time.time()
             outdoor = self._optional_temperature(self.outdoor_sensor, now)
@@ -2094,46 +2095,51 @@ class HeatingRuntime:
         if self.controller.temperature <= threshold:
             info["status"] = "blocked"
             return decision
-        # Use only the confirmed Peak of this continuous OFF period; related: curve_learning.py.
-        info["reason"] = "peak_unconfirmed"
+        # Use a matching confirmed Peak only for the cooling curve; related: history.py, curve_learning.py.
         cycle = self.curve_tracker.cycle
+        off_at = peak_at = None
         if cycle is not None:
-            if cycle.invalid_reason:
-                info["reason"] = "observation_invalid"
-                return decision
-            off_at, peak_at = cycle.off_at, cycle.peak_at
+            if not cycle.invalid_reason:
+                off_at, peak_at = cycle.off_at, cycle.peak_at
         else:
             off_at = self.curve_tracker.last_off_at
             comparison = self.last_peak_comparison or {}
             recorded_off = comparison.get("off_at")
-            if off_at is None or recorded_off is None or abs(off_at - recorded_off) > 2:
-                return decision
-            peak_at = comparison.get("peak_at")
+            if off_at is not None and recorded_off is not None and abs(off_at - recorded_off) <= 2:
+                peak_at = comparison.get("peak_at")
         wall_now = time.time()
-        if off_at is None or peak_at is None or not off_at <= peak_at <= wall_now:
-            return decision
         delay = model.response_delay_minutes("PREDICTIVE_WARM_HEATING")
         if delay is None:
             info["reason"] = "response_delay_missing"
             return decision
         # Use the lowest point of one fully covered curve; related: curve_learning.py, frontend/panel.js.
-        elapsed = (wall_now - peak_at) / 60
         outdoor_group = model.outdoor_bucket(self._optional_temperature(self.outdoor_sensor, now))
         info.update(response_delay_minutes=delay, outdoor_group=outdoor_group)
         curve_weights = []
-        prediction = (model.predict_cooling(
-            elapsed, delay, outdoor_group=outdoor_group, lowest=True, curve_weights=curve_weights
-        ) if outdoor_group is not None else None)
-        source = "outdoor" if prediction is not None else "global"
+        prediction = None
+        source = "global"
+        if off_at is not None and peak_at is not None and off_at <= peak_at <= wall_now:
+            elapsed = (wall_now - peak_at) / 60
+            prediction = (model.predict_cooling(
+                elapsed, delay, outdoor_group=outdoor_group, lowest=True, curve_weights=curve_weights
+            ) if outdoor_group is not None else None)
+            source = "outdoor" if prediction is not None else "global"
+            if prediction is None:
+                prediction = model.predict_cooling(elapsed, delay, lowest=True, curve_weights=curve_weights)
         if prediction is None:
-            prediction = model.predict_cooling(elapsed, delay, lowest=True, curve_weights=curve_weights)
-        if prediction is None:
-            info["reason"] = "cooling_coverage_missing"
-            return decision
-        delta, layers = prediction
+            # Fall back to the recent measured slope without inventing a Peak; related: history.py, panel.js.
+            slope = self.observation.temperature_slope
+            if slope is None or not isfinite(slope):
+                info["reason"] = "slope_unavailable"
+                return decision
+            delta, layers, source = min(0.0, slope * delay / 60), (), "slope"
+            curve_weights = []
+            info["temperature_slope"] = slope
+        else:
+            delta, layers = prediction
         minimum = self.controller.temperature + delta
         start = delta < 0 and minimum <= threshold
-        info.pop("reason")
+        info.pop("reason", None)
         info.update(predicted_minimum=minimum, cooling_delta=delta, cooling_source=source,
                     cooling_layers=list(layers), curve_weights=curve_weights,
                     status="no_cooling" if delta >= 0 else "start" if start else "waiting")
@@ -2157,6 +2163,8 @@ class HeatingRuntime:
                 return False, attributes
             delay = model.response_delay_minutes("PREDICTIVE_WARM_HEATING")
             models = model.cooling_ready_models(delay, now) if delay is not None else []
+            if delay is not None:
+                models.append("temperature_slope")
             attributes["response_delay_minutes"] = delay
             reason = "response_delay_missing" if delay is None else "cooling_coverage_missing"
         else:
