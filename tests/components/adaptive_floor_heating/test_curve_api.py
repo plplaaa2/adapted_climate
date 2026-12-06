@@ -178,6 +178,8 @@ class CurveApiTests(unittest.TestCase):
         query = {"cycle_id": "record", "curve_type": "COOLING", "excluded": True}
         self.run_query(exclusion=True, query=query).send_error.assert_called_once()
         self.run_query(exclusion=True, admin=True, query=query, platform="foreign").send_error.assert_called_once()
+        restore = self.run_query(exclusion=True, admin=True, query={**query, "excluded": False})
+        self.assertEqual(restore.send_error.call_args.args[1], "invalid_format")
         update.assert_not_awaited()
         self.run_query(exclusion=True, admin=True, query=query).send_result.assert_called_once_with(
             7, {"status": "ready"})

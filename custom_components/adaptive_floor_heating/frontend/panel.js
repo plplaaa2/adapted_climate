@@ -1868,7 +1868,11 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
 
   async setCycleExclusion(cycle) {
     const entry=this.registry.find(item=>item.unique_id===this.selectedEntry);
-    if(!entry || !this._hass?.user?.is_admin || !cycle.can_exclude || this.cycleExclusionBusy)return;
+    if(!entry || !this._hass?.user?.is_admin || !cycle.can_exclude || cycle.manual_excluded || this.cycleExclusionBusy)return;
+    const english = /^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
+    if(!window.confirm(english
+      ? "Exclude this record from learning? It cannot be restored."
+      : "이 기록을 학습에서 제외할까요? 제외한 기록은 복원할 수 없습니다."))return;
     const key=this.learningKey;
     this.cycleExclusionBusy=true;
     this.cycleExclusionError=null;
@@ -1876,7 +1880,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     try {
       const result=await this._hass.callWS({
         type:"adaptive_floor_heating/set_curve_exclusion",entity_id:entry.entity_id,
-        cycle_id:cycle.id,curve_type:cycle.curve_type,excluded:!cycle.manual_excluded,
+        cycle_id:cycle.id,curve_type:cycle.curve_type,excluded:true,
       });
       if(result?.status!=="ready")throw Error("Cycle update failed");
       if(this.learningKey===key){
@@ -2223,8 +2227,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const coolingRate=coolingBuckets.length?coolingDelta/(coolingBuckets.length*5/60):null;
     root.append(node("span",`${this.cycleLearningLabel(cycle)} · ${this.cycleKind(cycle.curve_type)}`,"analysis-badge"));
     root.append(node("p",this.cycleReason(cycle.quality_reason),"analysis-verdict"));
-    if(this._hass?.user?.is_admin && cycle.can_exclude){
-      const toggle=node("button",cycle.manual_excluded?"학습에 다시 포함":"학습에서 제외");
+    if(this._hass?.user?.is_admin && cycle.can_exclude && !cycle.manual_excluded){
+      const toggle=node("button","학습에서 제외");
       toggle.type="button";
       toggle.disabled=Boolean(this.cycleExclusionBusy);
       toggle.addEventListener("click",()=>this.setCycleExclusion(cycle));
@@ -2234,9 +2238,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         error.setAttribute("role","alert");
         root.append(error);
       }
-    } else if(cycle.accepted){
+    } else if(cycle.accepted && !cycle.manual_excluded){
       let message="이 기록은 학습값을 다시 계산하는 데 필요한 데이터가 부족합니다.";
-      if(!this._hass?.user?.is_admin)message="학습에서 제외하거나 복원하려면 관리자 계정으로 접속하세요.";
+      if(!this._hass?.user?.is_admin)message="학습에서 제외하려면 관리자 계정으로 접속하세요.";
       else if(typeof cycle.can_exclude!=="boolean")message="통합 구성요소의 백엔드가 수동 제외를 지원하지 않습니다.";
       root.append(node("p",message,"cycle-note"));
     }

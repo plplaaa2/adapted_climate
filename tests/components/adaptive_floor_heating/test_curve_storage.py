@@ -701,7 +701,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM cycle_buckets").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT count(*) FROM curve_buckets").fetchone()[0], 3)
 
-    async def test_manual_exclusion_rebuilds_and_restores_after_raw_expiry(self):
+    async def test_manual_exclusion_rebuilds_and_is_permanent_after_raw_expiry(self):
         kind = "WARM_HEATING"
         first = CurveResult("first", kind, "THRESHOLD_START", "TARGET_REACHED",
                             "PEAK_CONFIRMED", "BALANCED", 1, 601, 901, 1501,
@@ -709,10 +709,15 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         second = replace(first, cycle_id="second", started_at=2001, off_at=2601, peak_at=2901,
                          ended_at=3501, buckets={0: 0.1, 1: 0.3}, residual_rise=0.4)
         rejected = replace(second, cycle_id="auto", invalid_reason="HEATER_UNAVAILABLE")
-        self.assertTrue((await self.store.save(first))[0])
-        self.assertTrue((await self.store.save(second))[0])
+        self.assertTrue((await self.store.save(first, {
+            "off_at": first.off_at, "predictions": {"curve": 22.25}, "actual_peak": 22.0,
+            "off_model": "hybrid", "hybrid_summary_peak": 22.5,
+        }))[0])
+        self.assertTrue((await self.store.save(second, {
+            "off_at": second.off_at, "predictions": {"curve": 24.0}, "actual_peak": 22.0,
+            "off_model": "hybrid", "hybrid_summary_peak": 23.0,
+        }))[0])
         self.assertFalse((await self.store.save(rejected))[0])
-        original = self.store.model.memory[kind].dump()
         await self.store.cleanup(now=datetime.fromtimestamp(3501, UTC) + timedelta(days=8))
         self.assertTrue(await self.store.set_manual_exclusion("second", kind, True))
         self.assertTrue(await self.store.set_manual_exclusion("second", kind, True))
@@ -723,12 +728,19 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.model.rejected[kind], 1)
         automatic = await self.store.read_cycles(accepted=False)
         manual = await self.store.read_cycles(manual_excluded=True)
+        self.assertEqual(manual["accuracy"], {"count": 1, "mean_absolute_error": 0.25})
+        self.assertEqual(manual["accuracy_by_model"]["hybrid"], manual["accuracy"])
+        self.assertEqual(manual["hybrid_summary_accuracy"]["hybrid_summary"],
+                         {"count": 1, "mean_absolute_error": 0.5})
+        self.assertTrue(self.store.use_attributed_off_profiles)
         self.assertEqual([cycle["id"] for cycle in automatic["cycles"]], ["auto"])
         self.assertEqual([cycle["id"] for cycle in manual["cycles"]], ["second"])
         self.assertEqual(manual["cycles"][0]["raw_status"], "expired")
-        self.assertTrue(await self.store.set_manual_exclusion("second", kind, False))
-        self.assertEqual(self.store.model.memory[kind].dump(), original)
-        self.assertEqual(self.store.model.accepted[kind], 2)
+        self.assertFalse(await self.store.set_manual_exclusion("second", kind, False))
+        self.assertEqual(self.store.model.accepted[kind], 1)
+        await self.store.cleanup(now=datetime.fromtimestamp(3501, UTC) + timedelta(days=31))
+        await self.store.open()
+        self.assertTrue(self.store.use_attributed_off_profiles)
 
     async def test_replay_compacts_expired_cycles_and_keeps_their_admission(self):
         kind = "COOLING"
@@ -745,9 +757,9 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.store.set_manual_exclusion("recent", kind, True))
         self.assertEqual(self.store.model.buckets[kind][0], (-0.1, 1))
         self.assertEqual(self.store.model.outdoor_cooling["COLD", 0], (-0.1, 1))
-        self.assertTrue(await self.store.set_manual_exclusion("recent", kind, False))
-        self.assertEqual(self.store.model.buckets[kind][0][1], 2)
-        self.assertEqual(self.store.model.outdoor_cooling["COLD", 0][1], 2)
+        self.assertFalse(await self.store.set_manual_exclusion("recent", kind, False))
+        self.assertEqual(self.store.model.buckets[kind][0][1], 1)
+        self.assertEqual(self.store.model.outdoor_cooling["COLD", 0][1], 1)
 
     async def test_legacy_cycle_becomes_editable_when_replay_matches(self):
         kind = "SOLAR_GAIN"

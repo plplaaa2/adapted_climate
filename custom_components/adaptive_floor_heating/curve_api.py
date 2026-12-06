@@ -223,9 +223,12 @@ async def migrate_learning(hass, connection, msg: dict) -> None:
 
 
 async def set_curve_exclusion(hass, connection, msg: dict) -> None:
-    """Exclude or restore one cycle for the selected Climate."""
+    """Permanently exclude one cycle for the selected Climate."""
     if not connection.user.is_admin:
         connection.send_error(msg["id"], "unauthorized", "Administrator permission required")
+        return
+    if msg["excluded"] is not True:
+        connection.send_error(msg["id"], "invalid_format", "Excluded cycles cannot be restored")
         return
     runtime = _read_runtime(hass, connection, msg)
     if runtime is None:

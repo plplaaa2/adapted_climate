@@ -92,7 +92,10 @@ def _safe_evidence(value):
 
 # Accumulate only original forecast comparisons; related: peak_migration.py and runtime.py.
 def _comparison_errors(comparison: dict) -> list[tuple[str, float]]:
-    predicted = comparison.get("predictions", {}).get("curve")
+    predictions = comparison.get("predictions")
+    if not isinstance(predictions, dict):
+        return []
+    predicted = predictions.get("curve")
     actual = comparison.get("actual_peak")
     if not all(type(value) in (int, float) and isfinite(value) for value in (predicted, actual)):
         return []
@@ -127,6 +130,7 @@ class CurveStore:
         self.sunrise_runtime_model = CurveStandards(max_peak_wait_minutes)
         self.heating_metrics: dict = {}
         self.control_feedback: list = []
+        self.use_attributed_off_profiles = False
 
     # Summarize committed heating history; related: sensor.py and runtime.py.
     def _read_heating_metrics(self, conn: sqlite3.Connection | None = None) -> dict:
@@ -242,6 +246,7 @@ class CurveStore:
                           and isinstance(comparison.get("predictions"), dict) else [])
                 if accepted and errors and comparison.get("off_model") in ("runtime", "hybrid"):
                     evidence["control_feedback"] = 1
+                evidence["accuracy_contributions"] = errors
                 outcome, weight = heating_outcome(result)
                 key = (result.cycle_id, result.curve_type)
                 conn.execute("""UPDATE cycles SET accepted=?,quality_reason=?,analysis_json=?,
@@ -422,6 +427,8 @@ class CurveStore:
             }
             evidence["learning"] = {"applied": accepted, "scope": "runtime_and_hybrid"}
             comparison = proof.get("comparison")
+            errors = _comparison_errors(comparison or {})
+            evidence["accuracy_contributions"] = errors
             if comparison:
                 evidence["prediction_comparison"] = comparison
                 if accepted and comparison.get("off_model") in ("runtime", "hybrid"):
@@ -447,7 +454,7 @@ class CurveStore:
             conn.executemany("""INSERT INTO prediction_accuracy VALUES (?,1,?) ON CONFLICT(model)
                 DO UPDATE SET comparison_count=comparison_count+1,
                 absolute_error_total=absolute_error_total+excluded.absolute_error_total""",
-                _comparison_errors(comparison or {}))
+                errors)
             self._rebuild_control_learning(conn)
             self._runtime_average_state(conn)
             return True
@@ -593,6 +600,16 @@ class CurveStore:
             if 0 < version < 20:
                 for kind in CURVE_TYPES:
                     self._import_curve_replay(conn, kind)
+            # Keep the switch to attributable profiles after the excluded detail rows expire.
+            # Related: runtime.py and thermal_model.py.
+            conn.execute("""INSERT OR IGNORE INTO schema_meta
+                SELECT 'use_attributed_off_profiles','1' FROM cycles
+                WHERE manual_excluded=1 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
+                LIMIT 1""")
+            # Reconcile retained exclusions written before they affected the MAE totals.
+            if conn.execute("INSERT OR IGNORE INTO schema_meta VALUES ('excluded_accuracy_reconciled','1')").rowcount:
+                for (analysis,) in conn.execute("SELECT analysis_json FROM cycles WHERE manual_excluded=1"):
+                    self._remove_cycle_accuracy(conn, analysis)
             conn.execute("INSERT OR REPLACE INTO schema_meta VALUES ('version', ?)", (str(SCHEMA_VERSION),))
             rows = conn.execute(
                 "SELECT curve_type, bucket_index, mean_delta_c, sample_count FROM curve_buckets"
@@ -614,9 +631,13 @@ class CurveStore:
             outdoor_cooling = conn.execute(
                 "SELECT outdoor_group, bucket_index, mean_delta_c, sample_count FROM outdoor_cooling_buckets"
             ).fetchall()
+            use_attributed_off_profiles = conn.execute(
+                "SELECT 1 FROM schema_meta WHERE key='use_attributed_off_profiles'"
+            ).fetchone() is not None
             return (rows, counts, features, profiles, memories, runtime_samples, peak_samples,
                     shortfalls, held_shortfalls, stop_targets, outdoor_cooling,
-                    self._control_feedback(conn), self._sunrise_runtime(conn))
+                    self._control_feedback(conn), self._sunrise_runtime(conn),
+                    use_attributed_off_profiles)
 
     # Rebuild retained OFF evidence from the same candidates on migration and save.
     # Related: peak_prediction.py, runtime.py, frontend/panel.js.
@@ -882,7 +903,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
     async def _reload_locked(self) -> None:
         (rows, counts, features, profiles, memories, runtime_samples, peak_samples,
          shortfalls, held_shortfalls, stop_targets, outdoor_cooling, self.control_feedback,
-         self.sunrise_runtime_model) = await asyncio.to_thread(self._open_sync)
+         self.sunrise_runtime_model, self.use_attributed_off_profiles) = await asyncio.to_thread(self._open_sync)
         self.heating_metrics = await asyncio.to_thread(self._read_heating_metrics)
         self.model = CurveStandards(self.max_peak_wait_minutes)
         self.model.load(rows)
@@ -1133,24 +1154,50 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             conn.execute("INSERT OR REPLACE INTO curve_memory VALUES (?,?)",
                          (OUTDOOR_COOLING_MEMORY, state["outdoor_memory"]))
 
-    def _set_manual_exclusion_sync(self, cycle_id, kind, excluded):
+    # Remove the cycle's comparison from lifetime MAE in the same transaction as exclusion.
+    # Related: curve_api.py and frontend/panel.js.
+    @staticmethod
+    def _remove_cycle_accuracy(conn, analysis):
+        if not analysis:
+            return
+        try:
+            evidence = json.loads(analysis)
+        except ValueError:
+            return
+        if not isinstance(evidence, dict):
+            return
+        contributions = evidence.get("accuracy_contributions")
+        if contributions is None:
+            # Older rows retain their comparison, even after the raw buckets expire.
+            if evidence.get("sunrise_saving") or evidence.get("sunrise_peak_excess"):
+                return
+            comparison = evidence.get("prediction_comparison")
+            if not isinstance(comparison, dict) or not isinstance(comparison.get("predictions"), dict):
+                return
+            contributions = _comparison_errors(comparison)
+        conn.executemany("""UPDATE prediction_accuracy
+            SET comparison_count=comparison_count-1,
+                absolute_error_total=CASE WHEN comparison_count=1 THEN 0 ELSE max(0,absolute_error_total-?) END
+            WHERE model=? AND comparison_count>0 AND absolute_error_total+0.000000001>=?""",
+            [(error, model, error) for model, error in contributions])
+
+    def _set_manual_exclusion_sync(self, cycle_id, kind):
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
-            row = conn.execute("""SELECT cycles.manual_excluded, cycles.started_at
+            row = conn.execute("""SELECT cycles.manual_excluded, cycles.started_at, cycles.analysis_json
                 FROM cycles JOIN curve_replay ON cycle_id=id AND curve_replay.curve_type=cycles.curve_type
                 WHERE id=? AND cycles.curve_type=?""", (cycle_id, kind)).fetchone()
             if row is None:
                 return False
-            if bool(row[0]) == excluded:
+            if row[0]:
                 return True
-            conn.execute("UPDATE cycles SET manual_excluded=? WHERE id=? AND curve_type=?",
-                         (excluded, cycle_id, kind))
-            conn.execute("UPDATE curve_replay SET manual_excluded=? WHERE cycle_id=? AND curve_type=?",
-                         (excluded, cycle_id, kind))
-            conn.execute("UPDATE cycle_counts SET total=total+? WHERE curve_type=? AND accepted=1",
-                         (-1 if excluded else 1, kind))
+            conn.execute("UPDATE cycles SET manual_excluded=1 WHERE id=? AND curve_type=?", (cycle_id, kind))
+            conn.execute("UPDATE curve_replay SET manual_excluded=1 WHERE cycle_id=? AND curve_type=?", (cycle_id, kind))
+            conn.execute("UPDATE cycle_counts SET total=total-1 WHERE curve_type=? AND accepted=1", (kind,))
+            self._remove_cycle_accuracy(conn, row[2])
             self._write_replayed_curve(conn, kind)
             if kind in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING"):
+                conn.execute("INSERT OR IGNORE INTO schema_meta VALUES ('use_attributed_off_profiles','1')")
                 conn.execute("""DELETE FROM runtime_average WHERE cycle_id IN
                     (SELECT id FROM cycles WHERE started_at>=?
                      AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING'))""", (row[1],))
@@ -1163,9 +1210,11 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             return True
 
     async def set_manual_exclusion(self, cycle_id: str, kind: str, excluded: bool) -> bool:
-        """Atomically change admission and publish the rebuilt model."""
+        """Permanently exclude one cycle and publish the rebuilt model."""
+        if excluded is not True:
+            return False
         async with self.lock:
-            changed = await asyncio.to_thread(self._set_manual_exclusion_sync, cycle_id, kind, excluded)
+            changed = await asyncio.to_thread(self._set_manual_exclusion_sync, cycle_id, kind)
             if changed:
                 await self._reload_locked()
             return changed
@@ -1206,6 +1255,10 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             conn.execute("""INSERT INTO cycle_counts VALUES (?,?,1)
                 ON CONFLICT(curve_type,accepted) DO UPDATE SET total=total+1""",
                 (result.curve_type, int(accepted)))
+            # Keep the exact increments with the cycle for subsequent exclusion.
+            errors = (_comparison_errors(evidence.get("prediction_comparison") or {})
+                      if not result.sunrise_saving and result.invalid_reason != "SUNRISE_PEAK_EXCESS" else [])
+            evidence["accuracy_contributions"] = errors
             outcome, outcome_weight = heating_outcome(result)
             conn.execute("""UPDATE cycles SET start_temperature=?,outdoor_temperature=?,off_temperature=?,peak_temperature=?,
                 slope_at_off=?,residual_rise=?,peak_delay_minutes=?,heating_duration_minutes=?,heating_lag_minutes=?,
@@ -1223,24 +1276,11 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 result.cycle_id, result.curve_type,
             ))
             # Accumulate absolute error once in the same cycle transaction; related: panel.js, curve_api.py.
-            comparison = evidence.get("prediction_comparison") or {}
-            predicted = comparison.get("predictions", {}).get("curve")
-            actual = comparison.get("actual_peak")
-            if (not result.sunrise_saving and result.invalid_reason != "SUNRISE_PEAK_EXCESS"
-                    and type(predicted) in (int, float) and type(actual) in (int, float)
-                    and isfinite(predicted) and isfinite(actual)):
-                model = comparison.get("off_model")
-                labels = ("curve", model) if model in OFF_MODELS else ("curve",)
-                errors = [(label, abs(predicted - actual)) for label in labels]
-                summary_peak = comparison.get("hybrid_summary_peak")
-                if model == "hybrid" and type(summary_peak) in (int, float) and isfinite(summary_peak):
-                    errors.extend((("hybrid_paired", abs(predicted - actual)),
-                                   ("hybrid_summary", abs(summary_peak - actual))))
-                conn.executemany("""INSERT INTO prediction_accuracy VALUES (?,1,?)
-                    ON CONFLICT(model) DO UPDATE SET
-                    comparison_count=comparison_count+1,
-                    absolute_error_total=absolute_error_total+excluded.absolute_error_total""",
-                    errors)
+            conn.executemany("""INSERT INTO prediction_accuracy VALUES (?,1,?)
+                ON CONFLICT(model) DO UPDATE SET
+                comparison_count=comparison_count+1,
+                absolute_error_total=absolute_error_total+excluded.absolute_error_total""",
+                errors)
             conn.executemany(
                 "INSERT INTO cycle_buckets VALUES (?,?,?,?)",
                 [(result.cycle_id, result.curve_type, index, value)
@@ -1710,6 +1750,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             conn.execute("DELETE FROM sunrise_runtime_average")
             conn.execute("DELETE FROM off_response_profiles")
             conn.execute("DELETE FROM prediction_accuracy")
+            conn.execute("DELETE FROM schema_meta WHERE key='use_attributed_off_profiles'")
             conn.execute("DELETE FROM operation_history WHERE kind != 'heater'")
 
     async def reset(self) -> None:
@@ -1720,6 +1761,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             self.sunrise_runtime_model = CurveStandards(self.max_peak_wait_minutes)
             self.heating_metrics = {}
             self.control_feedback = []
+            self.use_attributed_off_profiles = False
 
     async def remove(self) -> None:
         """Delete this entry's private database only after config entry removal."""

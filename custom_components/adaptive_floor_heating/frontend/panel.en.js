@@ -1,12 +1,11 @@
 // English panel copy; related: panel.js, panel.py.
 export default {
-  "학습에서 제외하거나 복원하려면 관리자 계정으로 접속하세요.": "Sign in as an administrator to exclude or restore learning records.",
+  "학습에서 제외하려면 관리자 계정으로 접속하세요.": "Sign in as an administrator to exclude learning records.",
   "통합 구성요소의 백엔드가 수동 제외를 지원하지 않습니다.": "The integration backend does not support manual exclusion.",
 
   "이 기록은 현재 학습 커브와 예측 계산에서 제외되어 있습니다.": "This record is excluded from current learning curves and predictions.",
   "수동 제외": "Manually excluded",
   "학습에서 제외": "Exclude from learning",
-  "학습에 다시 포함": "Include in learning again",
   "학습 상태를 변경하지 못했습니다.": "Could not update the learning status.",
   "이 기록은 학습값을 다시 계산하는 데 필요한 데이터가 부족합니다.": "This record lacks the data needed to recalculate learning.",
 

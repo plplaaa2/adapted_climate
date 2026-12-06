@@ -151,6 +151,25 @@ def boundary_modules():
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_existing_off_prediction_uses_only_attributed_profiles_after_exclusion(self):
+        from custom_components.adaptive_floor_heating.curve_storage import CurveStore
+
+        store = CurveStore(SimpleNamespace(config=SimpleNamespace(path=lambda *parts: "/".join(parts))),
+                           "attributed-off")
+        self.runtime.curve_store = store
+        thermal_prediction = SimpleNamespace(rise=2.0)
+        with patch.object(self.runtime.thermal_model, "predict_off_response", return_value=thermal_prediction) as legacy:
+            self.assertIs(self.runtime._existing_off_prediction(30, 1000), thermal_prediction)
+            store.use_attributed_off_profiles = True
+            self.assertIsNone(self.runtime._existing_off_prediction(30, 1000))
+            off_profile = {"duration": 30, "slope": 0.2, "rise": 0.5, "points": [[0, 0], [10, 0.5]]}
+            store.model.off_profiles["WARM_HEATING"] = [off_profile]
+            with patch("custom_components.adaptive_floor_heating.runtime.predict_off", return_value=thermal_prediction) as predict:
+                self.assertIs(self.runtime._existing_off_prediction(30, 1000), thermal_prediction)
+                self.assertEqual(predict.call_args.args[0], [off_profile])
+            self.assertEqual(legacy.call_count, 1)
+        self.runtime.curve_store = None
+
     # Freeze the same recent MAE displayed in diagnostics; related: curve_storage.py.
     async def test_sunrise_observation_policy_mae_boundary_and_missing_evidence(self):
         from custom_components.adaptive_floor_heating.curve_storage import CurveStore
