@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from custom_components.adaptive_floor_heating.const import DOMAIN
 from custom_components.adaptive_floor_heating.curve_api import (
     curve_snapshot, get_curve_cycles, get_curve_memory, get_operation_history,
-    heating_curve_preview, migrate_learning, register_curve_api, set_curve_exclusion,
+    heating_curve_preview, migrate_learning, register_curve_api,
 )
 from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
 from custom_components.adaptive_floor_heating.curve_memory import Bucket
@@ -100,8 +100,7 @@ class CurveApiTests(unittest.TestCase):
         for runtime in (None, SimpleNamespace(started=False, curve_store=self.runtime.curve_store), SimpleNamespace(started=True, curve_store=None)):
             self.assertEqual(curve_snapshot(runtime)["status"], "unavailable")
 
-    def run_query(self, allowed=True, admin=False, cycles=False, query=None, migration=False,
-                  exclusion=False, **overrides):
+    def run_query(self, allowed=True, admin=False, cycles=False, query=None, migration=False, **overrides):
         registry_entry = SimpleNamespace(**{
             "platform": DOMAIN, "domain": "climate", "disabled_by": None,
             "hidden_by": None, "config_entry_id": "room", **overrides})
@@ -116,8 +115,6 @@ class CurveApiTests(unittest.TestCase):
             msg = {"id": 7, "entity_id": "climate.renamed", **(query or {})}
             if migration:
                 asyncio.run(migrate_learning(hass, connection, msg))
-            elif exclusion:
-                asyncio.run(set_curve_exclusion(hass, connection, msg))
             elif cycles:
                 asyncio.run(get_curve_cycles(hass, connection, msg))
             else:
@@ -154,9 +151,9 @@ class CurveApiTests(unittest.TestCase):
         with patch.dict(sys.modules, {"homeassistant.components": components, "homeassistant.core": core, "homeassistant.helpers": helpers}):
             register_curve_api(hass)
             register_curve_api(hass)
-        self.assertEqual(websocket.async_register_command.call_count, 5)
+        self.assertEqual(websocket.async_register_command.call_count, 4)
         self.assertEqual([call.args[1] for call in websocket.async_register_command.call_args_list],
-                         [get_curve_memory, get_curve_cycles, get_operation_history, migrate_learning, set_curve_exclusion])
+                         [get_curve_memory, get_curve_cycles, get_operation_history, migrate_learning])
 
     # A Climate read grant does not authorize migrations; related: curve_api.py.
     def test_migration_requires_admin_and_registered_climate(self):
@@ -172,19 +169,6 @@ class CurveApiTests(unittest.TestCase):
         migrate.assert_awaited_once()
 
     # Ensure diagnostic reads cannot bypass entity authorization; related: curve_api.py, curve_storage.py.
-    def test_manual_exclusion_requires_admin_and_registered_climate(self):
-        update = AsyncMock(return_value=True)
-        self.runtime.async_set_curve_exclusion = update
-        query = {"cycle_id": "record", "curve_type": "COOLING", "excluded": True}
-        self.run_query(exclusion=True, query=query).send_error.assert_called_once()
-        self.run_query(exclusion=True, admin=True, query=query, platform="foreign").send_error.assert_called_once()
-        restore = self.run_query(exclusion=True, admin=True, query={**query, "excluded": False})
-        self.assertEqual(restore.send_error.call_args.args[1], "invalid_format")
-        update.assert_not_awaited()
-        self.run_query(exclusion=True, admin=True, query=query).send_result.assert_called_once_with(
-            7, {"status": "ready"})
-        update.assert_awaited_once_with("record", "COOLING", True)
-
     def test_cycles_permission_ownership_filters_and_storage_errors(self):
         import sqlite3
         read = AsyncMock(return_value={"status": "ready", "cycles": [{"quality_reason": "INCOMPLETE_PEAK"}]})

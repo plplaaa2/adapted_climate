@@ -53,12 +53,6 @@ For rooms with one heater, migration also checks heating runs excluded with `HEA
 
 The same button recovers outdoor temperatures from retained heating cycles and the outdoor sensor's Recorder history. It recovers the time-weighted ON-to-OFF outdoor mean for the runtime model and the temperature at confirmed OFF for the residual model. Run it when you want to recover missing outdoor values. Cycles with missing weather still contribute to the shared runtime model.
 
-## Exclude a contaminated learning cycle
-
-Administrators can select a room and cycle in **Floor Heating → Learning Analysis**, then choose **Exclude from learning** in the cycle details. After confirmation, the cycle is excluded from learning and from any cumulative prediction error that can be attributed to it. The original record appears as **Manually excluded**. Exclusion is permanent and requires enough retained evidence to rebuild the model.
-
-After excluding a heating cycle, the existing OFF predictor uses only OFF responses tied to identifiable cycles. The thermostat uses basic temperature control when those responses provide insufficient support.
-
 ## Learning reset
 
 Consider a reset after a substantial sensor-location or heating-system change that makes the existing model unsuitable. Routine updates or temporary lack of prediction support do not by themselves require one.

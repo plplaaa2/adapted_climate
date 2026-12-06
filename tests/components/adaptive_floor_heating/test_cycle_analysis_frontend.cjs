@@ -42,13 +42,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
           if(window.fail)throw Error("unauthorized");if(window.unavailable)return {status:"unavailable",cycles:[]};
           if(window.hold)return new Promise(resolve=>window.pending.push({query,resolve}));
           if(query.heating_holds)return {status:"ready",rows:[{cycle_id:"hold-1",outdoor_start:4,outdoor_end:2}],total:1,snapshot:1};
-          if(query.type==="adaptive_floor_heating/set_curve_exclusion"){
-            const cycle=window.cycles.find(row=>row.id===query.cycle_id&&row.curve_type===query.curve_type);
-            cycle.manual_excluded=query.excluded;
-            return {status:"ready"};
-          }
-          const rows=(window.exportCycles||window.cycles).filter(cycle=>(!query.curve_type||query.curve_type===cycle.curve_type)&&(query.accepted===undefined||query.accepted===cycle.accepted)
-            &&(query.manual_excluded===undefined||query.manual_excluded===Boolean(cycle.manual_excluded)));
+          const rows=(window.exportCycles||window.cycles).filter(cycle=>(!query.curve_type||query.curve_type===cycle.curve_type)&&(query.accepted===undefined||query.accepted===cycle.accepted));
           const offset=query.offset||0;return {status:"ready",cycles:structuredClone(rows.slice(offset,offset+(query.limit||30))),total:rows.length,offset,snapshot:query.snapshot??250,raw_retention_days:7,cycle_retention_days:30};
         }};window.panel.hass=window.hass;
     });
@@ -158,36 +152,6 @@ const assert=require("node:assert/strict"),path=require("node:path");
     await page.waitForFunction(()=>window.panel.cyclesStatus==="unavailable");
     await page.evaluate(()=>{window.unavailable=false;});await analysis.locator(".analysis-refresh").click();
     await page.waitForFunction(()=>window.panel.cyclesStatus==="ready");
-    await analysis.locator(".analysis-accepted").selectOption("true");
-    await page.waitForFunction(()=>window.panel.cyclesStatus==="ready");
-    await page.evaluate(()=>{
-      window.cycles.find(row=>row.id==="accepted").can_exclude=true;
-      window.panel.refreshVisibleLearning();
-    });
-    await page.waitForFunction(()=>window.panel.cyclesStatus==="ready");
-    await analysis.locator(".analysis-record").first().click();
-    const exclude=detail.getByRole("button",{name:"학습에서 제외",exact:true});
-    assert.equal(await exclude.count(),0);
-    await page.evaluate(()=>{
-      window.hass.user={is_admin:true};
-      window.panel.hass={...window.hass};
-      window.panel.drawCycleAnalysis();
-    });
-    page.once("dialog",dialog=>dialog.dismiss());
-    await exclude.click({timeout:5000});
-    assert.equal(await page.evaluate(()=>window.calls.some(query=>query.type.endsWith("/set_curve_exclusion"))),false);
-    page.once("dialog",dialog=>dialog.accept());
-    await exclude.click({timeout:5000});
-    await page.waitForFunction(()=>!window.panel.cycleExclusionBusy&&window.panel.cyclesStatus==="ready");
-    assert.deepEqual(await page.evaluate(()=>window.calls.find(query=>query.type.endsWith("/set_curve_exclusion"))),{
-      type:"adaptive_floor_heating/set_curve_exclusion",entity_id:"climate.bedroom",
-      cycle_id:"accepted",curve_type:"WARM_HEATING",excluded:true,
-    });
-    await analysis.locator(".analysis-accepted").selectOption("manual");
-    await page.waitForFunction(()=>window.panel.cyclesStatus==="ready");
-    await analysis.locator(".analysis-record").first().click();
-    assert.match(await detail.textContent(),/수동 제외/);
-    assert.equal(await exclude.count(),0);
     await page.evaluate(()=>{window.hass.connection.connected=false;window.panel.hass={...window.hass};});
     assert.equal(await analysis.locator(".analysis-record").count(),0);assert.equal(await detail.locator("table").count(),0);
     assert.deepEqual(errors,[]);

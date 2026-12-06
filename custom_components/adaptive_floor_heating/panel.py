@@ -11,7 +11,7 @@ ENGLISH_URL = "/adaptive_floor_heating_static/panel.en.js"
 
 
 async def async_setup_panel(hass) -> None:
-    """Register a local module, curve API and shared sidebar panel."""
+    """Register a local module, read-only curve API and shared sidebar panel."""
     from homeassistant.components import panel_custom
     from homeassistant.components.http import StaticPathConfig
     from .curve_api import register_curve_api

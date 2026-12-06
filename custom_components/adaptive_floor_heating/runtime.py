@@ -26,7 +26,6 @@ from .curve_learning import (
 )
 from .curve_storage import CYCLE_RETENTION_DAYS, FORECAST_HISTORY_BACKFILL, HEATER_HISTORY_BACKFILL, CurveStore
 from .history import ThermalObservation
-from .off_response import predict_off
 from .storage import RuntimeStore, ThermalLearningStore
 from .thermal_model import ThermalLearningModel
 from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, heating_outdoor_bucket, weighted_residual
@@ -1474,8 +1473,6 @@ class HeatingRuntime:
 
     def _prediction_confidence(self, model: str) -> tuple[float | None, int]:
         """Estimate validated confidence from recent confirmed Peak errors; related: storage.py."""
-        if model == "existing" and self._uses_attributed_off_profiles():
-            return None, 0
         feedback = {"additive": self.additive_feedback, "hybrid": self.hybrid_feedback}.get(model)
         if model == "weighted_residual" and isinstance(self.curve_store, CurveStore):
             errors = [row["errors"]["curve"] for row in self.curve_store.control_feedback
@@ -1924,31 +1921,16 @@ class HeatingRuntime:
 
         profile = self.observation.heating_profile(now, self.controller.settings.sensor_timeout)
         if profile is not None:
-            existing = self._existing_off_prediction(profile[0], now)
+            existing = self.thermal_model.predict_off_response(
+                profile[0], self.observation.temperature_slope,
+                context=self.observation.off_context(now),
+                max_peak_wait_minutes=self.controller.settings.peak_observation_hours * 60,
+            )
             if existing is not None:
-                bias = 0.0 if self._uses_attributed_off_profiles() else self.prediction_bias["existing"]
-                predictions["existing"] = temperature + existing.rise + bias
+                predictions["existing"] = temperature + existing.rise + self.prediction_bias["existing"]
                 self._off_prediction_confidences["existing"] = self._prediction_confidence("existing")[0]
                 self._off_peak_deadlines["existing"] = now + existing.peak_minutes * 60
         return predictions
-
-    # Use cycle-attributed OFF profiles after exclusion; related: curve_storage.py and thermal_model.py.
-    def _existing_off_prediction(self, elapsed: float, now: float):
-        slope = self.observation.temperature_slope
-        context = self.observation.off_context(now)
-        limit = self.controller.settings.peak_observation_hours * 60
-        if self._uses_attributed_off_profiles():
-            profiles = self.curve_store.model.off_profiles
-            return predict_off(
-                profiles["WARM_HEATING"] + profiles["PREDICTIVE_WARM_HEATING"],
-                elapsed, slope, trajectory=False, context=context, max_peak_wait_minutes=limit,
-            )
-        return self.thermal_model.predict_off_response(
-            elapsed, slope, context=context, max_peak_wait_minutes=limit,
-        )
-
-    def _uses_attributed_off_profiles(self) -> bool:
-        return isinstance(self.curve_store, CurveStore) and self.curve_store.use_attributed_off_profiles
 
     def _wait_after_off(self, now: float, model: str) -> Decision | None:
         """Reuse the OFF-baseline prediction without adding already observed rise twice."""
@@ -2024,8 +2006,6 @@ class HeatingRuntime:
             learned_wait = self._wait_after_off(now, "existing")
             if learned_wait is not None:
                 return learned_wait
-            if self._uses_attributed_off_profiles():
-                return decision
 
         # Both control paths share full-delay cooling evidence; related: curve_learning.py, switch.py.
         if self.actuator.observed is False:
@@ -2062,11 +2042,14 @@ class HeatingRuntime:
         profile = self.observation.heating_profile(now, self.controller.settings.sensor_timeout)
         if profile is None:
             return decision
-        prediction = self._existing_off_prediction(profile[0], now)
+        prediction = self.thermal_model.predict_off_response(
+            profile[0], self.observation.temperature_slope,
+            context=self.observation.off_context(now),
+            max_peak_wait_minutes=self.controller.settings.peak_observation_hours * 60,
+        )
         if prediction is None:
             return decision
-        bias = 0.0 if self._uses_attributed_off_profiles() else self.prediction_bias["existing"]
-        predicted_peak = temperature + prediction.rise + bias
+        predicted_peak = temperature + prediction.rise + self.prediction_bias["existing"]
         self.off_prediction = {
             "model": "existing", "predicted_peak": predicted_peak,
             "peak_minutes": prediction.peak_minutes,
@@ -2273,23 +2256,6 @@ class HeatingRuntime:
             finally:
                 self._learning_reset_in_progress = False
                 self.evaluate()
-
-    async def async_set_curve_exclusion(self, cycle_id: str, kind: str, excluded: bool) -> bool:
-        async with self._learning_reset_lock:
-            store = self.curve_store
-            if (not self.started or self._closed or self.controller.stopping
-                    or self._learning_reset_pending or not isinstance(store, CurveStore)):
-                raise OSError("Curve storage is unavailable")
-            if not await store.set_manual_exclusion(cycle_id, kind, excluded):
-                return False
-            if store.use_attributed_off_profiles:
-                self._off_predictions.pop("existing", None)
-                self._off_peak_deadlines.pop("existing", None)
-                self._off_prediction_confidences.pop("existing", None)
-            self._restore_control_feedback()
-            self.store.schedule(self.snapshot())
-            self._notify()
-            return True
 
     # Run historical recovery on demand; related: curve_api.py, peak_migration.py, curve_storage.py.
     async def async_migrate_learning(self) -> dict:

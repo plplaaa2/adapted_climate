@@ -567,7 +567,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const learningMarkup = `<div class="learning-heading"><h2>학습 커브</h2><select class="learning-kind" aria-label="학습 커브 종류"><option value="WARM_HEATING" selected>Warm</option><option value="PREDICTIVE_WARM_HEATING">Predictive Warm</option><option value="COOLING">Cooling</option><option value="SOLAR_GAIN">일출 자연 상승</option><option value="SUNRISE_HEATING">일출 절약 난방</option></select><button class="learning-refresh">새로고침</button></div><p class="learning-notice" role="status"></p><dl class="learning-metrics"><dt>승인 / 제외 사이클</dt><dd data-learning="counts">—</dd><dt>Current 신뢰도</dt><dd data-learning="current-confidence">—</dd><dt>Long-term 신뢰도</dt><dd data-learning="long-confidence">—</dd></dl><div class="learning-chart"></div><div class="graph-legend"><span><i class="swatch"></i>Current</span><span><i class="swatch target"></i>Long-term</span></div><p class="learning-detail">5분 구간별 온도 변화량 · 누락 구간은 연결하지 않습니다.</p>`;
     // Build a complete investigation surface; all stored text is rendered via textContent below.
     // Related: curve_api.py authenticated cycle reads and curve_storage.py schema-five evidence.
-    this.shadowRoot.querySelector("#learning").innerHTML = `<div class="analysis-intro"><div><button class="learning-download">학습 데이터 JSON 다운로드</button><p class="learning-download-status" role="status"></p></div></div><div class="analysis-summary"></div><p class="analysis-latest"></p><div class="analysis-workspace"><article class="box analysis-records"><div class="learning-heading"><h2>사이클 기록</h2><button class="analysis-refresh">새로고침</button></div><div class="analysis-filters"><label>종류<select class="analysis-kind"><option value="">전체</option><option value="WARM_HEATING">Warm</option><option value="PREDICTIVE_WARM_HEATING">Predictive Warm</option><option value="COOLING">Cooling</option><option value="SOLAR_GAIN">일출 자연 상승</option><option value="SUNRISE_HEATING">일출 절약 난방</option></select></label><label>학습 결과<select class="analysis-accepted"><option value="">전체</option><option value="false">제외</option><option value="true">승인</option><option value="manual">수동 제외</option></select></label><label>조회 개수<select class="analysis-limit"><option value="30">최근 30건</option><option value="100">최근 100건</option></select></label></div><p class="analysis-notice" role="status"></p><p class="analysis-count"></p><div class="analysis-list"></div><p class="cycle-note">Heating과 Cooling은 같은 운전에서도 별도 기록입니다. 진행 중인 사이클은 종료 후 표시됩니다.</p></article><article class="box analysis-detail"><h2>사이클 상세</h2><div class="analysis-detail-body"><p>기록을 선택해 주세요.</p></div></article></div><article class="box analysis-curves">${learningMarkup}</article>`;
+    this.shadowRoot.querySelector("#learning").innerHTML = `<div class="analysis-intro"><div><button class="learning-download">학습 데이터 JSON 다운로드</button><p class="learning-download-status" role="status"></p></div></div><div class="analysis-summary"></div><p class="analysis-latest"></p><div class="analysis-workspace"><article class="box analysis-records"><div class="learning-heading"><h2>사이클 기록</h2><button class="analysis-refresh">새로고침</button></div><div class="analysis-filters"><label>종류<select class="analysis-kind"><option value="">전체</option><option value="WARM_HEATING">Warm</option><option value="PREDICTIVE_WARM_HEATING">Predictive Warm</option><option value="COOLING">Cooling</option><option value="SOLAR_GAIN">일출 자연 상승</option><option value="SUNRISE_HEATING">일출 절약 난방</option></select></label><label>학습 결과<select class="analysis-accepted"><option value="">전체</option><option value="false">제외</option><option value="true">승인</option></select></label><label>조회 개수<select class="analysis-limit"><option value="30">최근 30건</option><option value="100">최근 100건</option></select></label></div><p class="analysis-notice" role="status"></p><p class="analysis-count"></p><div class="analysis-list"></div><p class="cycle-note">Heating과 Cooling은 같은 운전에서도 별도 기록입니다. 진행 중인 사이클은 종료 후 표시됩니다.</p></article><article class="box analysis-detail"><h2>사이클 상세</h2><div class="analysis-detail-body"><p>기록을 선택해 주세요.</p></div></article></div><article class="box analysis-curves">${learningMarkup}</article>`;
     // Present counts once, then model state and historical evidence; related: curve_api.py and frontend tests.
     const learningRoot=this.shadowRoot.querySelector("#learning"),curveBox=learningRoot.querySelector(".analysis-curves");
     learningRoot.querySelector(".analysis-count").insertAdjacentHTML("afterend", '<p class="cycle-retention" hidden></p>');
@@ -1386,7 +1386,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           term.textContent=label;amount.textContent=value;list.append(term,amount);
         }
       }
-      for(const [label,value] of [["난방 시작",timestamp(cycle.started_at)],["난방 정지",timestamp(cycle.off_at)],["실제 가동시간",numeric(cycle.heating_duration_minutes)?`${cycle.heating_duration_minutes.toFixed(1)}분`:"기록 없음"],["최고점 시각",timestamp(cycle.peak_at)],["관측 결과",numeric(actual)?"최고온도 기록 있음":"최고온도 기록 없음"],["예측 기록",numeric(predicted)?"당시 저장값":"당시 예측값 기록 없음"],["학습 반영",cycle.manual_excluded?"수동 제외":cycle.accepted?"반영":"제외"]]){
+      for(const [label,value] of [["난방 시작",timestamp(cycle.started_at)],["난방 정지",timestamp(cycle.off_at)],["실제 가동시간",numeric(cycle.heating_duration_minutes)?`${cycle.heating_duration_minutes.toFixed(1)}분`:"기록 없음"],["최고점 시각",timestamp(cycle.peak_at)],["관측 결과",numeric(actual)?"최고온도 기록 있음":"최고온도 기록 없음"],["예측 기록",numeric(predicted)?"당시 저장값":"당시 예측값 기록 없음"],["학습 반영",cycle.accepted?"반영":"제외"]]){
         const term=document.createElement("dt"),amount=document.createElement("dd");term.textContent=label;amount.textContent=value;list.append(term,amount);
       }
       details.append(heading,list);rows.append(details);
@@ -1559,7 +1559,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.learningData = null;
     this.learningStatus = "idle";
     this.cyclesRequest += 1;this.cyclesData=null;this.cyclesStatus="idle";this.selectedCycle=null;
-    this.cycleExclusionError=null;
     this.drawLearning();
     this.drawCycleAnalysis();
     if (key) {this.loadLearning();if(this.activeTab==="learning")this.loadCycles();}
@@ -1849,8 +1848,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const entry=this.registry.find(item=>item.unique_id===this.selectedEntry);
     const query={type:"adaptive_floor_heating/curve_cycles",entity_id:entry.entity_id,limit:this.cyclesLimit};
     if(this.cyclesKind)query.curve_type=this.cyclesKind;
-    if(this.cyclesAccepted==="manual")query.manual_excluded=true;
-    else if(this.cyclesAccepted!=="")query.accepted=this.cyclesAccepted==="true";
+    if(this.cyclesAccepted!=="")query.accepted=this.cyclesAccepted==="true";
     this.cyclesStatus="loading";this.cyclesData=null;this.drawCycleAnalysis();let timeout;
     try{
       const result=await Promise.race([this._hass.callWS(query),new Promise((resolve,reject)=>{timeout=setTimeout(()=>reject(Error("timeout")),15000);})]);
@@ -1863,36 +1861,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     }finally{
       clearTimeout(timeout);
       if(key===this.learningKey && request===this.cyclesRequest && this.isConnected)this.drawCycleAnalysis();
-    }
-  }
-
-  async setCycleExclusion(cycle) {
-    const entry=this.registry.find(item=>item.unique_id===this.selectedEntry);
-    if(!entry || !this._hass?.user?.is_admin || !cycle.can_exclude || cycle.manual_excluded || this.cycleExclusionBusy)return;
-    const english = /^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
-    if(!window.confirm(english
-      ? "Exclude this record from learning? It cannot be restored."
-      : "이 기록을 학습에서 제외할까요? 제외한 기록은 복원할 수 없습니다."))return;
-    const key=this.learningKey;
-    this.cycleExclusionBusy=true;
-    this.cycleExclusionError=null;
-    this.drawCycleAnalysis();
-    try {
-      const result=await this._hass.callWS({
-        type:"adaptive_floor_heating/set_curve_exclusion",entity_id:entry.entity_id,
-        cycle_id:cycle.id,curve_type:cycle.curve_type,excluded:true,
-      });
-      if(result?.status!=="ready")throw Error("Cycle update failed");
-      if(this.learningKey===key){
-        this.predictionHistoryKey=null;
-        this.syncPredictionHistory();
-        await Promise.all([this.loadCycles(),this.loadLearning()]);
-      }
-    } catch {
-      if(this.learningKey===key)this.cycleExclusionError=this.cycleKey(cycle);
-    } finally {
-      this.cycleExclusionBusy=false;
-      if(this.isConnected && this.activeTab==="learning")this.drawCycleAnalysis();
     }
   }
 
@@ -2128,7 +2096,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
 
   cycleKind(kind) {return ({WARM_HEATING:"일반 난방",PREDICTIVE_WARM_HEATING:"예측 시작 난방",COOLING:"냉각",SOLAR_GAIN:"일출 자연 상승",SUNRISE_HEATING:"일출 절약 난방"})[kind]||kind;}
   cycleLearningLabel(cycle) {
-    if (cycle.manual_excluded) return "수동 제외";
     if (!cycle.accepted) return "제외";
     if (cycle.curve_type === "SUNRISE_HEATING" && !cycle.peak_at) return "가동 구간만 학습 · 최고점 미확정";
     return "학습 반영";
@@ -2192,9 +2159,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const list=this.shadowRoot.querySelector(".analysis-list");
     this.shadowRoot.querySelector(".analysis-workspace").append(this.shadowRoot.querySelector(".analysis-detail"));
     list.replaceChildren();
-    if(this.cyclesStatus==="ready" && !cycles.some(cycle=>this.cycleKey(cycle)===this.selectedCycle)){
-      this.selectedCycle=cycles.length?this.cycleKey(cycles[0]):null;
-    }
+    if(!cycles.some(cycle=>this.cycleKey(cycle)===this.selectedCycle))this.selectedCycle=cycles.length?this.cycleKey(cycles[0]):null;
     for(const cycle of cycles){
       const button=document.createElement("button");button.className="analysis-record";button.dataset.cycleKey=this.cycleKey(cycle);
       button.setAttribute("aria-pressed",String(button.dataset.cycleKey===this.selectedCycle));
@@ -2227,25 +2192,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const coolingRate=coolingBuckets.length?coolingDelta/(coolingBuckets.length*5/60):null;
     root.append(node("span",`${this.cycleLearningLabel(cycle)} · ${this.cycleKind(cycle.curve_type)}`,"analysis-badge"));
     root.append(node("p",this.cycleReason(cycle.quality_reason),"analysis-verdict"));
-    if(this._hass?.user?.is_admin && cycle.can_exclude && !cycle.manual_excluded){
-      const toggle=node("button","학습에서 제외");
-      toggle.type="button";
-      toggle.disabled=Boolean(this.cycleExclusionBusy);
-      toggle.addEventListener("click",()=>this.setCycleExclusion(cycle));
-      root.append(toggle);
-      if(this.cycleExclusionError===key){
-        const error=node("p","학습 상태를 변경하지 못했습니다.");
-        error.setAttribute("role","alert");
-        root.append(error);
-      }
-    } else if(cycle.accepted && !cycle.manual_excluded){
-      let message="이 기록은 학습값을 다시 계산하는 데 필요한 데이터가 부족합니다.";
-      if(!this._hass?.user?.is_admin)message="학습에서 제외하려면 관리자 계정으로 접속하세요.";
-      else if(typeof cycle.can_exclude!=="boolean")message="통합 구성요소의 백엔드가 수동 제외를 지원하지 않습니다.";
-      root.append(node("p",message,"cycle-note"));
-    }
-
-    if(!cycle.manual_excluded && cycle.analysis?.learning)root.append(node("p",cycle.analysis.learning.applied?`최근 커브 반영 · 장기 학습 ${cycle.analysis.learning.promoted?"반영됨":"추가 반영 없음"}`:"기준 커브에는 반영하지 않았습니다."));
+    if(cycle.analysis?.learning)root.append(node("p",cycle.analysis.learning.applied?`최근 커브 반영 · 장기 학습 ${cycle.analysis.learning.promoted?"반영됨":"추가 반영 없음"}`:"기준 커브에는 반영하지 않았습니다."));
     const solar = cycle.curve_type === "SOLAR_GAIN";
     const solarObservation = solar ? cycle.analysis?.solar_observation : null;
     const timeline=node("dl",undefined,"analysis-timeline");
@@ -2389,9 +2336,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     }else root.append(node("p","구형 기록에는 당시 측정값과 허용 기준이 저장되지 않았습니다. 사유 코드와 시각만 확인할 수 있습니다."));
     root.append(node("h3","학습 반영 결과","analysis-subheading"));
     const learning=cycle.analysis?.learning;
-    if(cycle.manual_excluded){
-      root.append(node("p","이 기록은 현재 학습 커브와 예측 계산에서 제외되어 있습니다."));
-    }else if(learning){
+    if(learning){
       const percent=number=>numeric(number)?`${(number*100).toFixed(1)}%`:"기록 없음";
       root.append(node("p",learning.applied?`Current에 반영됨 · Long-term ${learning.promoted?"승격됨":"승격 없음"}`:"제외되어 Current·Long-term에 반영하지 않았습니다."));
       const before=learning.before?.diagnostics||{},after=learning.after?.diagnostics||{};

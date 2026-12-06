@@ -177,8 +177,6 @@ async def get_curve_cycles(hass, connection, msg: dict) -> None:
             result = await store.read_heating_holds(msg.get("limit", 30), msg.get("offset", 0), msg.get("snapshot"))
         else:
             options = {"heating_only": msg["heating_only"]} if "heating_only" in msg else {}
-            if "manual_excluded" in msg:
-                options["manual_excluded"] = msg["manual_excluded"]
             result = await store.read_cycles(msg.get("limit", 30), msg.get("curve_type"), msg.get("accepted"),
                                              msg.get("offset", 0), msg.get("snapshot"), **options)
     except ValueError:
@@ -222,33 +220,6 @@ async def migrate_learning(hass, connection, msg: dict) -> None:
         connection.send_result(msg["id"], await runtime.async_migrate_learning())
 
 
-async def set_curve_exclusion(hass, connection, msg: dict) -> None:
-    """Permanently exclude one cycle for the selected Climate."""
-    if not connection.user.is_admin:
-        connection.send_error(msg["id"], "unauthorized", "Administrator permission required")
-        return
-    if msg["excluded"] is not True:
-        connection.send_error(msg["id"], "invalid_format", "Excluded cycles cannot be restored")
-        return
-    runtime = _read_runtime(hass, connection, msg)
-    if runtime is None:
-        return
-    store = getattr(runtime, "curve_store", None)
-    if not getattr(runtime, "started", False) or store is None:
-        connection.send_error(msg["id"], "unavailable", "Cycle storage unavailable")
-        return
-    try:
-        changed = await runtime.async_set_curve_exclusion(msg["cycle_id"], msg["curve_type"], msg["excluded"])
-    except (sqlite3.Error, OSError, ValueError):
-        _LOGGER.exception("Could not update manual cycle exclusion")
-        connection.send_error(msg["id"], "unavailable", "Could not update cycle learning")
-    else:
-        if changed:
-            connection.send_result(msg["id"], {"status": "ready"})
-        else:
-            connection.send_error(msg["id"], "not_found", "Editable cycle not found")
-
-
 def register_curve_api(hass) -> None:
     """Register an authenticated HA WebSocket command once; related: panel.py."""
     import voluptuous as vol
@@ -272,7 +243,6 @@ def register_curve_api(hass) -> None:
         vol.Optional("snapshot"): vol.All(int, vol.Range(min=0)),
         vol.Optional("curve_type"): vol.In(CURVE_TYPES),
         vol.Optional("accepted"): bool,
-        vol.Optional("manual_excluded"): bool,
         vol.Optional("heating_only"): bool,
         vol.Optional("heating_holds"): bool,
     })(websocket_api.async_response(get_curve_cycles))
@@ -289,12 +259,4 @@ def register_curve_api(hass) -> None:
         vol.Required("entity_id"): cv.entity_id,
     })(websocket_api.async_response(migrate_learning))
     websocket_api.async_register_command(hass, migration_handler)
-    exclusion_handler = websocket_api.websocket_command({
-        vol.Required("type"): f"{DOMAIN}/set_curve_exclusion",
-        vol.Required("entity_id"): cv.entity_id,
-        vol.Required("cycle_id"): vol.All(str, vol.Length(min=1, max=255)),
-        vol.Required("curve_type"): vol.In(CURVE_TYPES),
-        vol.Required("excluded"): bool,
-    })(websocket_api.async_response(set_curve_exclusion))
-    websocket_api.async_register_command(hass, exclusion_handler)
     data["curve_api_registered"] = True

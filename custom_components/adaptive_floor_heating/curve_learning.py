@@ -1041,50 +1041,45 @@ class CurveStandards:
         """Apply one accepted cycle once the storage transaction has accepted it."""
         accepted, reason = self.assess(result)
         if accepted:
-            self.apply_admitted(result)
+            self.add_off_profile(result)
+            standard = self.buckets[result.curve_type]
+            for index, value in result.buckets.items():
+                previous = standard.get(index)
+                self.memory[result.curve_type].current.setdefault(index, Bucket(previous[0] if previous else value))
+                mean = value if previous is None else (
+                    previous[0] * (1 - NEW_CYCLE_WEIGHT) + value * NEW_CYCLE_WEIGHT
+                )
+                standard[index] = (mean, 1 if previous is None else previous[1] + 1)
+                group = result.cooling_outdoor_groups.get(index) if result.curve_type == "COOLING" else None
+                if group in self.outdoor_cooling_memory and index >= 0:
+                    key = (group, index)
+                    self.outdoor_cooling_memory[group].learn_conditioned_bucket(index, value, result.ended_at)
+                    outdoor_mean, count = self.outdoor_cooling.get(key, (value, 0))
+                    self.outdoor_cooling[key] = (
+                        outdoor_mean + (value - outdoor_mean) * NEW_CYCLE_WEIGHT, count + 1
+                    )
+            memory = self.memory[result.curve_type]
+            memory.learn_buckets(result.buckets, result.ended_at)
+            if valid_profile(result.off_profile, max_peak_wait_minutes=self.max_peak_wait_minutes):
+                memory.learn_response(result.off_profile, result.ended_at)
+            self.accepted[result.curve_type] += 1
+            if result.residual_rise is not None:
+                previous = self.residual.get(result.curve_type)
+                mean = (result.residual_rise if previous is None else
+                        previous[0] * (1 - NEW_CYCLE_WEIGHT)
+                        + result.residual_rise * NEW_CYCLE_WEIGHT)
+                self.residual[result.curve_type] = (mean, 1 if previous is None else previous[1] + 1)
+                delay = (result.peak_at - result.off_at) / 60
+                old_delay = self.peak_delay.get(result.curve_type)
+                delay_mean = (delay if old_delay is None else
+                              old_delay[0] * (1 - NEW_CYCLE_WEIGHT) + delay * NEW_CYCLE_WEIGHT)
+                self.peak_delay[result.curve_type] = (
+                    delay_mean, 1 if old_delay is None else old_delay[1] + 1
+                )
         else:
             self.rejected[result.curve_type] += 1
         self.last_reason = reason
         return accepted, reason
-
-    def apply_admitted(self, result: CurveResult, *, max_peak_wait_minutes: float | None = None) -> None:
-        """Replay a committed sample without reassessing its original admission."""
-        self.add_off_profile(result)
-        peak_limit = self.max_peak_wait_minutes if max_peak_wait_minutes is None else max_peak_wait_minutes
-        standard = self.buckets[result.curve_type]
-        for index, value in result.buckets.items():
-            previous = standard.get(index)
-            self.memory[result.curve_type].current.setdefault(index, Bucket(previous[0] if previous else value))
-            mean = value if previous is None else (
-                previous[0] * (1 - NEW_CYCLE_WEIGHT) + value * NEW_CYCLE_WEIGHT
-            )
-            standard[index] = (mean, 1 if previous is None else previous[1] + 1)
-            group = result.cooling_outdoor_groups.get(index) if result.curve_type == "COOLING" else None
-            if group in self.outdoor_cooling_memory and index >= 0:
-                key = (group, index)
-                self.outdoor_cooling_memory[group].learn_conditioned_bucket(index, value, result.ended_at)
-                outdoor_mean, count = self.outdoor_cooling.get(key, (value, 0))
-                self.outdoor_cooling[key] = (
-                    outdoor_mean + (value - outdoor_mean) * NEW_CYCLE_WEIGHT, count + 1
-                )
-        memory = self.memory[result.curve_type]
-        memory.learn_buckets(result.buckets, result.ended_at)
-        if valid_profile(result.off_profile, max_peak_wait_minutes=peak_limit):
-            memory.learn_response(result.off_profile, result.ended_at)
-        self.accepted[result.curve_type] += 1
-        if result.residual_rise is not None:
-            previous = self.residual.get(result.curve_type)
-            mean = (result.residual_rise if previous is None else
-                    previous[0] * (1 - NEW_CYCLE_WEIGHT)
-                    + result.residual_rise * NEW_CYCLE_WEIGHT)
-            self.residual[result.curve_type] = (mean, 1 if previous is None else previous[1] + 1)
-            delay = (result.peak_at - result.off_at) / 60
-            old_delay = self.peak_delay.get(result.curve_type)
-            delay_mean = (delay if old_delay is None else
-                          old_delay[0] * (1 - NEW_CYCLE_WEIGHT) + delay * NEW_CYCLE_WEIGHT)
-            self.peak_delay[result.curve_type] = (
-                delay_mean, 1 if old_delay is None else old_delay[1] + 1
-            )
 
     def estimate(self, curve_type: str, index: int) -> tuple[float, int] | None:
         """Return a matching bucket, with Predictive Warm falling back to Warm."""
