@@ -28,7 +28,7 @@ from .history import PEAK_CONFIRM_DROP, PEAK_CONFIRM_EXTRA_DROP, PEAK_CONFIRM_RE
 from .const import DEFAULT_PEAK_OBSERVATION_HOURS, OFF_MODELS
 
 _LOGGER = logging.getLogger(__name__)
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 RAW_RETENTION_DAYS = 7
 CYCLE_RETENTION_DAYS = 30
 HEATER_HISTORY_BACKFILL = "operation_history_backfill"
@@ -137,7 +137,7 @@ class CurveStore:
             SELECT COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440),
                    quality_reason, analysis_json
             FROM cycles
-            WHERE curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING') AND off_at IS NOT NULL
+            WHERE manual_excluded=0 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING') AND off_at IS NOT NULL
             ORDER BY off_at DESC, rowid DESC
         """)
         latest_duration = latest_error = None
@@ -201,7 +201,7 @@ class CurveStore:
             marker = "sunrise_cooling_migration_v1" if cooling else "sunrise_saving_migration_v1"
             if conn.execute("SELECT 1 FROM schema_meta WHERE key=?", (marker,)).fetchone():
                 return 0
-            rows = conn.execute("""SELECT * FROM cycles WHERE accepted=0
+            rows = conn.execute("""SELECT * FROM cycles WHERE accepted=0 AND manual_excluded=0
                 AND quality_reason='SUNRISE_SAVING' AND end_reason=?
                 AND off_reason='PREDICTIVE_STOP' AND raw_pruned=0
                 AND curve_type IN (?,?) ORDER BY ended_at,rowid""",
@@ -258,6 +258,7 @@ class CurveStore:
                     if not cooling:
                         mean, samples = model.residual[kind]
                         residual = (mean, samples, model.peak_delay[kind][0])
+                    self._record_curve_replay(conn, replace(result, ended_at=learned_at))
                     self._write_curve_standard(
                         conn, result, {index: model.buckets[kind][index] for index in result.buckets},
                         residual,
@@ -332,7 +333,7 @@ class CurveStore:
         def read():
             with closing(self._connect()) as conn:
                 conn.row_factory = sqlite3.Row
-                rows = conn.execute("""SELECT * FROM cycles WHERE accepted=0
+                rows = conn.execute("""SELECT * FROM cycles WHERE accepted=0 AND manual_excluded=0
                     AND end_reason=COALESCE(?,end_reason) AND quality_reason=?
                     AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
                     AND preset='home' AND off_at IS NOT NULL ORDER BY ended_at,rowid""",
@@ -383,7 +384,7 @@ class CurveStore:
             conn.execute("BEGIN IMMEDIATE")
             source = conn.execute("SELECT * FROM cycles WHERE id=? AND curve_type=?",
                                   (result.cycle_id, result.curve_type)).fetchone()
-            if (source is None or source["accepted"] or source["end_reason"] != end_reason
+            if (source is None or source["manual_excluded"] or source["accepted"] or source["end_reason"] != end_reason
                     or source["quality_reason"] != quality_reason
                     or source["ended_at"] != original["ended_at"]
                     or source["analysis_json"] != original.get("analysis_json")):
@@ -471,6 +472,14 @@ class CurveStore:
                     quality_reason TEXT NOT NULL,
                     PRIMARY KEY (id, curve_type)
                 );
+                CREATE TABLE IF NOT EXISTS curve_replay_base (
+                    curve_type TEXT PRIMARY KEY, payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS curve_replay (
+                    sequence INTEGER PRIMARY KEY, cycle_id TEXT NOT NULL, curve_type TEXT NOT NULL,
+                    ended_at TEXT NOT NULL, payload TEXT NOT NULL,
+                    manual_excluded INTEGER NOT NULL DEFAULT 0, UNIQUE(cycle_id, curve_type)
+                );
                 CREATE TABLE IF NOT EXISTS cycle_buckets (
                     cycle_id TEXT NOT NULL, curve_type TEXT NOT NULL,
                     bucket_index INTEGER NOT NULL, delta_c REAL NOT NULL,
@@ -547,6 +556,7 @@ class CurveStore:
                 "target_peak_temperature": "REAL", "observed_peak_temperature": "REAL",
                 "heating_outcome": "TEXT", "outcome_weight": "REAL",
                 "raw_pruned": "INTEGER NOT NULL DEFAULT 0",
+                "manual_excluded": "INTEGER NOT NULL DEFAULT 0",
             }.items():
                 if name not in columns:
                     conn.execute(f"ALTER TABLE cycles ADD COLUMN {name} {sql_type}")
@@ -580,6 +590,9 @@ class CurveStore:
                 # Related: curve_learning.py and diagnostics.py.
                 conn.execute("""INSERT OR IGNORE INTO cycle_counts
                     SELECT curve_type, accepted, count(*) FROM cycles GROUP BY curve_type, accepted""")
+            if 0 < version < 20:
+                for kind in CURVE_TYPES:
+                    self._import_curve_replay(conn, kind)
             conn.execute("INSERT OR REPLACE INTO schema_meta VALUES ('version', ?)", (str(SCHEMA_VERSION),))
             rows = conn.execute(
                 "SELECT curve_type, bucket_index, mean_delta_c, sample_count FROM curve_buckets"
@@ -613,7 +626,7 @@ class CurveStore:
             COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440),
             outdoor_temperature,CAST(strftime('%s',ended_at) AS REAL),outcome_weight,
             (julianday(peak_at)-julianday(off_at))*1440, off_at, accepted, outdoor_mean, outdoor_end
-            FROM cycles WHERE preset!='away' AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
+            FROM cycles WHERE manual_excluded=0 AND preset!='away' AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
             AND quality_reason IN (?,?,?) AND peak_at>=off_at ORDER BY ended_at,rowid""",
             RUNTIME_SAMPLE_QUALITY)
         candidates = {}
@@ -675,7 +688,7 @@ class CurveStore:
     def _runtime_average_state(conn, *, sunrise=False):
         table = "sunrise_runtime_average" if sunrise else "runtime_average"
         candidates = conn.execute("""SELECT id, started_at, ended_at, heating_duration_minutes
-            FROM cycles WHERE accepted=1 AND preset!='away' AND control_learning_hold IS NULL
+            FROM cycles WHERE manual_excluded=0 AND accepted=1 AND preset!='away' AND control_learning_hold IS NULL
             AND peak_at IS NOT NULL AND heating_duration_minutes>0 AND """ + (
                 _SUNRISE_RUNTIME_FILTER if sunrise else "curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')"
             ) + " ORDER BY ended_at,rowid").fetchall()
@@ -709,7 +722,7 @@ class CurveStore:
     def _sunrise_runtime(self, conn):
         rows = conn.execute("""SELECT heating_duration_minutes, peak_temperature-start_temperature,
                    heating_lag_minutes, outdoor_mean, CAST(strftime('%s',ended_at) AS REAL), outcome_weight
-            FROM cycles WHERE accepted=1 AND preset!='away' AND control_learning_hold IS NULL
+            FROM cycles WHERE manual_excluded=0 AND accepted=1 AND preset!='away' AND control_learning_hold IS NULL
             AND heating_duration_minutes>0 AND """
             + _SUNRISE_RUNTIME_FILTER + " ORDER BY ended_at,rowid").fetchall()
         state = self._runtime_average_state(conn, sunrise=True)
@@ -722,7 +735,7 @@ class CurveStore:
     @staticmethod
     def _control_feedback(conn):
         rows = conn.execute("""SELECT analysis_json FROM cycles
-            WHERE control_learning_hold IS NULL AND accepted=1
+            WHERE manual_excluded=0 AND control_learning_hold IS NULL AND accepted=1
             AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
             AND json_extract(analysis_json,'$.control_feedback')=1
             ORDER BY ended_at DESC,rowid DESC LIMIT 200""")
@@ -735,7 +748,7 @@ class CurveStore:
                           peak_temperature-start_temperature, heating_lag_minutes,
                           outdoor_mean, CAST(strftime('%s', ended_at) AS REAL), outcome_weight
                    FROM cycles
-                   WHERE curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING') AND preset!='away'
+                   WHERE manual_excluded=0 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING') AND preset!='away'
                      AND off_at IS NOT NULL AND start_temperature IS NOT NULL
                      AND peak_temperature IS NOT NULL AND peak_at >= off_at
                      AND quality_reason IN (?,?,?) AND control_learning_hold IS NULL
@@ -746,7 +759,7 @@ class CurveStore:
             peak_rows = conn.execute("""SELECT start_temperature, off_temperature, peak_temperature,
 COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440), outdoor_end,
                 CAST(strftime('%s', ended_at) AS REAL), outcome_weight, outdoor_mean FROM cycles
-                WHERE accepted=1 AND preset!='away' AND peak_at IS NOT NULL AND control_learning_hold IS NULL
+                WHERE manual_excluded=0 AND accepted=1 AND preset!='away' AND peak_at IS NOT NULL AND control_learning_hold IS NULL
                 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
                 ORDER BY ended_at,rowid""")
             peak_samples = deque(maxlen=200)
@@ -757,7 +770,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 peak_samples.append({**item, "outdoor_mean": row[-1]})
             shortfalls = conn.execute("""SELECT heating_duration_minutes, start_temperature,
                 target_peak_temperature, outdoor_mean, CAST(strftime('%s', ended_at) AS REAL)
-                FROM cycles WHERE off_reason='PREDICTIVE_STOP'
+                FROM cycles WHERE manual_excluded=0 AND off_reason='PREDICTIVE_STOP'
                 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
                 AND quality_reason NOT IN ('SUNRISE_SAVING','SUNRISE_PEAK_EXCESS')
                 AND NOT EXISTS (
@@ -775,7 +788,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             for off_at, minutes, start, target, outdoor, ended_at, peak in conn.execute("""
                 SELECT off_at, heating_duration_minutes, start_temperature, target_peak_temperature,
                        outdoor_mean, ended_at, peak_temperature
-                FROM cycles WHERE control_learning_hold='INCONSISTENT_RESIDUAL'
+                FROM cycles WHERE manual_excluded=0 AND control_learning_hold='INCONSISTENT_RESIDUAL'
                   AND accepted=1 AND preset!='away' AND off_reason='PREDICTIVE_STOP'
                   AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
                   AND end_reason='PEAK_CONFIRMED' AND peak_at>=off_at AND ended_at>=peak_at
@@ -812,7 +825,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                                    '$.prediction_comparison.off_control.runtime_shutdown_limits.planned_by'))='shortfall'
                            ELSE 0 END
                 FROM cycles
-                WHERE curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING') AND preset!='away'
+                WHERE manual_excluded=0 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING') AND preset!='away'
                   AND accepted=1 AND control_learning_hold IS NULL AND off_reason='PREDICTIVE_STOP'
                   AND off_at IS NOT NULL AND peak_at>=off_at AND start_temperature IS NOT NULL
                   AND target_peak_temperature IS NOT NULL AND peak_temperature IS NOT NULL
@@ -833,7 +846,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
     def _outdoor_migration_rows(self) -> list:
         with closing(self._connect()) as conn:
             return conn.execute("""SELECT id, curve_type, started_at, off_at FROM cycles
-                WHERE curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
+                WHERE manual_excluded=0 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
                 AND off_at > started_at AND (outdoor_mean IS NULL OR outdoor_end IS NULL)
                 AND preset!='away' AND quality_reason IN (?,?,?) ORDER BY started_at""",
                 RUNTIME_SAMPLE_QUALITY).fetchall()
@@ -847,7 +860,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             conn.execute("BEGIN IMMEDIATE")
             count = conn.executemany("""UPDATE cycles
                 SET outdoor_mean=COALESCE(outdoor_mean,?), outdoor_end=COALESCE(outdoor_end,?)
-                WHERE id=? AND curve_type=? AND started_at=? AND off_at=?
+                WHERE manual_excluded=0 AND id=? AND curve_type=? AND started_at=? AND off_at=?
                 AND ((outdoor_mean IS NULL AND ? IS NOT NULL) OR (outdoor_end IS NULL AND ? IS NOT NULL))""",
                 [(mean, end, *row, mean, end) for row, mean, end in updates]).rowcount
             if count:
@@ -942,7 +955,15 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
     def _profile_rows(conn):
         return conn.execute("""SELECT p.curve_type, p.payload, c.ended_at
             FROM off_response_profiles p LEFT JOIN cycles c ON c.id=p.cycle_id AND c.curve_type=p.curve_type
-            ORDER BY p.rowid""").fetchall()
+            WHERE COALESCE(c.manual_excluded,0)=0
+            UNION ALL
+            SELECT r.curve_type,json_extract(r.payload,'$.off_profile'),r.ended_at
+            FROM curve_replay r JOIN cycles c ON (r.cycle_id,r.curve_type)=(c.id,c.curve_type)
+            WHERE r.manual_excluded=0 AND json_type(r.payload,'$.off_profile')='object'
+              AND EXISTS (SELECT 1 FROM curve_replay e WHERE e.curve_type=r.curve_type AND e.manual_excluded=1)
+              AND NOT EXISTS (SELECT 1 FROM off_response_profiles p
+                              WHERE (p.cycle_id,p.curve_type)=(r.cycle_id,r.curve_type))
+            ORDER BY 3""").fetchall()
 
     def _load_profiles(self, rows) -> None:
         self.model.off_profiles = {curve: [] for curve in CURVE_TYPES}
@@ -958,6 +979,196 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                     self.model.off_profile_updated[curve] = datetime.fromisoformat(ended_at).timestamp()
             except (ValueError, TypeError):
                 _LOGGER.warning("Invalid stored OFF profile excluded: %s", curve)
+
+    @staticmethod
+    def _curve_replay_snapshot(conn, kind):
+        features = conn.execute(
+            "SELECT residual_mean,residual_count,peak_delay_mean FROM curve_features WHERE curve_type=?",
+            (kind,)).fetchone()
+        memory = conn.execute("SELECT payload FROM curve_memory WHERE curve_type=?", (kind,)).fetchone()
+        return {
+            "buckets": conn.execute(
+                "SELECT bucket_index,mean_delta_c,sample_count FROM curve_buckets WHERE curve_type=? ORDER BY bucket_index",
+                (kind,)).fetchall(),
+            "features": features,
+            "memory": json.loads(memory[0]) if memory else None,
+            "outdoor": conn.execute(
+                "SELECT * FROM outdoor_cooling_buckets ORDER BY outdoor_group,bucket_index").fetchall()
+                if kind == "COOLING" else [],
+            "outdoor_memory": (conn.execute("SELECT payload FROM curve_memory WHERE curve_type=?",
+                                            (OUTDOOR_COOLING_MEMORY,)).fetchone() or ["{}"])[0]
+                if kind == "COOLING" else "{}",
+        }
+
+    @staticmethod
+    def _replay_payload(result, max_peak_wait_minutes):
+        return json.dumps({
+            "started_at": result.started_at, "off_at": result.off_at, "peak_at": result.peak_at,
+            "ended_at": result.ended_at, "buckets": result.buckets, "residual_rise": result.residual_rise,
+            "off_profile": result.off_profile if valid_profile(
+                result.off_profile, max_peak_wait_minutes=max_peak_wait_minutes) else None,
+            "cooling_outdoor_groups": result.cooling_outdoor_groups,
+        }, allow_nan=False)
+
+    def _curve_replay_model(self, kind, base):
+        model = CurveStandards(self.max_peak_wait_minutes)
+        model.load((kind, *row) for row in base["buckets"])
+        if base["memory"] is not None:
+            model.memory[kind] = CurveMemory.restore(base["memory"])
+        if base["features"] is not None:
+            mean, count, delay = base["features"]
+            model.residual[kind], model.peak_delay[kind] = (mean, count), (delay, count)
+        if kind == "COOLING":
+            model.outdoor_cooling = {(group, index): (mean, count)
+                                     for group, index, mean, count in base["outdoor"]}
+            _restore_summary(base["outdoor_memory"], model.outdoor_cooling_memory, None, 3)
+        return model
+
+    @staticmethod
+    def _apply_replay_row(model, kind, cycle_id, payload):
+        data = json.loads(payload)
+        for field in ("buckets", "cooling_outdoor_groups"):
+            data[field] = {int(index): value for index, value in data[field].items()}
+        result = CurveResult(cycle_id, kind, "", "", "", "", invalid_reason=None, **data)
+        # The stored profile already passed the limit in effect at admission.
+        model.apply_admitted(result, max_peak_wait_minutes=float("inf"))
+
+    @staticmethod
+    def _dump_replay_model(model, kind):
+        residual = model.residual.get(kind)
+        return {
+            "buckets": [[index, *values] for index, values in sorted(model.buckets[kind].items())],
+            "features": [*residual, model.peak_delay[kind][0]] if residual else None,
+            "memory": model.memory[kind].dump(),
+            "outdoor": [[group, index, *values]
+                        for (group, index), values in sorted(model.outdoor_cooling.items())] if kind == "COOLING" else [],
+            "outdoor_memory": _summary_payload(model.outdoor_cooling_memory) if kind == "COOLING" else "{}",
+        }
+
+    def _import_curve_replay(self, conn, kind):
+        """Enable legacy edits only when retained inputs reproduce the stored aggregates."""
+        if conn.execute("SELECT 1 FROM curve_replay_base WHERE curve_type=?", (kind,)).fetchone():
+            return
+        model = CurveStandards(self.max_peak_wait_minutes)
+        empty = self._dump_replay_model(model, kind)
+        source = conn.execute("""SELECT c.id,c.started_at,c.off_at,c.peak_at,c.ended_at,c.residual_rise,
+            c.bucket_count,p.payload
+            FROM cycles c LEFT JOIN off_response_profiles p ON p.cycle_id=c.id AND p.curve_type=c.curve_type
+            WHERE c.curve_type=? AND c.accepted=1 AND c.raw_pruned=0
+              AND COALESCE(json_extract(CASE WHEN json_valid(c.analysis_json) THEN c.analysis_json END,
+                                       '$.learning.scope'),'')!='runtime_and_hybrid'
+            ORDER BY c.rowid""", (kind,)).fetchall()
+        if not source:
+            return
+        journal = []
+        try:
+            for cycle_id, started, off, peak, ended, residual, count, profile in source:
+                buckets = dict(conn.execute("""SELECT bucket_index,delta_c FROM cycle_buckets
+                    WHERE cycle_id=? AND curve_type=? ORDER BY bucket_index""", (cycle_id, kind)))
+                if count != len(buckets) or not buckets:
+                    return
+                times = [datetime.fromisoformat(value).timestamp() if value else None
+                         for value in (started, off, peak, ended)]
+                result = CurveResult(cycle_id, kind, "", "", "", "", *times, buckets, residual, None,
+                                     off_profile=json.loads(profile) if profile else None)
+                payload = self._replay_payload(result, float("inf"))
+                self._apply_replay_row(model, kind, cycle_id, payload)
+                journal.append((cycle_id, kind, ended, payload))
+            expected = json.loads(json.dumps(self._curve_replay_snapshot(conn, kind)))
+            rebuilt = self._dump_replay_model(model, kind)
+        except (ValueError, TypeError, OverflowError, AttributeError):
+            return
+        if rebuilt != expected:
+            return
+        conn.execute("INSERT INTO curve_replay_base VALUES (?,?)", (kind, json.dumps(empty, allow_nan=False)))
+        conn.executemany("INSERT INTO curve_replay (cycle_id,curve_type,ended_at,payload) VALUES (?,?,?,?)", journal)
+
+    def _record_curve_replay(self, conn, result):
+        kind = result.curve_type
+        if not conn.execute("SELECT 1 FROM curve_replay_base WHERE curve_type=?", (kind,)).fetchone():
+            conn.execute("INSERT INTO curve_replay_base VALUES (?,?)",
+                         (kind, json.dumps(self._dump_replay_model(self.model, kind), allow_nan=False)))
+        conn.execute("""INSERT INTO curve_replay (cycle_id,curve_type,ended_at,payload)
+            SELECT id,curve_type,ended_at,? FROM cycles WHERE id=? AND curve_type=?""",
+            (self._replay_payload(result, self.max_peak_wait_minutes), result.cycle_id, kind))
+
+    def _compact_curve_replay(self, conn, cutoff):
+        for kind, payload in conn.execute("SELECT curve_type,payload FROM curve_replay_base").fetchall():
+            rows = conn.execute("""SELECT sequence,cycle_id,payload,manual_excluded FROM curve_replay
+                WHERE curve_type=? AND sequence < COALESCE(
+                    (SELECT min(sequence) FROM curve_replay WHERE curve_type=? AND ended_at>=?),
+                    (SELECT COALESCE(max(sequence),0)+1 FROM curve_replay))
+                ORDER BY sequence""", (kind, kind, cutoff)).fetchall()
+            if not rows:
+                continue
+            model = self._curve_replay_model(kind, json.loads(payload))
+            for _, cycle_id, sample, excluded in rows:
+                if not excluded:
+                    self._apply_replay_row(model, kind, cycle_id, sample)
+            conn.execute("UPDATE curve_replay_base SET payload=? WHERE curve_type=?",
+                         (json.dumps(self._dump_replay_model(model, kind), allow_nan=False), kind))
+            conn.execute("DELETE FROM curve_replay WHERE curve_type=? AND sequence<=?", (kind, rows[-1][0]))
+
+    def _write_replayed_curve(self, conn, kind):
+        base = conn.execute("SELECT payload FROM curve_replay_base WHERE curve_type=?", (kind,)).fetchone()
+        model = self._curve_replay_model(kind, json.loads(base[0]))
+        rows = conn.execute("""SELECT cycle_id,payload FROM curve_replay
+            WHERE curve_type=? AND manual_excluded=0 ORDER BY sequence""", (kind,))
+        for cycle_id, payload in rows:
+            self._apply_replay_row(model, kind, cycle_id, payload)
+        state = self._dump_replay_model(model, kind)
+        updated_at = _stamp(datetime.now(UTC).timestamp())
+        conn.execute("DELETE FROM curve_buckets WHERE curve_type=?", (kind,))
+        conn.executemany("INSERT INTO curve_buckets VALUES (?,?,?,?,?)",
+                         [(kind, *row, updated_at) for row in state["buckets"]])
+        conn.execute("DELETE FROM curve_features WHERE curve_type=?", (kind,))
+        if state["features"]:
+            conn.execute("INSERT INTO curve_features VALUES (?,?,?,?,?)",
+                         (kind, *state["features"], updated_at))
+        conn.execute("INSERT OR REPLACE INTO curve_memory VALUES (?,?)",
+                     (kind, json.dumps(state["memory"], allow_nan=False)))
+        if kind == "COOLING":
+            conn.execute("DELETE FROM outdoor_cooling_buckets")
+            conn.executemany("INSERT INTO outdoor_cooling_buckets VALUES (?,?,?,?)", state["outdoor"])
+            conn.execute("INSERT OR REPLACE INTO curve_memory VALUES (?,?)",
+                         (OUTDOOR_COOLING_MEMORY, state["outdoor_memory"]))
+
+    def _set_manual_exclusion_sync(self, cycle_id, kind, excluded):
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("""SELECT cycles.manual_excluded, cycles.started_at
+                FROM cycles JOIN curve_replay ON cycle_id=id AND curve_replay.curve_type=cycles.curve_type
+                WHERE id=? AND cycles.curve_type=?""", (cycle_id, kind)).fetchone()
+            if row is None:
+                return False
+            if bool(row[0]) == excluded:
+                return True
+            conn.execute("UPDATE cycles SET manual_excluded=? WHERE id=? AND curve_type=?",
+                         (excluded, cycle_id, kind))
+            conn.execute("UPDATE curve_replay SET manual_excluded=? WHERE cycle_id=? AND curve_type=?",
+                         (excluded, cycle_id, kind))
+            conn.execute("UPDATE cycle_counts SET total=total+? WHERE curve_type=? AND accepted=1",
+                         (-1 if excluded else 1, kind))
+            self._write_replayed_curve(conn, kind)
+            if kind in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING"):
+                conn.execute("""DELETE FROM runtime_average WHERE cycle_id IN
+                    (SELECT id FROM cycles WHERE started_at>=?
+                     AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING'))""", (row[1],))
+                self._rebuild_control_learning(conn)
+                self._runtime_average_state(conn)
+            elif kind == "SUNRISE_HEATING":
+                conn.execute("""DELETE FROM sunrise_runtime_average WHERE cycle_id IN
+                    (SELECT id FROM cycles WHERE started_at>=? AND curve_type='SUNRISE_HEATING')""", (row[1],))
+                self._runtime_average_state(conn, sunrise=True)
+            return True
+
+    async def set_manual_exclusion(self, cycle_id: str, kind: str, excluded: bool) -> bool:
+        """Atomically change admission and publish the rebuilt model."""
+        async with self.lock:
+            changed = await asyncio.to_thread(self._set_manual_exclusion_sync, cycle_id, kind, excluded)
+            if changed:
+                await self._reload_locked()
+            return changed
 
     def _save_sync(self, result: CurveResult, accepted: bool, reason: str,
                    updated: dict[int, tuple[float, int]],
@@ -1037,6 +1248,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             )
             if accepted:
                 # Commit the outdoor aggregate with the unique cooling cycle; related: curve_learning.py.
+                self._record_curve_replay(conn, result)
                 conn.executemany("""
                     INSERT INTO outdoor_cooling_buckets VALUES (?,?,?,?)
                     ON CONFLICT(outdoor_group,bucket_index) DO UPDATE SET
@@ -1063,7 +1275,8 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 summary.runtime_accepted_cycles = state["accepted_cycles"]
             metrics = self._read_heating_metrics(conn) if control is not None else None
             sunrise = self._sunrise_runtime(conn) if result.curve_type == "SUNRISE_HEATING" else None
-            return True, (metrics, control, self._control_feedback(conn) if control is not None else None, sunrise)
+            return True, (metrics, control, self._control_feedback(conn) if control is not None else None, sunrise,
+                          self._profile_rows(conn) if valid_profile(result.off_profile) else None)
 
     # Persist aggregate changes for live and recovered cycles; related: curve_learning.py.
     @staticmethod
@@ -1192,7 +1405,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 evidence, outdoor_cooling, summaries
             )
             if inserted:
-                metrics, control, feedback, sunrise = saved
+                metrics, control, feedback, sunrise, profiles = saved
                 if sunrise is not None:
                     self.sunrise_runtime_model = sunrise
                 if metrics is not None:
@@ -1215,6 +1428,8 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                     self.model.hybrid_duration_memory = summary.hybrid_duration_memory
                     self.model.runtime_rise_memory = summary.runtime_rise_memory
                     self.model.runtime_duration_memory = summary.runtime_duration_memory
+                if profiles is not None:
+                    self._load_profiles(profiles)
                 self.model.last_reason = reason
                 if accepted:
                     _LOGGER.info("Curve segment learned: %s", result.curve_type)
@@ -1258,7 +1473,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             await asyncio.to_thread(self._save_below_target_cooling_sync, cycle_id, observation)
 
     def _read_cycles_sync(self, limit: int, curve_type: str | None, accepted: bool | None,
-                          offset: int, snapshot: int | None, heating_only: bool = False) -> dict:
+                          offset: int, snapshot: int | None, heating_only: bool = False, manual_excluded: bool | None = None) -> dict:
         uri = self.path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
             conn.row_factory = sqlite3.Row
@@ -1274,6 +1489,9 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             if curve_type is not None:
                 clauses.append("curve_type=?")
                 parameters.append(curve_type)
+            if manual_excluded is not None or accepted is not None:
+                clauses.append("manual_excluded=?")
+                parameters.append(int(bool(manual_excluded)))
             if accepted is not None:
                 clauses.append("accepted=?")
                 parameters.append(int(accepted))
@@ -1281,13 +1499,16 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             parameters.append(snapshot)
             where = " WHERE " + " AND ".join(clauses) if clauses else ""
             total = conn.execute("SELECT count(*) FROM cycles" + where, parameters).fetchone()[0]
-            rows = conn.execute("SELECT * FROM cycles" + where +
+            rows = conn.execute("""SELECT *, EXISTS (SELECT 1 FROM curve_replay
+                WHERE cycle_id=cycles.id AND curve_type=cycles.curve_type) AS can_exclude FROM cycles""" + where +
                                 " ORDER BY ended_at DESC, rowid DESC LIMIT ? OFFSET ?",
                                 [*parameters, limit, offset]).fetchall()
             cycles = []
             for row in rows:
                 cycle = dict(row)
                 cycle["accepted"] = bool(cycle["accepted"])
+                cycle["manual_excluded"] = bool(cycle["manual_excluded"])
+                cycle["can_exclude"] = bool(cycle["can_exclude"])
                 raw = conn.execute("SELECT bucket_index,delta_c FROM cycle_buckets "
                                    "WHERE cycle_id=? AND curve_type=? ORDER BY bucket_index",
                                    (cycle["id"], cycle["curve_type"])).fetchall()
@@ -1334,14 +1555,14 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 """SELECT json_extract(analysis_json, '$.prediction_comparison.off_control.forecast_available'),
                           count(*) FROM cycles""" + where + """
                    AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
-                   AND json_valid(analysis_json) AND peak_at IS NOT NULL
+                   AND manual_excluded=0 AND json_valid(analysis_json) AND peak_at IS NOT NULL
                    GROUP BY 1""", parameters) if available in (0, 1)}
             stop_counts = {"overshoot": 0, "within": 0, "undershoot": 0}
             total_overshoot = 0.0
             for target, peak in conn.execute(
                 """SELECT target_peak_temperature, peak_temperature FROM cycles""" + where + """
                    AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
-                   AND accepted=1 AND off_reason='PREDICTIVE_STOP'
+                   AND manual_excluded=0 AND accepted=1 AND off_reason='PREDICTIVE_STOP'
                    AND off_at IS NOT NULL AND peak_at>=off_at
                    AND target_peak_temperature IS NOT NULL AND peak_temperature IS NOT NULL""", parameters):
                 error = stop_target_error(target, peak)
@@ -1404,16 +1625,20 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
 
     async def read_cycles(self, limit: int = 30, curve_type: str | None = None,
                           accepted: bool | None = None, offset: int = 0,
-                          snapshot: int | None = None, heating_only: bool = False) -> dict:
+                          snapshot: int | None = None, heating_only: bool = False,
+                          manual_excluded: bool | None = None) -> dict:
         """Serialize a bounded permission-scoped read with committed writes; related: curve_api.py."""
         if (type(heating_only) is not bool or type(limit) is not int or not 1 <= limit <= 100
                 or type(offset) is not int or offset < 0
                 or snapshot is not None and (type(snapshot) is not int or snapshot < 0)
                 or curve_type is not None and curve_type not in CURVE_TYPES
-                or accepted is not None and type(accepted) is not bool):
+                or accepted is not None and type(accepted) is not bool
+                or manual_excluded is not None and type(manual_excluded) is not bool
+                or manual_excluded and accepted is not None):
             raise ValueError("Invalid cycle query")
         async with self.lock:
-            return await asyncio.to_thread(self._read_cycles_sync, limit, curve_type, accepted, offset, snapshot, heating_only)
+            return await asyncio.to_thread(self._read_cycles_sync, limit, curve_type, accepted, offset, snapshot,
+                                           heating_only, manual_excluded)
 
     # Page hold records independently of expired curve metadata; related: curve_api.py, panel.js.
     def _read_heating_holds_sync(self, limit: int, offset: int, snapshot: int | None) -> dict:
@@ -1449,6 +1674,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 ON CONFLICT(key) DO UPDATE SET value=max(CAST(value AS INTEGER),CAST(excluded.value AS INTEGER))""")
             conn.execute("""DELETE FROM off_response_profiles WHERE (cycle_id,curve_type) IN
                 (SELECT id,curve_type FROM cycles WHERE ended_at < ?)""", (cutoff,))
+            self._compact_curve_replay(conn, cutoff)
             conn.execute("DELETE FROM cycles WHERE ended_at < ?", (cutoff,))
             conn.execute("DELETE FROM operation_history WHERE recorded_at < ?",
                          (datetime.fromisoformat(cutoff).timestamp(),))
@@ -1470,6 +1696,8 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
     def _reset_sync(self) -> None:
         with closing(self._connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            conn.execute("DELETE FROM curve_replay")
+            conn.execute("DELETE FROM curve_replay_base")
             conn.execute("DELETE FROM cycle_buckets")
             conn.execute("DELETE FROM cycles")
             conn.execute("DELETE FROM cycle_counts")

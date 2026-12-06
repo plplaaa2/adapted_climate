@@ -2257,6 +2257,19 @@ class HeatingRuntime:
                 self._learning_reset_in_progress = False
                 self.evaluate()
 
+    async def async_set_curve_exclusion(self, cycle_id: str, kind: str, excluded: bool) -> bool:
+        async with self._learning_reset_lock:
+            store = self.curve_store
+            if (not self.started or self._closed or self.controller.stopping
+                    or self._learning_reset_pending or not isinstance(store, CurveStore)):
+                raise OSError("Curve storage is unavailable")
+            if not await store.set_manual_exclusion(cycle_id, kind, excluded):
+                return False
+            self._restore_control_feedback()
+            self.store.schedule(self.snapshot())
+            self._notify()
+            return True
+
     # Run historical recovery on demand; related: curve_api.py, peak_migration.py, curve_storage.py.
     async def async_migrate_learning(self) -> dict:
         from .peak_migration import migrate_heater_outages, migrate_outdoor_weather, migrate_timeouts
