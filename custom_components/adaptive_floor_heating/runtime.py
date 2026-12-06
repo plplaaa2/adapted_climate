@@ -1636,7 +1636,10 @@ class HeatingRuntime:
     def _off_shortfall_evidence(self, model, cycle, target, outdoor, wall_now):
         if self.sunrise_saving_active:
             return 0.0, 0.0
-        original = model.shortfall_minimum(cycle.baseline, target, outdoor, wall_now)
+        # Use the same evidence cutoff with and without relief; related: curve_learning.py.
+        original = model.shortfall_minimum(
+            cycle.baseline, target, outdoor, wall_now, started_at=cycle.started_at, relax=False,
+        )
         if not original:
             return 0.0, 0.0
         minimum = model.shortfall_minimum(cycle.baseline, target, outdoor, wall_now, started_at=cycle.started_at)
