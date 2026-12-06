@@ -605,7 +605,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(prediction.rise, 0.7)
         self.assertIn("long_term", self.store.model.prediction_source)
         with closing(sqlite3.connect(self.store.path)) as conn:
-            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '19')
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '20')
 
     async def asyncSetUp(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -700,6 +700,67 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(conn.execute("SELECT count(*) FROM cycles").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT count(*) FROM cycle_buckets").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT count(*) FROM curve_buckets").fetchone()[0], 3)
+
+    async def test_manual_exclusion_rebuilds_and_restores_after_raw_expiry(self):
+        kind = "WARM_HEATING"
+        first = CurveResult("first", kind, "THRESHOLD_START", "TARGET_REACHED",
+                            "PEAK_CONFIRMED", "BALANCED", 1, 601, 901, 1501,
+                            {0: 0.0, 1: 0.2}, 0.3, None)
+        second = replace(first, cycle_id="second", started_at=2001, off_at=2601, peak_at=2901,
+                         ended_at=3501, buckets={0: 0.1, 1: 0.3}, residual_rise=0.4)
+        rejected = replace(second, cycle_id="auto", invalid_reason="HEATER_UNAVAILABLE")
+        self.assertTrue((await self.store.save(first))[0])
+        self.assertTrue((await self.store.save(second))[0])
+        self.assertFalse((await self.store.save(rejected))[0])
+        original = self.store.model.memory[kind].dump()
+        await self.store.cleanup(now=datetime.fromtimestamp(3501, UTC) + timedelta(days=8))
+        self.assertTrue(await self.store.set_manual_exclusion("second", kind, True))
+        self.assertTrue(await self.store.set_manual_exclusion("second", kind, True))
+        await self.store.open()
+        self.assertEqual(self.store.model.buckets[kind][1], (0.2, 1))
+        self.assertEqual(self.store.model.residual[kind], (0.3, 1))
+        self.assertEqual(self.store.model.accepted[kind], 1)
+        self.assertEqual(self.store.model.rejected[kind], 1)
+        automatic = await self.store.read_cycles(accepted=False)
+        manual = await self.store.read_cycles(manual_excluded=True)
+        self.assertEqual([cycle["id"] for cycle in automatic["cycles"]], ["auto"])
+        self.assertEqual([cycle["id"] for cycle in manual["cycles"]], ["second"])
+        self.assertEqual(manual["cycles"][0]["raw_status"], "expired")
+        self.assertTrue(await self.store.set_manual_exclusion("second", kind, False))
+        self.assertEqual(self.store.model.memory[kind].dump(), original)
+        self.assertEqual(self.store.model.accepted[kind], 2)
+
+    async def test_replay_compacts_expired_cycles_and_keeps_their_admission(self):
+        kind = "COOLING"
+        first = CurveResult("old", kind, "", "", "TARGET_REACHED", "BALANCED", 1, None, 1, 1201,
+                            {0: -0.1, 1: -0.2}, None, None,
+                            cooling_outdoor_groups={0: "COLD", 1: "COLD"})
+        excluded = replace(first, cycle_id="excluded", ended_at=1801, buckets={0: -0.2, 1: -0.3})
+        recent = replace(first, cycle_id="recent", ended_at=3_000_000, buckets={0: -0.3, 1: -0.4})
+        for cycle in (first, excluded, recent):
+            self.assertTrue((await self.store.save(cycle))[0])
+        self.assertTrue(await self.store.set_manual_exclusion("excluded", kind, True))
+        await self.store.cleanup(now=datetime.fromtimestamp(recent.ended_at, UTC))
+        self.assertFalse(await self.store.set_manual_exclusion("excluded", kind, False))
+        self.assertTrue(await self.store.set_manual_exclusion("recent", kind, True))
+        self.assertEqual(self.store.model.buckets[kind][0], (-0.1, 1))
+        self.assertEqual(self.store.model.outdoor_cooling["COLD", 0], (-0.1, 1))
+        self.assertTrue(await self.store.set_manual_exclusion("recent", kind, False))
+        self.assertEqual(self.store.model.buckets[kind][0][1], 2)
+        self.assertEqual(self.store.model.outdoor_cooling["COLD", 0][1], 2)
+
+    async def test_legacy_cycle_becomes_editable_when_replay_matches(self):
+        kind = "SOLAR_GAIN"
+        sample = CurveResult("legacy", kind, "", "", "", "BALANCED", 1, None, None, 1201,
+                             {0: 0.1, 1: 0.2}, None, None)
+        self.assertTrue((await self.store.save(sample))[0])
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute("UPDATE schema_meta SET value='19' WHERE key='version'")
+            conn.execute("DROP TABLE curve_replay")
+            conn.execute("DROP TABLE curve_replay_base")
+        await self.store.open()
+        self.assertTrue(await self.store.set_manual_exclusion("legacy", kind, True))
+        self.assertFalse(self.store.model.buckets[kind])
 
     async def test_runtime_peak_learning_survives_reopen_even_when_five_minute_curve_is_rejected(self):
         result = CurveResult(
@@ -920,7 +981,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.model.buckets["WARM_HEATING"][0], (0.1, 4))
         self.assertIsNone(self.store.model.predict_off_response("WARM_HEATING", 30, 0.8))
         with closing(sqlite3.connect(self.store.path)) as conn:
-            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '19')
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '20')
 
     async def test_profile_limit_and_corruption_are_isolated(self):
         result = CurveResult(
