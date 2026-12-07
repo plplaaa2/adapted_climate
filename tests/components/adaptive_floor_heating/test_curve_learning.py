@@ -163,6 +163,36 @@ class CurveLearningTests(unittest.TestCase):
             ],
         })
 
+    # Cover cooling admission separately from hold diagnostics; related: curve_learning.py, runtime.py.
+    def test_off_preset_changes_exclude_only_the_heating_hold(self):
+        for presets in ((), ("away",), ("away", "home")):
+            for restart in (False, True):
+                with self.subTest(presets=presets, restart=restart):
+                    tracker = CurveTracker()
+                    tracker.seed(False, 22, 0)
+                    tracker.switch(True, 10, hold_settings={"target_temperature": 23})
+                    tracker.report_temperature(23.2, 100)
+                    tracker.switch(False, 200, response_observed=True)
+                    tracker.report_temperature(23.6, 300)
+                    for at, preset in enumerate(presets, start=400):
+                        tracker.set_preset(preset, at)
+                    tracker.report_temperature(23.3, 600)
+                    tracker.report_temperature(23.2, 900)
+                    if restart:
+                        tracker.switch(True, 1250)
+                    else:
+                        tracker.report_temperature(23, 1200)
+                    _, cooling = tracker.take_results()
+                    self.assertEqual(cooling.preset, "home")
+                    self.assertEqual(cooling.end_reason, "NEXT_ON" if restart else "TARGET_REACHED")
+                    self.assertGreaterEqual(len(cooling.buckets), 2)
+                    hold = cooling.heating_hold
+                    self.assertEqual(hold["completed"], not presets and not restart)
+                    if presets:
+                        self.assertEqual(hold["exclusion_reason"], "MANUAL_PRESET_CHANGE")
+                    expected = (False, "NEXT_ON") if restart and not presets else (True, "ACCEPTED")
+                    self.assertEqual(CurveStandards().assess(cooling), expected)
+
     def test_below_target_cooling_ends_on_either_confirmed_start(self):
         for start_reason in ("PREDICTIVE_START", "THRESHOLD_START"):
             with self.subTest(start_reason=start_reason):

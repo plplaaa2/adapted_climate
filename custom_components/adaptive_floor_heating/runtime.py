@@ -2409,9 +2409,14 @@ class HeatingRuntime:
         if self.controller.stopping:
             raise ValueError("The integration is stopping; retry after reload")
         if preset != self.preset:
+            # Keep the confirmed OFF interval and its forecasts until the actual heater transition.
+            # Related: history.py observation state, curve_learning.py cooling eligibility.
+            observed = self.actuator.observed
             self.curve_tracker.set_preset(preset, time.time())
-            self.observation.invalidate_cycle(self.actuator.observed)
-            self._off_predictions = {}
+            if observed is not False:
+                self.observation.invalidate_cycle(observed)
+                if self.curve_tracker.heater is False:
+                    self.curve_tracker.invalidate("MANUAL_PRESET_CHANGE")
         previous_target = self.controller.target
         self.preset = preset
         self.controller.set_target(

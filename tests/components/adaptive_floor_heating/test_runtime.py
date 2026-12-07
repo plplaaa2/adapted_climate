@@ -3262,6 +3262,106 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             self.runtime.set_preset("comfort")
 
+    # Follow the same OFF interval through preset edits and the next observed ON; related: history.py.
+    async def test_off_preset_changes_preserve_peak_comparison_and_off_duration(self):
+        from time import time
+
+        await self.runtime.async_start()
+        for presets in ((), ("away",), ("away", "home")):
+            with self.subTest(presets=presets):
+                fresh = self.make_runtime()
+                self.runtime.observation = fresh.observation
+                self.runtime.curve_tracker = fresh.curve_tracker
+                self.runtime.set_preset("home")
+                now = self.hass.loop.time()
+                off_at = now - 1800
+                wall_off = time() - 1800
+                observation = self.runtime.observation
+                observation.seed_heater(False)
+                observation.observe_heater(True, off_at - 600, 22)
+                observation.observe_heater(False, off_at, 23.2)
+                self.runtime.last_peak_comparison = None
+                self.runtime._off_diagnostic_at = wall_off
+                predictions = {"curve": 23.5}
+                self.runtime._off_predictions = dict(predictions)
+                self.runtime.last_off_prediction = {"off_at": wall_off, "predictions": predictions}
+
+                with patch.object(self.runtime, "evaluate"):
+                    self.runtime.actuator.pending = True
+                    for preset in presets:
+                        self.runtime.set_preset(preset)
+                    self.assertEqual(observation.off_at, off_at)
+                    self.assertEqual(self.runtime._off_predictions, predictions)
+
+                    for elapsed, temperature in ((300, 23.6), (600, 23.3), (900, 23.2)):
+                        self.runtime._report_learning_temperature(
+                            temperature, off_at + elapsed, wall_off + elapsed, None)
+                    self.assertEqual(observation.completed_cycles, 1)
+                    self.assertEqual(observation.last_cycle.peak_temperature, 23.6)
+                    comparison = self.runtime.last_peak_comparison
+                    self.assertEqual(comparison["predictions"], predictions)
+                    self.assertAlmostEqual(comparison["errors"]["curve"], -.1)
+                    self.assertEqual(self.runtime._off_predictions, {})
+
+                    self.write("switch.heater", "on")
+                    self.assertTrue(self.runtime.actuator.observed)
+                    self.assertAlmostEqual(observation.off_context(self.hass.loop.time())["off_minutes"],
+                                           30.0, places=2)
+                    self.runtime.actuator.pending = False
+                    self.write("switch.heater", "off")
+                self.runtime.actuator.pending = None
+
+    # Exercise the confirmed ON boundary and outage protection; related: runtime.py, curve_learning.py.
+    async def test_preset_change_keeps_live_forecast_until_confirmed_on(self):
+        from time import time
+
+        await self.runtime.async_start()
+        now = self.hass.loop.time()
+        observation = self.runtime.observation
+        observation.observe_heater(True, now - 600, 22)
+        observation.observe_heater(False, now - 300, 23)
+        wall_off = time() - 300
+        saved = {"off_at": wall_off, "predictions": {"curve": 23.5}}
+        self.runtime.last_off_prediction = saved
+        self.runtime._off_predictions = dict(saved["predictions"])
+        self.runtime._off_diagnostic_at = wall_off
+
+        with patch.object(self.runtime, "evaluate"):
+            self.runtime.actuator.pending = True
+            self.runtime.set_preset("away")
+            self.assertEqual(self.runtime._off_predictions, saved["predictions"])
+            self.assertEqual(self.runtime._off_diagnostic_at, wall_off)
+            self.write("switch.heater", "on")
+            self.assertTrue(self.runtime.actuator.observed)
+            self.assertEqual(self.runtime._off_predictions, {})
+            self.assertIsNone(self.runtime._off_diagnostic_at)
+            self.assertEqual(self.runtime.last_off_prediction, saved)
+            self.runtime.set_preset("home")
+            self.assertIsNone(observation.heating_started)
+        self.runtime.actuator.pending = None
+
+    async def test_preset_change_during_unknown_heater_state_invalidates_stale_off_curve(self):
+        from time import time
+
+        await self.runtime.async_start()
+        tracker = self.runtime.curve_tracker
+        wall = time()
+        tracker.seed(False, 22, wall - 601)
+        tracker.switch(True, wall - 600, hold_settings={"target_temperature": 23})
+        tracker.switch(False, wall - 300)
+        now = self.hass.loop.time()
+        observation = self.runtime.observation
+        observation.observe_heater(True, now - 600, 22)
+        observation.observe_heater(False, now - 300, 23)
+
+        with patch.object(self.runtime, "evaluate"):
+            self.write("switch.heater", "unavailable")
+            self.assertIsNone(self.runtime.actuator.observed)
+            self.assertIs(tracker.heater, False)
+            self.runtime.set_preset("away")
+        self.assertEqual(tracker.cycle.invalid_reason, "MANUAL_PRESET_CHANGE")
+        self.assertIsNone(observation.off_at)
+
     async def test_residual_target_tracks_auto_stop_offset_for_cutoff_and_wait(self):
         # Check upper-target boundaries for both residual paths; related: runtime.py.
         from custom_components.adaptive_floor_heating.controller import Decision
