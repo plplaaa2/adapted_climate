@@ -208,8 +208,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .learning-heading select { min-width: 0; }
         .thermostat { max-width: 440px; margin: 0 auto; }
         .temperature-dial { position: relative; width: min(100%, 320px); margin: 12px auto 0; }
-        .temperature-arc { display:block; width:100%; height:auto; touch-action:none; cursor:pointer; }
-        .temperature-arc[aria-disabled="true"] { cursor:default; }
+        .temperature-arc { display:block; width:100%; height:auto; }
         .arc-track,.arc-value { fill:none; stroke-width:18; stroke-linecap:round; }
         .arc-track { stroke:var(--divider-color, #ddd); }
         .arc-value { stroke:var(--primary-color, #03a9f4); }
@@ -471,9 +470,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.selectTab(this.activeTab);
     // Keep Climate control on the dashboard; related: climate.py service handlers.
     // Keep mode and occupancy controls compact and aligned; related: climate.py service handlers.
-    const makeControls = () => `<div class="controls thermostat"><div class="temperature-dial"><svg viewBox="0 0 320 280" class="temperature-arc" role="img" aria-label="목표온도 아크: 누르거나 드래그해 조절"><path class="arc-track" d="M62 238 A124 124 0 1 1 258 238"/><path class="arc-value" d="M62 238 A124 124 0 1 1 258 238" pathLength="100"/><circle class="arc-handle" r="14"/><circle class="arc-hit" r="24"/></svg><div class="dial-center"><div class="target-label">목표온도 <span class="target-unit"></span></div><output class="dial-target" aria-label="목표온도" aria-live="polite">—</output><div class="dial-current">현재 <span>—</span></div><div class="control-row dial-adjust"><button data-adjust="-1" aria-label="목표온도 낮추기">−</button><button data-adjust="1" aria-label="목표온도 높이기">+</button></div></div></div><p class="dial-status"></p><div class="dial-selectors"><label>운전 모드<select data-mode-selector aria-label="운전 모드"><option value="off">OFF</option><option value="heat">HEAT</option><option value="auto">AUTO</option></select></label><label>재실 프리셋<select data-preset-selector aria-label="재실 프리셋"><option value="home">재실</option><option value="away">외출</option></select></label></div><p class="command-message" role="status"></p></div>`;
+    const makeControls = () => `<div class="controls thermostat"><div class="temperature-dial"><svg viewBox="0 0 320 280" class="temperature-arc" role="img" aria-label="목표온도 표시"><path class="arc-track" d="M62 238 A124 124 0 1 1 258 238"/><path class="arc-value" d="M62 238 A124 124 0 1 1 258 238" pathLength="100"/><circle class="arc-handle" r="14"/><circle class="arc-hit" r="24"/></svg><div class="dial-center"><div class="target-label">목표온도 <span class="target-unit"></span></div><output class="dial-target" aria-label="목표온도" aria-live="polite">—</output><div class="dial-current">현재 <span>—</span></div><div class="control-row dial-adjust"><button data-adjust="-1" aria-label="목표온도 낮추기">−</button><button data-adjust="1" aria-label="목표온도 높이기">+</button></div></div></div><p class="dial-status"></p><div class="dial-selectors"><label>운전 모드<select data-mode-selector aria-label="운전 모드"><option value="off">OFF</option><option value="heat">HEAT</option><option value="auto">AUTO</option></select></label><label>재실 프리셋<select data-preset-selector aria-label="재실 프리셋"><option value="home">재실</option><option value="away">외출</option></select></label></div><p class="command-message" role="status"></p></div>`;
     this.shadowRoot.querySelector(".overview .box").insertAdjacentHTML("beforeend", makeControls());
-    this.setupTemperatureArcs();
     // Show actual diagnostic entities and Recorder history; related: sensor.py, diagnostics.py.
     this.shadowRoot.querySelectorAll("[data-adjust]").forEach(button => button.addEventListener("click", () => {
       const attrs = this.selectedState()?.attributes || {};
@@ -2867,50 +2865,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     return entry && this._hass?.states?.[entry.entity_id];
   }
 
-  // Pointer gestures modify a draft and commit once on release through Climate services.
-  // Related: climate.py temperature bounds/steps and sendCommand's state/busy validation.
-  setupTemperatureArcs() {
-    this.shadowRoot.querySelectorAll(".temperature-arc").forEach(svg => {
-      const controls = svg.closest(".controls");
-      let gesture;
-      const context = () => `${this.generation}:${this.selectedEntry}:${this._hass?.config?.unit_system?.temperature || "°C"}`;
-      const valid = () => gesture && gesture.context === context() && !controls.temperatureDisabled;
-      const update = event => {
-        const point = new DOMPoint(event.clientX,event.clientY).matrixTransform(svg.getScreenCTM().inverse());
-        let angle = Math.atan2(point.y-162,point.x-160)*180/Math.PI;
-        if (angle < 0) angle += 360;
-        if (angle < 142.2) angle += 360;
-        if (angle > 397.8) angle = angle < 450 ? 397.8 : 142.2;
-        const attrs = this.selectedState().attributes;
-        const raw = attrs.min_temp+(angle-142.2)/255.6*(attrs.max_temp-attrs.min_temp);
-        const rounded = attrs.min_temp+Math.round((raw-attrs.min_temp)/this.targetStep(attrs))*this.targetStep(attrs);
-        this.targetDraft = String(Math.round(Math.max(attrs.min_temp,Math.min(attrs.max_temp,rounded))*1000)/1000);
-        this.targetDirty = true;
-        this.renderState();
-      };
-      svg.addEventListener("pointerdown", event => {
-        if (event.button !== 0 || controls.temperatureDisabled) return;
-        const p = new DOMPoint(event.clientX,event.clientY).matrixTransform(svg.getScreenCTM().inverse());
-        if (Math.abs(Math.hypot(p.x-160,p.y-162)-124)>30) return;
-        gesture = {context:context(),draft:this.targetDraft,dirty:this.targetDirty,pointer:event.pointerId};
-        svg.setPointerCapture(event.pointerId);
-        update(event);
-      });
-      svg.addEventListener("pointermove", event => {if (valid() && gesture.pointer === event.pointerId) update(event);});
-      svg.addEventListener("pointerup", event => {
-        if (!gesture || gesture.pointer !== event.pointerId) return;
-        const commit = valid(); gesture = null;
-        if (commit) this.sendCommand({command:"temperature"});
-      });
-      const cancel = () => {
-        if (valid()) {this.targetDraft=gesture.draft;this.targetDirty=gesture.dirty;}
-        gesture=null;this.renderState();
-      };
-      svg.addEventListener("pointercancel",cancel);
-      svg.addEventListener("lostpointercapture",cancel);
-    });
-  }
-
   targetStep(attrs) {
     return typeof attrs.target_temp_step === "number" && Number.isFinite(attrs.target_temp_step) && attrs.target_temp_step > 0 ? attrs.target_temp_step : 0.1;
   }
@@ -2978,7 +2932,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const drawable = !controls.temperatureDisabled && Number.isFinite(draft) && attrs.max_temp > attrs.min_temp;
       const fraction = drawable ? Math.max(0,Math.min(1,(draft-attrs.min_temp)/(attrs.max_temp-attrs.min_temp))) : 0;
       const angle = (142.2+fraction*255.6)*Math.PI/180;
-      controls.querySelector(".temperature-arc").setAttribute("aria-disabled",String(controls.temperatureDisabled));
       controls.querySelector(".arc-value").setAttribute("stroke-dasharray",`${fraction*100} 100`);
       controls.querySelectorAll(".arc-handle,.arc-hit").forEach(dot => {
         dot.setAttribute("cx",160+124*Math.cos(angle));dot.setAttribute("cy",162+124*Math.sin(angle));

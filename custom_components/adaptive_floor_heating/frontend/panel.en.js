@@ -166,7 +166,7 @@ export default {
   "시작 시각": "Start time",
   "종료 시각": "End time",
   "설정온도": "Target temperature",
-  "목표온도 아크: 누르거나 드래그해 조절": "Target temperature dial. Press or drag to adjust.",
+  "목표온도 표시": "Target temperature display",
   "목표온도 낮추기": "Lower target temperature",
   "목표온도 높이기": "Raise target temperature",
   "운전 모드": "Operating mode",

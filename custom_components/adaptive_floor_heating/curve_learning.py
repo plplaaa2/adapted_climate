@@ -817,8 +817,12 @@ class CurveStandards:
         if result.curve_type == "COOLING":
             if result.end_reason == "REPEATED_RISE":
                 return False, "REPEATED_RISE"
+            # An OFF preset edit invalidates the hold, while the cooling samples remain valid.
+            # Related: runtime.py preset handling, curve_storage.py hold diagnostics.
             if result.heating_hold is not None and not result.heating_hold["completed"]:
-                return False, result.heating_hold["exclusion_reason"]
+                hold_exclusion = result.heating_hold["exclusion_reason"]
+                if hold_exclusion != "MANUAL_PRESET_CHANGE":
+                    return False, hold_exclusion
         if result.preset == "away":
             return False, "AWAY_CYCLE"
         for check in result.heating_learning_checks:
