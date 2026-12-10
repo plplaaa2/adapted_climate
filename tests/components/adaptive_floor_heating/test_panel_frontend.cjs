@@ -137,25 +137,25 @@ const fs = require("node:fs");
       window.panel.hass={...window.hass};
     });
     const controls = panel.locator("#dashboard .controls");
-    // Arc gestures commit once on release and roll back cancellation without service calls.
+    // Arc pointer gestures leave the target unchanged; related: frontend/panel.js.
     const arc = controls.locator(".temperature-arc");
     const arcBox = await arc.boundingBox();
     const topPoint = {x:arcBox.x+arcBox.width/2,y:arcBox.y+38/320*arcBox.width};
     const beforeArc = await page.evaluate(() => window.serviceCalls.length);
     await page.mouse.move(topPoint.x,topPoint.y); await page.mouse.down();
-    assert.equal(await controls.locator(".dial-target").textContent(), "24.0");
+    assert.equal(await controls.locator(".dial-target").textContent(), "23.0");
     assert.equal(await page.evaluate(() => window.serviceCalls.length),beforeArc);
     await page.mouse.move(arcBox.x+284/320*arcBox.width,arcBox.y+162/320*arcBox.width,{steps:6});
     await page.mouse.up();
     await page.waitForFunction(() => !window.panel.commandBusy);
-    assert.equal(await page.evaluate(() => window.serviceCalls.length),beforeArc+1);
-    assert.equal(await page.evaluate(() => window.serviceCalls.at(-1).data.entity_id),"climate.renamed");
+    assert.equal(await page.evaluate(() => window.serviceCalls.length),beforeArc);
     assert.equal(await controls.locator(".dial-target").textContent(),"23.0");
     assert.equal(await arc.locator(".arc-handle").isVisible(),true);
     await page.mouse.move(topPoint.x,topPoint.y);await page.mouse.down();
     await arc.dispatchEvent("pointercancel",{pointerId:1});await page.mouse.up();
-    assert.equal(await page.evaluate(() => window.serviceCalls.length),beforeArc+1);
+    assert.equal(await page.evaluate(() => window.serviceCalls.length),beforeArc);
     assert.equal(await controls.locator(".dial-target").textContent(),"23.0");
+    assert.equal(await arc.evaluate(element => getComputedStyle(element).touchAction), "auto");
     // Verify the replacement switch dispatches only to the owned entry.
     const policy = controls.getByRole("switch",{name:"예측 ON",exact:true});
     const saving = controls.getByRole("switch",{name:"일출 절약",exact:true});
