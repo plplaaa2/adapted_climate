@@ -40,6 +40,12 @@ class CurveApiTests(unittest.TestCase):
         curve["current"][0]["delta"] = 999
         self.assertEqual(self.model.memory["WARM_HEATING"].dump(), before)
 
+    def test_common_on_snapshot_is_detached(self):
+        self.runtime.curve_store.common_on_curve = [{"index": 0, "rise": .3, "samples": 1}]
+        result = curve_snapshot(self.runtime, now=1000)
+        result["common_on"][0]["rise"] = 99
+        self.assertEqual(self.runtime.curve_store.common_on_curve[0]["rise"], .3)
+
     def test_current_recency_and_long_term_confidence_remain_distinct(self):
         memory = self.model.memory["WARM_HEATING"]
         memory.long_term[1] = Bucket(0.1, 0, 8, 10, 3)

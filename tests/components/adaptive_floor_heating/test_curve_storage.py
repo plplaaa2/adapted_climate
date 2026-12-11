@@ -617,7 +617,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(prediction.rise, 0.7)
         self.assertIn("long_term", self.store.model.prediction_source)
         with closing(sqlite3.connect(self.store.path)) as conn:
-            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '20')
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '21')
 
     async def asyncSetUp(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -628,6 +628,53 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         self.folder.cleanup()
+
+    # Preserve only completed ON intervals across pruning, reopening, and reset; related: curve_api.py.
+    async def test_common_on_curve_bootstrap_deduplication_and_reset(self):
+        start = datetime.now(UTC).replace(microsecond=0).timestamp() - 7200
+        result = CurveResult(
+            "common-test", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "BALANCED", start, start + 1800, start + 2400, start + 2700,
+            {0: .1, 1: .2, 2: 0, 3: 0, 4: 0, 5: .1, 6: .9}, .4, None,
+            start_temperature=20, off_temperature=20.4, peak_temperature=20.8,
+        )
+        self.assertTrue((await self.store.save(result))[0])
+        self.assertEqual(len(self.store.common_on_curve), 6)
+        self.assertAlmostEqual(self.store.common_on_curve[-1]["observed_mean"], .4)
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+        self.assertFalse((await self.store.save(result))[0])
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+        # Emulate an upgrade: retained raw buckets bootstrap once into the new store.
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute("DELETE FROM common_on_buckets")
+            conn.execute("DELETE FROM common_on_cycles")
+            conn.execute("DELETE FROM schema_meta WHERE key='common_on_initialized'")
+        await self.store.open()
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+        await self.store.open()
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+        await self.store.cleanup(now=datetime.fromtimestamp(result.ended_at, UTC) + timedelta(days=15))
+        await self.store.open()
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+        await self.store.reset()
+        self.assertEqual(self.store.common_on_curve, [])
+        self.assertTrue((await self.store.save(replace(result, cycle_id="after-reset")))[0])
+        await self.store.open()
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+
+    # Keep the legacy seed distinct from independently measured ON evidence; related: curve_api.py.
+    async def test_common_on_seed_is_one_reference_not_a_sample(self):
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute("DELETE FROM schema_meta WHERE key='common_on_initialized'")
+        rows = self.store._initialize_common_on_sync([(0, .4), (1, .5)])
+        self.assertEqual((rows[0]["seed_rise"], rows[0]["samples"], rows[0]["rise"]), (.4, 0, .4))
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            self.store._accumulate_common_on(conn, "new", 0, 600, [(0, .2), (1, .1), (2, 2)])
+        rows = self.store._common_on_snapshot_sync()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["samples"], 1)
+        self.assertAlmostEqual(rows[0]["rise"], .3)
+        self.assertAlmostEqual(rows[1]["observed_mean"], .3)
 
     # Keep raw evidence through day 14 and expire it afterward; related: curve_storage.py.
     async def test_raw_buckets_expire_after_fourteen_days(self):
@@ -953,7 +1000,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.model.buckets["WARM_HEATING"][0], (0.1, 4))
         self.assertIsNone(self.store.model.predict_off_response("WARM_HEATING", 30, 0.8))
         with closing(sqlite3.connect(self.store.path)) as conn:
-            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '20')
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '21')
 
     async def test_profile_limit_and_corruption_are_isolated(self):
         result = CurveResult(

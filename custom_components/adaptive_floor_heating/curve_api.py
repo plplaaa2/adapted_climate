@@ -130,7 +130,9 @@ def curve_snapshot(runtime, now: float | None = None) -> dict:
                 support["long_term_samples"] = memory.long_term[index].samples
         outdoor.append({"group": group, "index": index, "delta": delta, "samples": samples, "layer": layer, **support})
     curves["COOLING"]["outdoor"] = outdoor
-    return {"status": "ready", "unit": "°C", "bucket_minutes": 5, "curves": curves}
+    # Publish detached ON-only evidence separately from historical reference; related: curve_storage.py.
+    return {"status": "ready", "unit": "°C", "bucket_minutes": 5, "curves": curves,
+            "common_on": [dict(point) for point in getattr(store, "common_on_curve", [])]}
 
 
 def _read_runtime(hass, connection, msg: dict):

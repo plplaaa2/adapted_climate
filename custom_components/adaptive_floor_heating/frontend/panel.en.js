@@ -1,5 +1,14 @@
 // English panel copy; related: panel.js, panel.py.
 export default {
+  "공통 난방 곡선": "Common heating curve",
+  "장기 곡선 참고값은 초기값 하나로 평균에 반영하며 ON 관측 횟수에는 포함하지 않습니다.": "The long-term reference contributes one initial value to the average and is not counted as an ON observation.",
+  "난방 예측이나 정지 제어에는 사용하지 않습니다.": "Not used for heating forecasts or shutdown control.",
+  "공통 난방 곡선의 관측 자료가 없습니다.": "No common heating curve observations are available.",
+  "가동 시간": "Heating time",
+  "공통 변화량": "Common change",
+  "ON 관측 횟수": "ON observations",
+  "ON 관측 범위": "ON observation range",
+  "장기 참고값": "Long-term reference",
   "최근 온도 변화율": "Recent temperature slope",
   "최근 온도 변화 관측 부족": "Insufficient recent temperature observations",
   "가동 구간만 학습 · 최고점 미확정": "Heating interval learned · peak unconfirmed",

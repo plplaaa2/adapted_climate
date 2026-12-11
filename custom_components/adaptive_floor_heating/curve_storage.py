@@ -29,7 +29,7 @@ from .const import DEFAULT_PEAK_OBSERVATION_HOURS, OFF_MODELS
 
 _LOGGER = logging.getLogger(__name__)
 # Keep databases opened by the manual exclusion branch readable. Related: test_curve_storage.py.
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 # Preserve raw five-minute evidence for analysis; related: curve_api.py and panel.js.
 RAW_RETENTION_DAYS = 14
 CYCLE_RETENTION_DAYS = 30
@@ -129,6 +129,7 @@ class CurveStore:
         self.sunrise_runtime_model = CurveStandards(max_peak_wait_minutes)
         self.heating_metrics: dict = {}
         self.control_feedback: list = []
+        self.common_on_curve: list[dict] = []
 
     # Summarize committed heating history; related: sensor.py and runtime.py.
     def _read_heating_metrics(self, conn: sqlite3.Connection | None = None) -> dict:
@@ -524,6 +525,14 @@ class CurveStore:
                 CREATE TABLE IF NOT EXISTS cycle_counts (
                     curve_type TEXT NOT NULL, accepted INTEGER NOT NULL, total INTEGER NOT NULL,
                     PRIMARY KEY (curve_type, accepted)
+                );
+                CREATE TABLE IF NOT EXISTS common_on_buckets (
+                    bucket_index INTEGER PRIMARY KEY, seed_rise REAL,
+                    sample_count INTEGER NOT NULL DEFAULT 0, total_rise REAL NOT NULL DEFAULT 0,
+                    min_rise REAL, max_rise REAL
+                );
+                CREATE TABLE IF NOT EXISTS common_on_cycles (
+                    cycle_id TEXT PRIMARY KEY
                 );
             """)
             existing = conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()
@@ -930,6 +939,79 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             if curve in CURVE_TYPES:
                 target = self.model.accepted if accepted else self.model.rejected
                 target[curve] = count
+        # Freeze one historical reference and bootstrap retained ON observations; related: curve_api.py.
+        seed = []
+        cumulative = 0.0
+        for index, bucket in sorted(self.model.memory["WARM_HEATING"].long_term.items()):
+            if index != len(seed) or not isfinite(bucket.mean):
+                break
+            cumulative += bucket.mean
+            seed.append((index, cumulative))
+        self.common_on_curve = await asyncio.to_thread(self._initialize_common_on_sync, seed)
+
+    # Keep only contiguous completed ON intervals, once per physical cycle; related: curve_api.py.
+    @staticmethod
+    def _accumulate_common_on(conn, cycle_id, started, off, buckets):
+        if off is None or not isfinite(started) or not isfinite(off) or off <= started:
+            return
+        points = []
+        cumulative = 0.0
+        for index, delta in sorted(buckets):
+            if index != len(points) or type(delta) not in (int, float) or not isfinite(delta):
+                break
+            if started + (index + 1) * 300 > off + 1e-6:
+                break
+            cumulative += delta
+            points.append((index, cumulative))
+        if not points or not conn.execute(
+            "INSERT OR IGNORE INTO common_on_cycles VALUES (?)", (cycle_id,)
+        ).rowcount:
+            return
+        conn.executemany("""INSERT INTO common_on_buckets
+            (bucket_index,sample_count,total_rise,min_rise,max_rise) VALUES (?,1,?,?,?)
+            ON CONFLICT(bucket_index) DO UPDATE SET
+            sample_count=sample_count+1,total_rise=total_rise+excluded.total_rise,
+            min_rise=min(COALESCE(min_rise,excluded.min_rise),excluded.min_rise),
+            max_rise=max(COALESCE(max_rise,excluded.max_rise),excluded.max_rise)""",
+            [(index, value, value, value) for index, value in points])
+
+    @staticmethod
+    def _read_common_on(conn):
+        rows = conn.execute("SELECT bucket_index,seed_rise,sample_count,total_rise,min_rise,max_rise "
+                            "FROM common_on_buckets ORDER BY bucket_index").fetchall()
+        return [{"index": index, "minutes": (index + 1) * 5, "seed_rise": seed,
+                 "samples": count, "observed_mean": total / count if count else None,
+                 "minimum": minimum, "maximum": maximum,
+                 "rise": ((total + seed) / (count + 1) if seed is not None else total / count)}
+                for index, seed, count, total, minimum, maximum in rows if count or seed is not None]
+
+    def _initialize_common_on_sync(self, seed):
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            initialized = conn.execute("SELECT 1 FROM schema_meta WHERE key='common_on_initialized'").fetchone()
+            if not initialized:
+                conn.executemany("INSERT INTO common_on_buckets (bucket_index,seed_rise) VALUES (?,?)", seed)
+                conn.execute("INSERT INTO schema_meta VALUES ('common_on_initialized','1')")
+            # Include newly recovered eligible cycles without relearning previous IDs; related: peak_migration.py.
+            cycles = conn.execute("""SELECT id,curve_type,started_at,off_at FROM cycles
+                WHERE accepted=1 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
+                AND off_at IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM common_on_cycles c WHERE c.cycle_id=cycles.id)
+                ORDER BY started_at,id""").fetchall()
+            for cycle_id, kind, started, off in cycles:
+                buckets = conn.execute("SELECT bucket_index,delta_c FROM cycle_buckets "
+                                       "WHERE cycle_id=? AND curve_type=? ORDER BY bucket_index",
+                                       (cycle_id, kind)).fetchall()
+                try:
+                    self._accumulate_common_on(conn, cycle_id, datetime.fromisoformat(started).timestamp(),
+                                               datetime.fromisoformat(off).timestamp(), buckets)
+                except (TypeError, ValueError, OverflowError):
+                    _LOGGER.warning("Invalid retained ON observation excluded")
+            return self._read_common_on(conn)
+
+    def _common_on_snapshot_sync(self):
+        with closing(self._connect()) as conn:
+            return self._read_common_on(conn)
 
     @staticmethod
     def _off_summary_payloads(model: CurveStandards) -> list[tuple[str, str]]:
@@ -1038,6 +1120,9 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                  for index, value in result.buckets.items()],
             )
             if accepted:
+                if result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING"):
+                    self._accumulate_common_on(conn, result.cycle_id, result.started_at,
+                                               result.off_at, result.buckets.items())
                 # Commit the outdoor aggregate with the unique cooling cycle; related: curve_learning.py.
                 conn.executemany("""
                     INSERT INTO outdoor_cooling_buckets VALUES (?,?,?,?)
@@ -1194,6 +1279,8 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 evidence, outdoor_cooling, summaries
             )
             if inserted:
+                if accepted and result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING"):
+                    self.common_on_curve = await asyncio.to_thread(self._common_on_snapshot_sync)
                 metrics, control, feedback, sunrise = saved
                 if sunrise is not None:
                     self.sunrise_runtime_model = sunrise
@@ -1484,6 +1571,9 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             conn.execute("DELETE FROM sunrise_runtime_average")
             conn.execute("DELETE FROM off_response_profiles")
             conn.execute("DELETE FROM prediction_accuracy")
+            conn.execute("DELETE FROM common_on_buckets")
+            conn.execute("DELETE FROM common_on_cycles")
+            conn.execute("INSERT OR REPLACE INTO schema_meta VALUES ('common_on_initialized','1')")
             conn.execute("DELETE FROM operation_history WHERE kind != 'heater'")
 
     async def reset(self) -> None:
@@ -1494,6 +1584,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             self.sunrise_runtime_model = CurveStandards(self.max_peak_wait_minutes)
             self.heating_metrics = {}
             self.control_feedback = []
+            self.common_on_curve = []
 
     async def remove(self) -> None:
         """Delete this entry's private database only after config entry removal."""

@@ -13,7 +13,7 @@ const assert=require("node:assert/strict");const path=require("node:path");
     await page.evaluate(()=>{
       window.panel=document.querySelector("adaptive-floor-heating-panel");window.requests=[];window.pending=[];
       const point=(index,delta,samples=8,promotions=0)=>({index,minutes:(index+1)*5,delta,samples,promotions,confidence:.8,updated_at:1791000000});
-      window.data={status:"ready",unit:"°C",bucket_minutes:5,curves:{
+      window.data={status:"ready",unit:"°C",bucket_minutes:5,common_on:[{index:0,minutes:5,rise:.3,seed_rise:.4,samples:1,observed_mean:.2,minimum:.2,maximum:.2}],curves:{
         WARM_HEATING:{current:[point(0,0),point(1,.1),point(2,.16,2),point(3,.13)],long_term:[point(0,.02,8,4),point(1,.08,8,4),point(2,.12,8,4)],current_confidence:0,long_term_confidence:.8,accepted:18,rejected:2,promotion:{threshold:.7,aggregate:{covered_buckets:4,weakest_index:2,reasons:["INSUFFICIENT_SAMPLES"]}}},
         PREDICTIVE_WARM_HEATING:{current:[],long_term:[],current_confidence:0,long_term_confidence:0,accepted:0,rejected:0},
         COOLING:{current:[],long_term:[point(0,-.05,8,3),point(1,-.1,8,3)],outdoor:[{group:"COLD",index:1,delta:-.2,samples:3,layer:"blended",current_samples:3,long_term_samples:8}],current_confidence:0,long_term_confidence:.9,accepted:8,rejected:0},
@@ -51,6 +51,8 @@ const assert=require("node:assert/strict");const path=require("node:path");
     await page.waitForFunction(()=>window.panel.learningStatus==="ready");
     await panel.getByRole("tab",{name:"학습 분석",exact:true}).click();
     const card=panel.locator("#learning .analysis-curves");
+    assert.match(await panel.locator(".common-on-content").textContent(),/5분.*0\.30 °C.*1.*0\.20 °C.*0\.40 °C/);
+    assert.equal(await panel.locator(".common-on-content svg").count(),1);
     assert.deepEqual(await page.evaluate(()=>window.requests[0]),{type:"adaptive_floor_heating/curve_memory",entity_id:"climate.living"});
     assert.equal(await card.locator("[data-learning=counts]").count(),0);
     assert.match(await panel.locator(".analysis-summary").textContent(),/18 \/ 2/);

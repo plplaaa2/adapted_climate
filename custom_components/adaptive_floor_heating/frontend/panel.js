@@ -586,6 +586,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if (request && resetDialog.returnValue === "reset") this.resetLearning(request);
     });
     learningRoot.querySelector(".analysis-workspace").before(curveBox);
+    // Present the ON-only aggregate without changing prediction or control; related: curve_api.py.
+    curveBox.insertAdjacentHTML("afterend", '<article class="box common-on"><h2>공통 난방 곡선</h2><p>장기 곡선 참고값은 초기값 하나로 평균에 반영하며 ON 관측 횟수에는 포함하지 않습니다.</p><p>난방 예측이나 정지 제어에는 사용하지 않습니다.</p><div class="common-on-content"></div></article>');
     // Keep the regular actions together and expose retries only on query failures.
     // Related: refreshVisibleLearning, loadCycles and test_learning_frontend.cjs.
     const actions = learningRoot.querySelector(".analysis-intro>div:last-child");
@@ -1657,6 +1659,40 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const numeric = value => typeof value === "number" && Number.isFinite(value);
     const unit = this._hass?.config?.unit_system?.temperature || "°C";
     const factor = unit === "°F" ? 1.8 : 1;
+    const commonRoot=this.shadowRoot.querySelector(".common-on-content");
+    if(commonRoot){
+      const rows=Array.isArray(this.learningData?.common_on)?this.learningData.common_on:[];
+      const signature=JSON.stringify([rows,unit,this.learningStatus]);
+      if(commonRoot.dataset.signature!==signature){
+        commonRoot.dataset.signature=signature;commonRoot.replaceChildren();
+        if(!rows.length){const p=document.createElement("p");p.textContent="공통 난방 곡선의 관측 자료가 없습니다.";commonRoot.append(p);}
+        else{
+          // Draw cumulative values without bridging missing bins; related: curve_api.py.
+          const points=rows.filter(point=>Number.isInteger(point.index)&&numeric(point.rise)).sort((a,b)=>a.index-b.index);
+          if(points.length){
+            const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg");
+            svg.setAttribute("viewBox","0 0 600 160");svg.setAttribute("role","img");svg.setAttribute("aria-label","공통 난방 곡선");
+            svg.style.width="100%";svg.style.maxHeight="180px";
+            const maxMinutes=Math.max(5,...points.map(point=>(point.index+1)*5));
+            const values=[0,...points.map(point=>point.rise*factor)],low=Math.min(...values),high=Math.max(...values),span=Math.max(.1,high-low);
+            const xy=(minutes,value)=>`${30+540*minutes/maxMinutes},${140-120*(value*factor-low)/span}`;
+            let path="",previous=-1;
+            for(const point of points){
+              if(point.index===0)path+=`M ${xy(0,0)} L ${xy(5,point.rise)} `;
+              else path+=`${point.index===previous+1?"L":"M"} ${xy((point.index+1)*5,point.rise)} `;
+              previous=point.index;
+            }
+            const line=document.createElementNS(ns,"path");line.setAttribute("d",path);line.setAttribute("fill","none");line.setAttribute("stroke","currentColor");line.setAttribute("stroke-width","2");svg.append(line);commonRoot.append(svg);
+          }
+          const table=document.createElement("table"),header=document.createElement("tr");table.className="analysis-table";
+          for(const title of ["가동 시간","공통 변화량","ON 관측 횟수","ON 관측 범위","장기 참고값"]){const th=document.createElement("th");th.textContent=title;header.append(th);}table.append(header);
+          const format=value=>numeric(value)?`${(value*factor).toFixed(2)} ${unit}`:"—";
+          for(const point of rows){const row=document.createElement("tr");
+            for(const value of [`${point.minutes}분`,format(point.rise),String(point.samples),numeric(point.minimum)&&numeric(point.maximum)?`${format(point.minimum)} ~ ${format(point.maximum)}`:"—",format(point.seed_rise)]){const cell=document.createElement("td");cell.textContent=value;row.append(cell);}table.append(row);}
+          commonRoot.append(table);
+        }
+      }
+    }
     const points = layer => Array.isArray(curve?.[layer]) ? curve[layer].filter(point=>Number.isInteger(point.index)&&point.index>=0&&numeric(point.delta)).map(point=>({...point,minutes:(point.index+1)*5,delta:point.delta*factor})).sort((a,b)=>a.index-b.index) : [];
     const layers = {current:points("current"),long_term:points("long_term")};
     const values = [...layers.current,...layers.long_term].map(point=>point.delta);
