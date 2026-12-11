@@ -30,7 +30,8 @@ from .const import DEFAULT_PEAK_OBSERVATION_HOURS, OFF_MODELS
 _LOGGER = logging.getLogger(__name__)
 # Keep databases opened by the manual exclusion branch readable. Related: test_curve_storage.py.
 SCHEMA_VERSION = 20
-RAW_RETENTION_DAYS = 7
+# Preserve raw five-minute evidence for analysis; related: curve_api.py and panel.js.
+RAW_RETENTION_DAYS = 14
 CYCLE_RETENTION_DAYS = 30
 HEATER_HISTORY_BACKFILL = "operation_history_backfill"
 FORECAST_HISTORY_BACKFILL = "operation_forecast_backfill"

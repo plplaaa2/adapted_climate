@@ -462,7 +462,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.store.save(over2)
         for reload in (False, True):
             if reload:
-                await self.store.cleanup(now=datetime.fromtimestamp(21000, UTC) + timedelta(days=8))
+                await self.store.cleanup(now=datetime.fromtimestamp(21000, UTC) + timedelta(days=15))
                 await self.store.open()
             with self.subTest(reload=reload):
                 model = self.store.model
@@ -512,7 +512,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.store.save(replace(base, cycle_id='wrong-round', ended_at=40002),
                               {"off_at": 9999, "actual_peak": 21.2, "predictions": {"curve": 99}})
         await self.store.save(replace(base, cycle_id='cooling', curve_type='COOLING', ended_at=40003))
-        await self.store.cleanup(now=datetime.fromtimestamp(40003, UTC) + timedelta(days=8))
+        await self.store.cleanup(now=datetime.fromtimestamp(40003, UTC) + timedelta(days=15))
         await self.store.open()
         response = await self.store.read_cycles(5, heating_only=True)
         self.assertEqual(len(response['cycles']), 5)
@@ -629,6 +629,27 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.folder.cleanup()
 
+    # Keep raw evidence through day 14 and expire it afterward; related: curve_storage.py.
+    async def test_raw_buckets_expire_after_fourteen_days(self):
+        ended = datetime.now(UTC).replace(microsecond=0) - timedelta(days=13)
+        end = ended.timestamp()
+        result = CurveResult(
+            "retention", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "BALANCED", end - 5400, end - 3600, end - 1800, end,
+            {0: .1, 1: .1}, .4, None, start_temperature=20,
+            off_temperature=20.2, peak_temperature=20.6,
+        )
+        await self.store.save(result)
+        await self.store.cleanup(now=ended + timedelta(days=13))
+        before = (await self.store.read_cycles())["cycles"][0]
+        self.assertEqual(before["raw_status"], "available")
+        self.assertEqual(len(before["buckets"]), 2)
+        await self.store.cleanup(now=ended + timedelta(days=14, seconds=1))
+        after = (await self.store.read_cycles())["cycles"][0]
+        self.assertEqual(after["raw_status"], "expired")
+        self.assertEqual(after["buckets"], [])
+        self.assertEqual(after["id"], result.cycle_id)
+
     async def test_operation_history_import_is_idempotent_and_seeds_period(self):
         events = [("heater", 10, {"on": True}), ("heater", 20, {"on": None}),
                   ("off_prediction", 21, {"off_at": 21}), ("heater", 30, {"on": False})]
@@ -707,7 +728,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reopened.model.buckets["WARM_HEATING"][1], (0.2, 1))
         self.assertEqual(reopened.model.residual["WARM_HEATING"], (0.3, 1))
         self.assertEqual(reopened.model.peak_delay["WARM_HEATING"], (5.0, 1))
-        await reopened.cleanup(now=datetime.fromtimestamp(1501, UTC) + timedelta(days=8))
+        await reopened.cleanup(now=datetime.fromtimestamp(1501, UTC) + timedelta(days=15))
         with closing(sqlite3.connect(self.store.path)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM cycles").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT count(*) FROM cycle_buckets").fetchone()[0], 0)
@@ -779,7 +800,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accepted["analysis"]["learning"]["before"]["current"], [])
         saved_promotion = learning["after"]["promotion"]
         self.assertEqual(saved_promotion["first_blocker"]["reasons"], ["INSUFFICIENT_SAMPLES"])
-        await self.store.cleanup(now=datetime.fromtimestamp(failed.ended_at, UTC) + timedelta(days=8))
+        await self.store.cleanup(now=datetime.fromtimestamp(failed.ended_at, UTC) + timedelta(days=15))
         cycle = (await self.store.read_cycles(1, accepted=False))["cycles"][0]
         self.assertEqual(cycle["raw_status"], "expired")
         self.assertEqual(cycle["bucket_count"], 3)
@@ -808,7 +829,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         excluded = replace(result, cycle_id="excluded", invalid_reason="RELOAD_OR_SHUTDOWN")
         self.assertFalse((await self.store.save(excluded))[0])
 
-        await self.store.cleanup(now=datetime.fromtimestamp(result.ended_at, UTC) + timedelta(days=8))
+        await self.store.cleanup(now=datetime.fromtimestamp(result.ended_at, UTC) + timedelta(days=15))
         await self.store.open()
         cycles = {row["id"]: row for row in (await self.store.read_cycles(curve_type="COOLING"))["cycles"]}
         self.assertEqual(cycles[result.cycle_id]["raw_status"], "expired")
@@ -890,7 +911,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
                              off_profile={"duration":30,"slope":.8,"rise":.6,"points":[[0,0],[225,.6]]})
         for index in range(8):
             self.assertTrue((await self.store.save(replace(result, cycle_id=f"late-{index}")))[0])
-        await self.store.cleanup(now=datetime.fromtimestamp(15900, UTC) + timedelta(days=8))
+        await self.store.cleanup(now=datetime.fromtimestamp(15900, UTC) + timedelta(days=15))
         await self.store.open()
         prediction = self.store.model.predict_off_response("WARM_HEATING", 30, .8, now=15900)
         self.assertIsNotNone(prediction)
@@ -912,7 +933,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             await self.store.save(replace(result, cycle_id=f"off-{index}"))
         await self.store.save(replace(result, cycle_id="off-2"))
         self.assertEqual(len(self.store.model.off_profiles["WARM_HEATING"]), 3)
-        await self.store.cleanup(now=datetime.fromtimestamp(3900, UTC) + timedelta(days=8))
+        await self.store.cleanup(now=datetime.fromtimestamp(3900, UTC) + timedelta(days=15))
         await self.store.open()
         prediction = self.store.model.predict_off_response("WARM_HEATING", 30, 0.8, now=3900)
         self.assertAlmostEqual(prediction.rise, 0.6)

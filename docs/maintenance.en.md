@@ -36,7 +36,7 @@ JSON downloads are diagnostic exports. The panel currently has no import feature
 
 | Data | Retention |
 | --- | --- |
-| Per-cycle five-minute raw buckets | Seven days |
+| Per-cycle five-minute raw buckets | Fourteen days |
 | Detailed cycle records | Thirty days |
 | Learning summaries, accumulated forecast comparisons and eligible runtime average | Stored separately from details and restored after restart |
 | HA Recorder history | Controlled by HA recording filters and retention policy |

@@ -2354,7 +2354,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     if(cycle.buckets?.length){
       root.append(node("div",undefined,"analysis-bucket-chart"));
       const details=node("details");details.append(node("summary",`전체 ${cycle.buckets.length}개 버킷 보기`),table(["구간","온도 변화량"],cycle.buckets.map(bucket=>[`${bucket.index*5}–${(bucket.index+1)*5}분`,delta(bucket.delta)])));root.append(details);
-    }else root.append(node("p",({expired:"보존기간 7일이 지나 원본 버킷이 삭제되었습니다. 사이클 사유와 저장된 분석 정보는 유지됩니다.",empty:"이 사이클에는 유효한 버킷이 없습니다.",unavailable:"원본 버킷이 없습니다. 구형 기록은 보존기간 경과 여부와 원래 개수를 확인할 수 없습니다."})[cycle.raw_status]||"원본 버킷을 확인할 수 없습니다."));
+    }else root.append(node("p",({expired:"보존기간이 지나 원본 버킷이 삭제되었습니다. 사이클 사유와 저장된 분석 정보는 유지됩니다.",empty:"이 사이클에는 유효한 버킷이 없습니다.",unavailable:"원본 버킷이 없습니다. 구형 기록은 보존기간 경과 여부와 원래 개수를 확인할 수 없습니다."})[cycle.raw_status]||"원본 버킷을 확인할 수 없습니다."));
     root.append(node("p",`사이클 ID: ${cycle.id}`,"cycle-note"));
     // Fold saved technical evidence without mixing it with the live model; related: curve_storage.py.
     const extra=node("details",undefined,"analysis-technical");extra.append(node("summary","추가 관측값과 사유 코드"));

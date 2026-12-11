@@ -43,7 +43,7 @@ If an `external_override` switched AUTO to OFF, you can select AUTO again as soo
 | Peak observation takes a long time | Real falling reports are required. Repeating a low value or waiting alone cannot confirm a Peak. MAE and sunrise evidence also determine whether the time limit applies. |
 | Basic control remains after three accepted cycles | Current outdoor/runtime conditions may lack applicable evidence. Three cycles do not guarantee every prediction. |
 | Old timeouts were not recovered | The original indoor sensor's Recorder history must remain available. Derived Climate history and held five-minute bins cannot replace it. Manual/sunrise exclusions are not recovery candidates. |
-| Older raw charts are absent | Check the seven-day raw and thirty-day cycle retention windows. Learned summaries are stored separately. |
+| Older raw charts are absent | Check the fourteen-day raw and thirty-day cycle retention windows. Learned summaries are stored separately. |
 
 ## Collecting diagnostics
 
