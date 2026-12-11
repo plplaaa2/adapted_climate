@@ -2531,6 +2531,7 @@ class HeatingRuntime:
         self._unsubs.clear()
         await self.actuator.close()
 
+    # Bound the final storage flush independently; related: actuator.py, test_runtime.py.
     async def _shutdown(self, event) -> None:
         """Bound best-effort OFF during HA shutdown and stop all callbacks."""
         try:
@@ -2542,6 +2543,10 @@ class HeatingRuntime:
             try:
                 self.curve_tracker.close_incomplete(time.time(), "HA_SHUTDOWN")
                 self._queue_curve_results()
-                await self._persist()
+                try:
+                    async with asyncio.timeout(5):
+                        await self._persist()
+                except TimeoutError:
+                    _LOGGER.error("HA shutdown ended before final state was persisted")
             finally:
                 await self._close()

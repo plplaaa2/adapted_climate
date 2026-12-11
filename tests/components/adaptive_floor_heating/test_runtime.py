@@ -393,7 +393,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                    new_callable=AsyncMock, return_value=3) as peak, patch(
                        "custom_components.adaptive_floor_heating.peak_migration.migrate_heater_outages",
                        new_callable=AsyncMock, side_effect=[4, OSError("Recorder unavailable")],
-                   ) as outage:
+                   ) as outage, patch(
+                       "custom_components.adaptive_floor_heating.peak_migration.migrate_outdoor_weather",
+                       new_callable=AsyncMock, side_effect=[{"status": "complete", "recovered": 1},
+                                                           OSError("Recorder unavailable")],
+                   ) as outdoor:
             await self.runtime.async_start()
             peak.assert_not_awaited()
             outage.assert_not_awaited()
@@ -402,6 +406,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.runtime.async_migrate_learning(), {"status": "busy"})
             result = await self.runtime.async_migrate_learning()
             self.assertEqual(result["heater_outage"]["recovered"], 4)
+            self.assertEqual(result["outdoor_weather"], {"status": "complete", "recovered": 1})
             self.assertEqual(result["sunrise_heating"]["status"], "sunrise_disabled")
             self.assertEqual(result["sunrise_cooling"]["status"], "sunrise_disabled")
             store.migrate_sunrise_saving.assert_not_awaited()
@@ -410,6 +415,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             result = await self.runtime.async_migrate_learning()
             self.assertEqual(result["peak"]["recovered"], 3)
             self.assertEqual(result["heater_outage"]["status"], "failed")
+            self.assertEqual(result["outdoor_weather"], {"status": "failed", "recovered": 0})
+            self.assertEqual(outdoor.await_count, 2)
             self.assertEqual(result["sunrise_heating"]["recovered"], 2)
             self.assertEqual(result["sunrise_cooling"]["recovered"], 1)
             self.assertEqual([call.kwargs["cooling"] for call in store.migrate_sunrise_saving.await_args_list],
@@ -1612,6 +1619,25 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.runtime._timer)
         self.assertIsNone(self.runtime._queued)
         self.assertFalse(self.runtime.started)
+
+    # Ensure shutdown cleanup proceeds when both stop and final persistence stall.
+    # Related: runtime.py and actuator.py.
+    async def test_shutdown_bounds_final_persistence_and_closes(self):
+        original_timeout = asyncio.timeout
+
+        async def stall():
+            await asyncio.Event().wait()
+
+        with patch("custom_components.adaptive_floor_heating.runtime.asyncio.timeout",
+                   side_effect=lambda seconds: original_timeout(0.01)), patch.object(
+                       self.runtime, "async_stop", side_effect=stall,
+                   ), patch.object(self.runtime, "_persist", side_effect=stall) as persist, patch.object(
+                       self.runtime, "_close", new_callable=AsyncMock,
+                   ) as close, self.assertLogs(level="ERROR") as logs:
+            await self.runtime._shutdown(None)
+        persist.assert_awaited_once()
+        close.assert_awaited_once()
+        self.assertTrue(any("final state was persisted" in message for message in logs.output))
 
     async def test_climate_entity_services_and_entry_reload(self):
         self.hass.saved.pop("adaptive_floor_heating.one.runtime", None)
