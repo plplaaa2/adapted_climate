@@ -10,7 +10,7 @@
 | HEAT | Uses the target, start/stop differentials and minimum ON/OFF times. |
 | AUTO | Adds learned predictive starts and stops to basic control. |
 
-HOME/AWAY changes the room target. Stable targets and occupancy conditions help collect normal learning cycles. AWAY cycles are excluded from common learning. Target, mode or preset changes and external operation can interrupt a cycle and exclude it.
+HOME/AWAY changes the room target. Stable occupancy conditions help collect normal learning cycles. Changing the target during heating retains measured runtime and temperatures and recalculates the stop prediction for the new target. The cycle can be learned if it meets the other learning requirements. AWAY cycles are excluded from common learning. Mode or preset changes and external operation can interrupt a cycle and exclude it.
 
 ## Runtime limit and heater outages
 

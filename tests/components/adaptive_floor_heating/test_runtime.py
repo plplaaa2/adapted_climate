@@ -393,7 +393,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                    new_callable=AsyncMock, return_value=3) as peak, patch(
                        "custom_components.adaptive_floor_heating.peak_migration.migrate_heater_outages",
                        new_callable=AsyncMock, side_effect=[4, OSError("Recorder unavailable")],
-                   ) as outage:
+                   ) as outage, patch(
+                       "custom_components.adaptive_floor_heating.peak_migration.migrate_outdoor_weather",
+                       new_callable=AsyncMock, side_effect=[{"status": "complete", "recovered": 1},
+                                                           OSError("Recorder unavailable")],
+                   ) as outdoor:
             await self.runtime.async_start()
             peak.assert_not_awaited()
             outage.assert_not_awaited()
@@ -402,6 +406,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await self.runtime.async_migrate_learning(), {"status": "busy"})
             result = await self.runtime.async_migrate_learning()
             self.assertEqual(result["heater_outage"]["recovered"], 4)
+            self.assertEqual(result["outdoor_weather"], {"status": "complete", "recovered": 1})
             self.assertEqual(result["sunrise_heating"]["status"], "sunrise_disabled")
             self.assertEqual(result["sunrise_cooling"]["status"], "sunrise_disabled")
             store.migrate_sunrise_saving.assert_not_awaited()
@@ -410,6 +415,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             result = await self.runtime.async_migrate_learning()
             self.assertEqual(result["peak"]["recovered"], 3)
             self.assertEqual(result["heater_outage"]["status"], "failed")
+            self.assertEqual(result["outdoor_weather"], {"status": "failed", "recovered": 0})
+            self.assertEqual(outdoor.await_count, 2)
             self.assertEqual(result["sunrise_heating"]["recovered"], 2)
             self.assertEqual(result["sunrise_cooling"]["recovered"], 1)
             self.assertEqual([call.kwargs["cooling"] for call in store.migrate_sunrise_saving.await_args_list],
@@ -1613,6 +1620,25 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.runtime._queued)
         self.assertFalse(self.runtime.started)
 
+    # Ensure shutdown cleanup proceeds when both stop and final persistence stall.
+    # Related: runtime.py and actuator.py.
+    async def test_shutdown_bounds_final_persistence_and_closes(self):
+        original_timeout = asyncio.timeout
+
+        async def stall():
+            await asyncio.Event().wait()
+
+        with patch("custom_components.adaptive_floor_heating.runtime.asyncio.timeout",
+                   side_effect=lambda seconds: original_timeout(0.01)), patch.object(
+                       self.runtime, "async_stop", side_effect=stall,
+                   ), patch.object(self.runtime, "_persist", side_effect=stall) as persist, patch.object(
+                       self.runtime, "_close", new_callable=AsyncMock,
+                   ) as close, self.assertLogs(level="ERROR") as logs:
+            await self.runtime._shutdown(None)
+        persist.assert_awaited_once()
+        close.assert_awaited_once()
+        self.assertTrue(any("final state was persisted" in message for message in logs.output))
+
     async def test_climate_entity_services_and_entry_reload(self):
         self.hass.saved.pop("adaptive_floor_heating.one.runtime", None)
         await self.integration.async_setup_entry(self.hass, self.entry)
@@ -1999,6 +2025,97 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.runtime.actuator.observed)
         self.assertEqual(self.runtime.observation.heating_started, started)
         self.assertEqual(self.calls, [])
+
+    # Replan both OFF paths from the original ON edge after target edits; related: runtime.py.
+    async def test_target_change_during_heating_replans_both_models(self):
+        import time
+        from dataclasses import replace
+        from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
+
+        self.runtime = self.make_runtime(replace(Settings(), minimum_on_time=0, hot_tolerance=0))
+        await self.runtime.async_start()
+        self.runtime.set_mode("auto")
+        await self.settle()
+        self.assertTrue(self.runtime.actuator.observed)
+        cycle = self.runtime.curve_tracker.cycle
+        self.assertIsNotNone(cycle)
+        started = self.runtime.observation.heating_started
+        now, wall = self.hass.loop.time(), time.time()
+        self.runtime.actuator.changed_at = now - 30 * 60
+        cycle.started_at = wall - 30 * 60
+        self.runtime.controller.temperature = 19
+        model = CurveStandards()
+        model.load_runtime_samples([(20, .8), (40, 1.6), (60, 2.4)])
+        self.runtime.curve_store = SimpleNamespace(model=model)
+        with patch.object(self.runtime, "_read_current_temperature"), patch.object(
+                self.runtime.actuator, "request"), patch.object(
+                self.runtime, "_hybrid_peak", return_value=(None, 0)) as hybrid:
+            self.runtime.set_target(20)
+            original = self.runtime.runtime_off_plan["planned_minutes"]
+            self.runtime.set_target(20.2)
+            raised = self.runtime.runtime_off_plan["planned_minutes"]
+            self.runtime.set_target(19.6)
+            lowered = self.runtime.runtime_off_plan["planned_minutes"]
+            self.assertLess(lowered, original)
+            self.assertLess(original, raised)
+            self.assertIs(self.runtime.curve_tracker.cycle, cycle)
+            self.assertIsNone(cycle.invalid_reason)
+            self.assertEqual(self.runtime.observation.heating_started, started)
+            self.runtime.actuator.changed_at = now - 44 * 60
+            hybrid.return_value = ({"predicted_peak": 20.0}, 3)
+            self.runtime.set_target(20.2)
+            self.assertEqual(self.runtime.hybrid_control_support["reason"], "BELOW_TARGET")
+            self.runtime.set_target(19.8)
+            self.assertEqual(self.runtime.hybrid_control_support["action"], "early_off")
+            self.assertEqual(self.runtime.decision.state, "PREDICTIVE_OFF")
+            hybrid.return_value = (None, 0)
+            self.runtime.actuator.changed_at = now - 45 * 60
+            self.runtime.set_target(19.6)
+            self.assertEqual(self.runtime.decision.state, "PREDICTIVE_OFF")
+            self.runtime.controller.settings = replace(self.runtime.controller.settings, minimum_on_time=3600)
+            self.runtime.set_target(19.5)
+            self.assertEqual(self.runtime.decision.state, "HEATING")
+        self.runtime.curve_store = None
+
+    # Keep a complete measured heating cycle eligible after repeated target edits.
+    # Related: runtime.py and curve_learning.py.
+    async def test_target_edits_preserve_completed_heating_learning(self):
+        from custom_components.adaptive_floor_heating.curve_learning import CurveStandards, CurveTracker
+
+        tracker = CurveTracker()
+        tracker.seed(False, 20, 0)
+        tracker.switch(True, 10, hold_settings={"target_temperature": 21})
+        self.runtime.curve_tracker = tracker
+        self.runtime.actuator.observed = True
+        tracker.report_temperature(20.1, 310)
+        with patch.object(self.runtime, "evaluate"):
+            self.runtime.set_target(22)
+            self.runtime.set_target(21)
+        tracker.report_temperature(20.2, 610)
+        tracker.switch(False, 910, response_observed=True, target_peak_temperature=21)
+        for at, temperature in ((1210, 20.5), (1510, 20.3), (1810, 20.2)):
+            tracker.report_temperature(temperature, at)
+        result, = tracker.take_results()
+        self.assertEqual(CurveStandards().assess(result), (True, "ACCEPTED"))
+        self.assertEqual(result.target_peak_temperature, 21)
+        self.assertEqual(result.off_at - result.started_at, 900)
+
+    # Preserve prior faults and reject a run with unknown heater state; related: runtime.py.
+    async def test_target_edit_does_not_clear_invalid_or_unknown_observation(self):
+        from custom_components.adaptive_floor_heating.curve_learning import CurveTracker
+
+        tracker = CurveTracker()
+        tracker.seed(False, 20, 0)
+        tracker.switch(True, 10)
+        self.runtime.curve_tracker = tracker
+        tracker.invalidate("SENSOR_UNAVAILABLE")
+        self.runtime.actuator.observed = True
+        with patch.object(self.runtime, "evaluate"):
+            self.runtime.set_target(22)
+            self.assertEqual(tracker.cycle.invalid_reason, "SENSOR_UNAVAILABLE")
+            self.runtime.actuator.observed = None
+            self.runtime.set_target(21)
+        self.assertIsNotNone(tracker.cycle.invalid_reason)
 
     # Verify a new thermostat target keeps valid OFF observations and the original comparison; related: runtime.py.
     async def test_target_change_while_off_keeps_peak_learning(self):

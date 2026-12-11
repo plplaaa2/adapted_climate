@@ -2357,16 +2357,18 @@ class HeatingRuntime:
         await self.store.save_reset_state({**self.snapshot(), "learning_reset_pending": False})
         self._learning_reset_pending = False
 
+    # Replan using the original confirmed ON observation; related: curve_learning.py, history.py.
     def set_target(self, value: float) -> None:
-        # Preserve measured coast and OFF comparison across target edits; related: climate.py, curve_learning.py, history.py.
         previous = self.controller.target
         self.controller.set_target(value)
         if self.controller.target != previous:
             # A changed threshold invalidates the measured hold; related: curve_learning.py.
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate_hold("MANUAL_TARGET_CHANGE")
-                self.curve_tracker.invalidate("MANUAL_TARGET_CHANGE")
-                self.observation.invalidate_cycle(self.actuator.observed)
+                # Unknown heater state cannot establish a continuous measured run.
+                if self.actuator.observed is not True:
+                    self.curve_tracker.invalidate("MANUAL_TARGET_CHANGE")
+                    self.observation.invalidate_cycle(self.actuator.observed)
                 self._off_predictions = {}
             self._off_peak_deadlines.clear()
             self._clear_runtime_off_schedule()
@@ -2531,6 +2533,7 @@ class HeatingRuntime:
         self._unsubs.clear()
         await self.actuator.close()
 
+    # Bound the final storage flush independently; related: actuator.py, test_runtime.py.
     async def _shutdown(self, event) -> None:
         """Bound best-effort OFF during HA shutdown and stop all callbacks."""
         try:
@@ -2542,6 +2545,10 @@ class HeatingRuntime:
             try:
                 self.curve_tracker.close_incomplete(time.time(), "HA_SHUTDOWN")
                 self._queue_curve_results()
-                await self._persist()
+                try:
+                    async with asyncio.timeout(5):
+                        await self._persist()
+                except TimeoutError:
+                    _LOGGER.error("HA shutdown ended before final state was persisted")
             finally:
                 await self._close()
