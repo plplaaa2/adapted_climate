@@ -524,6 +524,11 @@ class CurveStore:
                     curve_type TEXT NOT NULL, accepted INTEGER NOT NULL, total INTEGER NOT NULL,
                     PRIMARY KEY (curve_type, accepted)
                 );
+                CREATE TABLE IF NOT EXISTS pending_tracker (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    saved_at REAL NOT NULL,
+                    payload TEXT NOT NULL
+                );
             """)
             existing = conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()
             if existing is not None and int(existing[0]) not in range(1, SCHEMA_VERSION + 1):
@@ -1064,6 +1069,16 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 summary.runtime_accepted_cycles = state["accepted_cycles"]
             metrics = self._read_heating_metrics(conn) if control is not None else None
             sunrise = self._sunrise_runtime(conn) if result.curve_type == "SUNRISE_HEATING" else None
+            # Clear stale pending snapshot once the matching cooling segment commits.
+            if result.curve_type == "COOLING":
+                pending = conn.execute("SELECT payload FROM pending_tracker WHERE id=1").fetchone()
+                if pending is not None:
+                    try:
+                        saved = json.loads(pending[0])
+                        if isinstance(saved, dict) and (saved.get("cycle") or {}).get("id") == result.cycle_id:
+                            conn.execute("DELETE FROM pending_tracker WHERE id=1")
+                    except (ValueError, TypeError):
+                        pass
             return True, (metrics, control, self._control_feedback(conn) if control is not None else None, sunrise)
 
     # Persist aggregate changes for live and recovered cycles; related: curve_learning.py.
@@ -1467,6 +1482,51 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             self._load_profiles(profiles)
             self.heating_metrics = await asyncio.to_thread(self._read_heating_metrics)
 
+    # Persist and consume-once an in-progress CurveTracker across restarts; related: curve_learning.py, runtime.py.
+    def _save_pending_tracker_sync(self, saved_at: float, payload: dict | None) -> None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if payload is None:
+                conn.execute("DELETE FROM pending_tracker")
+            else:
+                conn.execute(
+                    "INSERT OR REPLACE INTO pending_tracker (id, saved_at, payload) VALUES (1, ?, ?)",
+                    (float(saved_at), json.dumps(_safe_evidence(payload), allow_nan=False)),
+                )
+
+    async def save_pending_tracker(self, saved_at: float, payload: dict | None) -> None:
+        async with self.lock:
+            await asyncio.to_thread(self._save_pending_tracker_sync, saved_at, payload)
+
+    def _take_pending_tracker_sync(self) -> tuple[float, dict, set[str]] | None:
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute("SELECT saved_at, payload FROM pending_tracker WHERE id=1").fetchone()
+            if row is None:
+                return None
+            conn.execute("DELETE FROM pending_tracker WHERE id=1")
+            saved_at, raw = row
+            try:
+                payload = json.loads(raw)
+            except (ValueError, TypeError):
+                return None
+            if not isinstance(payload, dict):
+                return None
+            saved_types: set[str] = set()
+            cycle = payload.get("cycle")
+            if isinstance(cycle, dict) and isinstance(cycle.get("id"), str):
+                saved_types = {
+                    item[0] for item in conn.execute(
+                        "SELECT curve_type FROM cycles WHERE id=?", (cycle["id"],)
+                    ).fetchall()
+                }
+            return float(saved_at), payload, saved_types
+
+    async def take_pending_tracker(self) -> tuple[float, dict, set[str]] | None:
+        """Atomically consume the saved in-progress tracker so it can never be restored twice."""
+        async with self.lock:
+            return await asyncio.to_thread(self._take_pending_tracker_sync)
+
     # Reset one entry transactionally without touching the schema or any other entry; related: runtime.py.
     def _reset_sync(self) -> None:
         with closing(self._connect()) as conn, conn:
@@ -1484,6 +1544,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             conn.execute("DELETE FROM off_response_profiles")
             conn.execute("DELETE FROM prediction_accuracy")
             conn.execute("DELETE FROM operation_history WHERE kind != 'heater'")
+            conn.execute("DELETE FROM pending_tracker")
 
     async def reset(self) -> None:
         """Clear learned data and prediction history, then publish the empty model."""

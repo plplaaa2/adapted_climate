@@ -47,6 +47,15 @@ RECOVERY_INTERVAL = 30.0
 HEATER_UNAVAILABLE_DELAY = 10.0
 # Allow device reports to stabilize after reconnect; related: runtime.py.
 HEATER_RECOVERY_OVERRIDE_GRACE = 10.0
+# Bounded startup grace and fast entity retries after restart/reload; related: runtime.py, climate.py.
+STARTUP_SETTLE_SECONDS = 120.0
+STARTUP_RETRY_INTERVAL = 5.0
+# Grace for a reload to claim a heater left running by its previous runtime; related: __init__.py.
+HEATER_HOLD_GRACE_SECONDS = 120.0
+# Bounds for validating wall-clock persisted operating timers; related: runtime.py, storage.py.
+MAX_PERSISTED_TIMER_FUTURE = 12 * 3600
+MAX_PERSISTED_TIMER_PAST = 12 * 3600
+MAX_CLOCK_SKEW_SECONDS = 60.0
 COMMAND_TIMEOUT = 10.0
 # Climate confirmation delay in seconds. Related: config_flow.py, controller.py, actuator.py.
 CONF_CLIMATE_COMMAND_WAIT = "climate_command_wait"

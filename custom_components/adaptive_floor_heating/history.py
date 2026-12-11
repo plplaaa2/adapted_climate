@@ -78,6 +78,48 @@ class PeakTracker:
         self.previous_at, self.previous_temperature = now, temperature
         return self.decline_reports >= PEAK_CONFIRM_REPORTS
 
+    def dump(self) -> dict:
+        """Serialize peak confirmation progress for restart persistence; related: curve_learning.py."""
+        return {
+            "off_at": self.off_at, "peak_at": self.peak_at,
+            "peak_temperature": self.peak_temperature,
+            "trough_temperature": self.trough_temperature,
+            "responded": self.responded, "decline_at": self.decline_at,
+            "previous_temperature": self.previous_temperature,
+            "previous_at": self.previous_at, "decline_reports": self.decline_reports,
+            "confirmation_extra_drop": self.confirmation_extra_drop,
+        }
+
+    @classmethod
+    def restore(cls, data: dict) -> "PeakTracker":
+        """Validate and restore peak confirmation state; related: curve_learning.py."""
+        if not isinstance(data, dict):
+            raise ValueError("Invalid PeakTracker payload")
+        for key in ("off_at", "peak_at", "peak_temperature", "trough_temperature"):
+            value = data.get(key)
+            if type(value) not in (int, float) or not isfinite(value):
+                raise ValueError(f"Invalid PeakTracker {key}")
+        for key in ("decline_at", "previous_temperature", "previous_at", "confirmation_extra_drop"):
+            value = data.get(key)
+            if value is not None and (type(value) not in (int, float) or not isfinite(value)):
+                raise ValueError(f"Invalid PeakTracker {key}")
+        responded = data.get("responded", False)
+        decline_reports = data.get("decline_reports", 0)
+        if type(responded) is not bool or type(decline_reports) is not int or decline_reports < 0:
+            raise ValueError("Invalid PeakTracker flags")
+        return cls(
+            float(data["off_at"]), float(data["peak_at"]),
+            float(data["peak_temperature"]), float(data["trough_temperature"]),
+            responded=responded,
+            decline_at=float(data["decline_at"]) if data.get("decline_at") is not None else None,
+            previous_temperature=(float(data["previous_temperature"])
+                                  if data.get("previous_temperature") is not None else None),
+            previous_at=float(data["previous_at"]) if data.get("previous_at") is not None else None,
+            decline_reports=decline_reports,
+            confirmation_extra_drop=(float(data["confirmation_extra_drop"])
+                                     if data.get("confirmation_extra_drop") is not None else None),
+        )
+
 
 @dataclass(frozen=True)
 class TemperatureSample:
@@ -121,6 +163,25 @@ class TemperatureHistory:
     def clear(self) -> None:
         """Discard observations across a sensor interruption."""
         self._samples.clear()
+
+    def dump(self) -> list[list[float]]:
+        """Export bounded history samples as [timestamp, temperature] pairs."""
+        return [[sample.timestamp, sample.temperature] for sample in self._samples]
+
+    @classmethod
+    def restore(cls, points, *, retention: float = HISTORY_SECONDS,
+                max_points: int = HISTORY_MAX_POINTS) -> "TemperatureHistory":
+        """Restore valid in-order samples without fabricating gaps."""
+        history = cls(retention=retention, max_points=max_points)
+        if not isinstance(points, list):
+            raise ValueError("Invalid TemperatureHistory payload")
+        for point in points:
+            if (not isinstance(point, (list, tuple)) or len(point) != 2
+                    or any(type(v) not in (int, float) or not isfinite(v) for v in point)):
+                raise ValueError("Invalid TemperatureHistory sample")
+            if not history.add(float(point[0]), float(point[1])):
+                raise ValueError("Out-of-order TemperatureHistory sample")
+        return history
 
     def add(self, timestamp: float, temperature: float) -> bool:
         """Append a finite in-order report, pruning by age and maximum count."""

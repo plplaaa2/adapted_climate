@@ -646,8 +646,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertEqual(targets, [30, 18, 30, 18, 30])
 
-    # Prevent a reload-triggered stop from losing its protection; related: __init__.py, runtime.py.
-    async def test_reload_and_reinstall_keep_wait_if_unload_stopped_active_heater(self):
+    # A reload or reinstall hands the running heater over without a new minimum-OFF wait; related: __init__.py, runtime.py.
+    async def test_reload_and_reinstall_keep_a_running_heater_on(self):
         self.entry.options["minimum_off_time"] = 1800
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
@@ -657,26 +657,29 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime._confirmed_on_since = self.hass.loop.time() - 1200
 
         self.assertTrue(await self.integration.async_unload_entry(self.hass, self.entry))
-        deadline = self.runtime._minimum_off_until
-        self.assertGreater(deadline - self.hass.loop.time(), 2300)
+        self.assertIsNone(self.runtime._minimum_off_until)
+        self.assertEqual(self.states["switch.heater"].state, "on")
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         await self.settle()
-        self.assertEqual(self.runtime.decision.state, "WAIT_MIN_OFF")
-        self.assertEqual(self.runtime.decision.deadline, deadline)
-        self.assertEqual([call[1] for call in self.calls], ["turn_on", "turn_off"])
+        self.assertEqual(self.runtime.decision.state, "HEATING")
+        self.assertIsNone(self.runtime._minimum_off_until)
+        self.assertEqual([call[1] for call in self.calls], ["turn_on"])
 
+        # A replacement entry claims the still-running heater and starts with default OFF intent.
         self.assertTrue(await self.integration.async_unload_entry(self.hass, self.entry))
         await self.integration.async_remove_entry(self.hass, self.entry)
         self.entry = self.new_entry("replacement")
         self.entry.options["minimum_off_time"] = 1800
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
-        self.runtime.set_mode("auto")
         await self.settle()
-        self.assertEqual(self.runtime.decision.state, "WAIT_MIN_OFF")
-        self.assertEqual(self.runtime.decision.deadline, deadline)
-        self.assertEqual([call[1] for call in self.calls], ["turn_on", "turn_off"])
+        self.assertEqual(self.runtime.controller.mode, "off")
+        self.assertEqual(self.runtime.decision.state, "OFF")
+        self.assertIs(self.runtime.actuator.observed, True)
+        self.assertIsNone(self.runtime._minimum_off_until)
+        self.assertEqual([call[1] for call in self.calls], ["turn_on"])
+        self.assertNotIn("switch.heater", self.hass.data[DOMAIN].get("held_heaters", {}))
 
     async def test_prediction_validation_errors_persist_and_restore(self):
         from custom_components.adaptive_floor_heating.storage import decode_state
@@ -1166,8 +1169,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(self.runtime._temperature(SimpleNamespace(state=invalid, attributes=attrs)))
         self.write("sensor.room", "unavailable")
         await self.integration.async_setup_entry(self.hass, self.entry)
+        runtime = self.entry.runtime_data
+        self.assertFalse(runtime.controller.sensor_fault)
+        self.assertEqual(runtime.startup_status, "waiting_for_sensor")
+        # Once the startup settle window expires, strict unavailability rules apply.
+        runtime._startup_settle_until = self.hass.loop.time()
+        runtime.evaluate()
         self.assertFalse(self.entities[0].available)
-        self.assertTrue(self.entry.runtime_data.controller.sensor_fault)
+        self.assertTrue(runtime.controller.sensor_fault)
 
     async def test_concurrent_entity_starts_subscribe_only_once(self):
         original_load = self.runtime.store.load
@@ -1625,7 +1634,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_shutdown_bounds_final_persistence_and_closes(self):
         original_timeout = asyncio.timeout
 
-        async def stall():
+        async def stall(**_kwargs):
             await asyncio.Event().wait()
 
         with patch("custom_components.adaptive_floor_heating.runtime.asyncio.timeout",
@@ -1827,6 +1836,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.entry.runtime_data = runtime
         await runtime.async_start()
         await asyncio.sleep(10.01)
+        runtime.evaluate()
+        self.assertNotIn("heater_unavailable", runtime.controller.faults)
+        runtime._startup_settle_until = self.hass.loop.time()
         runtime.evaluate()
         self.assertIn("heater_unavailable", runtime.controller.faults)
         self.write("switch.heater_2", "off")
@@ -2174,6 +2186,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         runtime.set_mode("auto")
         await self.settle()
         self.confirm_commands = False
+        # An OFF-intent unload must still confirm OFF before releasing the heater.
+        runtime.set_mode("off")
+        await self.settle()
+        self.assertFalse(runtime.keeps_heater_running_on_detach)
         self.assertFalse(await self.integration.async_unload_entry(self.hass, self.entry))
         self.assertEqual(self.hass.data["adaptive_floor_heating"]["owners"], {"switch.heater": "one"})
         self.assertEqual(len(self.entities), 1)

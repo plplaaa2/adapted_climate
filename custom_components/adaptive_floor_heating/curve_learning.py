@@ -10,7 +10,7 @@ import time
 from .history import TemperatureHistory, PeakTracker
 from .curve_memory import Bucket, CurveMemory, CURRENT_MAX_AGE, blended
 from .off_response import MAX_OFF_PROFILES, predict_off, valid_profile
-from .const import DEFAULT_PEAK_OBSERVATION_HOURS
+from .const import DEFAULT_PEAK_OBSERVATION_HOURS, MAX_CLOCK_SKEW_SECONDS
 from .peak_prediction import HEATING_OUTDOOR_GROUPS, heating_outdoor_bucket
 
 BUCKET_SECONDS = 300.0
@@ -188,6 +188,44 @@ class BelowTargetCooling:
             self.samples.append(sample)
         self.minimum_temperature = min(self.minimum_temperature, temperature)
         return temperature <= self.lower_temperature + 1e-6
+
+    def dump(self) -> dict:
+        """Serialize below-target cooling progress for restart persistence."""
+        return {
+            "cycle_id": self.cycle_id, "started_at": self.started_at,
+            "lower_temperature": self.lower_temperature,
+            "minimum_temperature": self.minimum_temperature,
+            "samples": [dict(sample) for sample in self.samples],
+        }
+
+    @classmethod
+    def restore(cls, data: dict) -> "BelowTargetCooling":
+        if (not isinstance(data, dict) or not isinstance(data.get("cycle_id"), str)
+                or not data["cycle_id"] or not isinstance(data.get("samples"), list)):
+            raise ValueError("Invalid BelowTargetCooling payload")
+        for key in ("started_at", "lower_temperature", "minimum_temperature"):
+            value = data.get(key)
+            if type(value) not in (int, float) or not isfinite(value):
+                raise ValueError(f"Invalid BelowTargetCooling {key}")
+        samples = []
+        for sample in data["samples"]:
+            if (not isinstance(sample, dict)
+                    or type(sample.get("seconds")) not in (int, float) or not isfinite(sample["seconds"])
+                    or type(sample.get("temperature")) not in (int, float) or not isfinite(sample["temperature"])
+                    or (sample.get("outdoor_temperature") is not None
+                        and (type(sample["outdoor_temperature"]) not in (int, float)
+                             or not isfinite(sample["outdoor_temperature"])))):
+                raise ValueError("Invalid BelowTargetCooling sample")
+            samples.append({
+                "seconds": float(sample["seconds"]),
+                "temperature": float(sample["temperature"]),
+                "outdoor_temperature": (float(sample["outdoor_temperature"])
+                                        if sample.get("outdoor_temperature") is not None else None),
+            })
+        return cls(
+            data["cycle_id"], float(data["started_at"]),
+            float(data["lower_temperature"]), float(data["minimum_temperature"]), samples,
+        )
 
 
 @dataclass(frozen=True)
@@ -1160,6 +1198,7 @@ class CurveTracker:
         self._below_target_cooling: BelowTargetCooling | None = None
         self._pending_below_target_cooling: list[tuple[str, dict]] = []
         self._cooling_tail: CurveTracker | None = None
+        self._skip_until_report = False
         self.preset = "home"
 
     def set_preset(self, preset: str, now: float) -> None:
@@ -1198,6 +1237,12 @@ class CurveTracker:
     def report_temperature(self, temperature: float | None, now: float, *,
                            outdoor_temperature: float | None = None) -> None:
         """Advance held state to event time, then apply the actual new sensor state."""
+        if self._skip_until_report:
+            self._skip_until_report = False
+            if self.cycle is not None:
+                valid = (temperature if temperature is not None and isfinite(temperature)
+                         and -10 <= temperature <= 50 else None)
+                self._skip_missed_ticks(self.cycle, now, valid)
         self.advance(now, confirm_peak=False)
         if self._cooling_tail is not None:
             self._cooling_tail.report_temperature(temperature, now, outdoor_temperature=outdoor_temperature)
@@ -1415,6 +1460,8 @@ class CurveTracker:
         """Close elapsed five-minute bins without inventing new sensor reports."""
         cycle = self.cycle
         if cycle is None or not isfinite(now):
+            return
+        if self._skip_until_report:
             return
         heating_limit = cycle.peak_at
         # Keep ON-to-Peak buckets through the configured horizon; related: history.py.
@@ -1742,3 +1789,329 @@ class CurveTracker:
         if self.cycle is not None and self.cycle.peak_at is not None:
             self._finish_cooling(now, reason)
         self.cycle = None
+
+    @staticmethod
+    def _skip_missed_ticks(cycle: CurveCycle, now: float, temperature: float | None) -> None:
+        """Skip bucket ticks elapsed during a restart gap without fabricating deltas."""
+        skipped_heating = False
+        while cycle.next_tick <= now and (cycle.peak_at is None or cycle.next_tick <= cycle.peak_at):
+            cycle.last_tick = cycle.next_tick
+            cycle.next_tick += BUCKET_SECONDS
+            skipped_heating = True
+        if skipped_heating and temperature is not None:
+            cycle.last_temperature = temperature
+        skipped_cooling = False
+        if cycle.peak_at is not None and cycle.cooling_next_tick is not None:
+            while cycle.cooling_next_tick <= now:
+                cycle.cooling_last_tick = cycle.cooling_next_tick
+                cycle.cooling_next_tick += BUCKET_SECONDS
+                skipped_cooling = True
+            if skipped_cooling and temperature is not None:
+                cycle.cooling_last_temperature = temperature
+
+    @staticmethod
+    def _dump_cycle(cycle: CurveCycle) -> dict:
+        return {
+            "id": cycle.id, "started_at": cycle.started_at, "start_reason": cycle.start_reason,
+            "mode": cycle.mode, "curve_type": cycle.curve_type,
+            "baseline": cycle.baseline, "last_temperature": cycle.last_temperature,
+            "last_tick": cycle.last_tick, "next_tick": cycle.next_tick,
+            "off_at": cycle.off_at, "off_temperature": cycle.off_temperature,
+            "off_reason": cycle.off_reason, "peak_at": cycle.peak_at,
+            "peak_temperature": cycle.peak_temperature,
+            "candidate_peak_at": cycle.candidate_peak_at,
+            "candidate_peak_temperature": cycle.candidate_peak_temperature,
+            "cooling_baseline": cycle.cooling_baseline,
+            "cooling_last_temperature": cycle.cooling_last_temperature,
+            "cooling_last_tick": cycle.cooling_last_tick,
+            "cooling_next_tick": cycle.cooling_next_tick,
+            "target_peak_temperature": cycle.target_peak_temperature,
+            "cooling_previous_report_temperature": cycle.cooling_previous_report_temperature,
+            "cooling_previous_report_at": cycle.cooling_previous_report_at,
+            "cooling_first_rise_temperature": cycle.cooling_first_rise_temperature,
+            "invalid_reason": cycle.invalid_reason,
+            "heating_buckets": {str(k): v for k, v in cycle.heating_buckets.items()},
+            "cooling_buckets": {str(k): v for k, v in cycle.cooling_buckets.items()},
+            "heating_saved": cycle.heating_saved, "preset": cycle.preset,
+            "on_history": cycle.on_history.dump(),
+            "off_reports": [[at, val] for at, val in cycle.off_reports],
+            "slope_at_off": cycle.slope_at_off, "off_context": cycle.off_context,
+            "peak_tracker": cycle.peak_tracker.dump() if cycle.peak_tracker is not None else None,
+            "sunrise_peak_excess": cycle.sunrise_peak_excess,
+            "outdoor_temperature": cycle.outdoor_temperature,
+            "heating_outdoor_reports": [[at, val, exp] for at, val, exp in cycle.heating_outdoor_reports],
+            "outdoor_mean": cycle.outdoor_mean, "outdoor_end": cycle.outdoor_end,
+            "cooling_outdoor_reports": [[at, val, exp] for at, val, exp in cycle.cooling_outdoor_reports],
+            "sunrise_saving": cycle.sunrise_saving, "sunrise_prediction": cycle.sunrise_prediction,
+            "hold_settings": cycle.hold_settings,
+            "hold_crossing": list(cycle.hold_crossing) if cycle.hold_crossing is not None else None,
+            "hold_maximum": list(cycle.hold_maximum) if cycle.hold_maximum is not None else None,
+            "hold_exclusion": cycle.hold_exclusion,
+            "off_setpoint": cycle.off_setpoint, "off_stop_tolerance": cycle.off_stop_tolerance,
+            "minimum_heating_seconds": cycle.minimum_heating_seconds,
+        }
+
+    @staticmethod
+    def _restore_cycle(data: dict) -> CurveCycle:
+        if not isinstance(data, dict):
+            raise ValueError("Invalid CurveCycle payload")
+        def req_num(key: str) -> float:
+            val = data.get(key)
+            if type(val) not in (int, float) or not isfinite(val):
+                raise ValueError(f"Invalid CurveCycle {key}")
+            return float(val)
+        def opt_num(key: str) -> float | None:
+            val = data.get(key)
+            if val is None:
+                return None
+            if type(val) not in (int, float) or not isfinite(val):
+                raise ValueError(f"Invalid CurveCycle {key}")
+            return float(val)
+        def buckets(key: str) -> dict[int, float]:
+            raw = data.get(key, {})
+            if not isinstance(raw, dict):
+                raise ValueError(f"Invalid CurveCycle {key}")
+            out = {}
+            for k, v in raw.items():
+                idx = int(k)
+                if idx < 0 or type(v) not in (int, float) or not isfinite(v):
+                    raise ValueError(f"Invalid bucket in {key}")
+                out[idx] = float(v)
+            return out
+        def outdoor_reports(key: str) -> list[tuple[float, float | None, float]]:
+            raw = data.get(key, [])
+            if not isinstance(raw, list):
+                raise ValueError(f"Invalid {key}")
+            out = []
+            for row in raw:
+                if (not isinstance(row, (list, tuple)) or len(row) != 3
+                        or type(row[0]) not in (int, float) or not isfinite(row[0])
+                        or (row[1] is not None and (type(row[1]) not in (int, float) or not isfinite(row[1])))
+                        or type(row[2]) not in (int, float) or not isfinite(row[2])):
+                    raise ValueError(f"Invalid outdoor report in {key}")
+                out.append((float(row[0]), float(row[1]) if row[1] is not None else None, float(row[2])))
+            return out
+        for key in ("id", "start_reason", "mode", "curve_type", "off_reason", "preset"):
+            if not isinstance(data.get(key), str) or not data[key]:
+                raise ValueError(f"Invalid CurveCycle {key}")
+        if data["curve_type"] not in CURVE_TYPES:
+            raise ValueError("Unknown curve_type")
+        if type(data.get("heating_saved", False)) is not bool or type(data.get("sunrise_saving", False)) is not bool:
+            raise ValueError("Invalid CurveCycle flags")
+        raw_off = data.get("off_reports", [])
+        if not isinstance(raw_off, list):
+            raise ValueError("Invalid off_reports")
+        off_reports = []
+        for row in raw_off:
+            if (not isinstance(row, (list, tuple)) or len(row) != 2
+                    or any(type(v) not in (int, float) or not isfinite(v) for v in row)):
+                raise ValueError("Invalid off_reports entry")
+            off_reports.append((float(row[0]), float(row[1])))
+        hold_crossing = data.get("hold_crossing")
+        if hold_crossing is not None:
+            if (not isinstance(hold_crossing, (list, tuple)) or len(hold_crossing) != 3
+                    or type(hold_crossing[0]) not in (int, float) or not isfinite(hold_crossing[0])
+                    or (hold_crossing[1] is not None
+                        and (type(hold_crossing[1]) not in (int, float) or not isfinite(hold_crossing[1])))
+                    or type(hold_crossing[2]) not in (int, float) or not isfinite(hold_crossing[2])):
+                raise ValueError("Invalid hold_crossing")
+            hold_crossing = (
+                float(hold_crossing[0]),
+                float(hold_crossing[1]) if hold_crossing[1] is not None else None,
+                float(hold_crossing[2]),
+            )
+        hold_maximum = data.get("hold_maximum")
+        if hold_maximum is not None:
+            if (not isinstance(hold_maximum, (list, tuple)) or len(hold_maximum) != 2
+                    or any(type(v) not in (int, float) or not isfinite(v) for v in hold_maximum)):
+                raise ValueError("Invalid hold_maximum")
+            hold_maximum = (float(hold_maximum[0]), float(hold_maximum[1]))
+        peak_raw = data.get("peak_tracker")
+        return CurveCycle(
+            id=data["id"], started_at=req_num("started_at"), start_reason=data["start_reason"],
+            mode=data["mode"], curve_type=data["curve_type"],
+            baseline=req_num("baseline"), last_temperature=req_num("last_temperature"),
+            last_tick=req_num("last_tick"), next_tick=req_num("next_tick"),
+            off_at=opt_num("off_at"), off_temperature=opt_num("off_temperature"),
+            off_reason=data["off_reason"], peak_at=opt_num("peak_at"),
+            peak_temperature=opt_num("peak_temperature"),
+            candidate_peak_at=opt_num("candidate_peak_at"),
+            candidate_peak_temperature=opt_num("candidate_peak_temperature"),
+            cooling_baseline=opt_num("cooling_baseline"),
+            cooling_last_temperature=opt_num("cooling_last_temperature"),
+            cooling_last_tick=opt_num("cooling_last_tick"),
+            cooling_next_tick=opt_num("cooling_next_tick"),
+            target_peak_temperature=opt_num("target_peak_temperature"),
+            cooling_previous_report_temperature=opt_num("cooling_previous_report_temperature"),
+            cooling_previous_report_at=opt_num("cooling_previous_report_at"),
+            cooling_first_rise_temperature=opt_num("cooling_first_rise_temperature"),
+            invalid_reason=data.get("invalid_reason") if isinstance(data.get("invalid_reason"), str) else None,
+            heating_buckets=buckets("heating_buckets"), cooling_buckets=buckets("cooling_buckets"),
+            heating_saved=data.get("heating_saved", False), preset=data["preset"],
+            on_history=TemperatureHistory.restore(data.get("on_history", [])),
+            off_reports=off_reports, slope_at_off=opt_num("slope_at_off"),
+            off_context=data.get("off_context") if isinstance(data.get("off_context"), dict) else None,
+            peak_tracker=PeakTracker.restore(peak_raw) if peak_raw is not None else None,
+            sunrise_peak_excess=(data.get("sunrise_peak_excess")
+                                 if isinstance(data.get("sunrise_peak_excess"), dict) else None),
+            outdoor_temperature=opt_num("outdoor_temperature"),
+            heating_outdoor_reports=outdoor_reports("heating_outdoor_reports"),
+            outdoor_mean=opt_num("outdoor_mean"), outdoor_end=opt_num("outdoor_end"),
+            cooling_outdoor_reports=outdoor_reports("cooling_outdoor_reports"),
+            sunrise_saving=data.get("sunrise_saving", False),
+            sunrise_prediction=(data.get("sunrise_prediction")
+                                if isinstance(data.get("sunrise_prediction"), dict) else None),
+            hold_settings=data.get("hold_settings") if isinstance(data.get("hold_settings"), dict) else None,
+            hold_crossing=hold_crossing, hold_maximum=hold_maximum,
+            hold_exclusion=data.get("hold_exclusion") if isinstance(data.get("hold_exclusion"), str) else None,
+            off_setpoint=opt_num("off_setpoint"), off_stop_tolerance=opt_num("off_stop_tolerance"),
+            minimum_heating_seconds=opt_num("minimum_heating_seconds"),
+        )
+
+    def _last_sample_timestamp(self) -> float | None:
+        cycle = self.cycle
+        if cycle is None:
+            return None
+        candidates = [cycle.started_at, cycle.last_tick]
+        if cycle.off_at is not None:
+            candidates.append(cycle.off_at)
+        if cycle.peak_at is not None:
+            candidates.append(cycle.peak_at)
+        if cycle.cooling_last_tick is not None:
+            candidates.append(cycle.cooling_last_tick)
+        if cycle.cooling_previous_report_at is not None:
+            candidates.append(cycle.cooling_previous_report_at)
+        if cycle.off_reports:
+            candidates.append(cycle.off_reports[-1][0])
+        if cycle.on_history.samples:
+            candidates.append(cycle.on_history.samples[-1].timestamp)
+        return max(candidates)
+
+    def dump_state(self, saved_at: float) -> dict | None:
+        """Serialize any active cycle or cooling observation; related: curve_storage.py, runtime.py."""
+        if (self.cycle is None and self._below_target_cooling is None
+                and self._cooling_tail is None):
+            return None
+        tail = None
+        if self._cooling_tail is not None and (
+            self._cooling_tail.cycle is not None or self._cooling_tail._below_target_cooling is not None
+        ):
+            tail = {
+                "cycle": self._dump_cycle(self._cooling_tail.cycle) if self._cooling_tail.cycle is not None else None,
+                "below_target_cooling": (self._cooling_tail._below_target_cooling.dump()
+                                         if self._cooling_tail._below_target_cooling is not None else None),
+                "last_off_at": self._cooling_tail.last_off_at,
+                "preset": self._cooling_tail.preset,
+            }
+        return {
+            "version": 1, "saved_at": saved_at,
+            "last_sample_at": self._last_sample_timestamp(),
+            "heater": self.heater, "temperature": self.temperature,
+            "last_off_at": self.last_off_at, "preset": self.preset,
+            "cycle": self._dump_cycle(self.cycle) if self.cycle is not None else None,
+            "below_target_cooling": (self._below_target_cooling.dump()
+                                     if self._below_target_cooling is not None else None),
+            "cooling_tail": tail,
+        }
+
+    def restore_state(
+        self, payload: dict, *, now: float, heater: bool | None, temperature: float | None,
+        max_gap: float, saved_curve_types: set[str] | frozenset[str] = frozenset(),
+    ) -> str:
+        """Continue a trustworthy in-progress cycle or close it as incomplete without fabricating samples."""
+        if not isinstance(payload, dict) or payload.get("version") != 1:
+            return "skipped"
+        saved_at = payload.get("saved_at")
+        if type(saved_at) not in (int, float) or not isfinite(saved_at):
+            return "skipped"
+        cycle_raw = payload.get("cycle")
+        below_raw = payload.get("below_target_cooling")
+        tail_raw = payload.get("cooling_tail")
+        if cycle_raw is None and below_raw is None and tail_raw is None:
+            return "skipped"
+
+        valid_temp = (temperature if temperature is not None and isfinite(temperature)
+                      and -10 <= temperature <= 50 else None)
+        gap = now - float(saved_at)
+        clock_invalid = gap < -MAX_CLOCK_SKEW_SECONDS
+        last_sample_at = payload.get("last_sample_at")
+        sample_gap = (now - float(last_sample_at)
+                      if type(last_sample_at) in (int, float) and isfinite(last_sample_at) else gap)
+        too_long = clock_invalid or gap > max_gap or sample_gap > max_gap
+
+        try:
+            cycle = self._restore_cycle(cycle_raw) if cycle_raw is not None else None
+            below = BelowTargetCooling.restore(below_raw) if below_raw is not None else None
+            tail_cycle = None
+            tail_below = None
+            if isinstance(tail_raw, dict):
+                if tail_raw.get("cycle") is not None:
+                    tail_cycle = self._restore_cycle(tail_raw["cycle"])
+                if tail_raw.get("below_target_cooling") is not None:
+                    tail_below = BelowTargetCooling.restore(tail_raw["below_target_cooling"])
+        except (ValueError, TypeError, KeyError):
+            return "skipped"
+
+        if cycle is not None:
+            # Never re-save a segment that already exists in SQLite; related: curve_storage.py.
+            if cycle.curve_type in saved_curve_types:
+                cycle.heating_saved = True
+            if "COOLING" in saved_curve_types:
+                cycle = None
+            elif cycle.heating_saved and cycle.peak_at is None and cycle.hold_settings is None:
+                cycle = None
+
+        if cycle is None and below is None and tail_cycle is None and tail_below is None:
+            return "skipped"
+
+        # Check cycle-specific phase and horizon expectations.
+        mismatch_reason: str | None = None
+        if too_long:
+            mismatch_reason = "RESTART_GAP"
+        elif cycle is not None:
+            sunrise_end = bool((cycle.sunrise_peak_excess or {}).get("ends_observation"))
+            if cycle.off_at is None:
+                if heater is not True:
+                    mismatch_reason = "RESTART_HEATER_MISMATCH"
+                elif now >= cycle.started_at + self.max_peak_wait_seconds:
+                    mismatch_reason = "RESTART_GAP"
+            else:
+                if heater is not False:
+                    mismatch_reason = "RESTART_HEATER_MISMATCH"
+                elif cycle.peak_at is None and not sunrise_end and now >= cycle.off_at + self.max_peak_wait_seconds:
+                    mismatch_reason = "RESTART_GAP"
+                elif cycle.peak_at is not None and cycle.hold_settings is None and now >= cycle.peak_at + MAX_COOLING_SECONDS:
+                    mismatch_reason = "RESTART_GAP"
+        elif (below is not None or tail_cycle is not None or tail_below is not None) and heater is not False:
+            mismatch_reason = "RESTART_HEATER_MISMATCH"
+
+        self.cycle = cycle
+        self._below_target_cooling = below
+        if tail_cycle is not None or tail_below is not None:
+            tail = CurveTracker(self.max_peak_wait_seconds, minimum_heating_seconds=self.minimum_heating_seconds)
+            tail.heater = False
+            tail.temperature = valid_temp
+            tail.cycle = tail_cycle
+            tail._below_target_cooling = tail_below
+            tail.last_off_at = tail_raw.get("last_off_at") if isinstance(tail_raw, dict) else None
+            if isinstance(tail_raw, dict) and isinstance(tail_raw.get("preset"), str):
+                tail.preset = tail_raw["preset"]
+            self._cooling_tail = tail
+
+        if mismatch_reason is not None:
+            self.close_incomplete(now, mismatch_reason)
+            self.heater = heater
+            self.temperature = valid_temp
+            return "closed_incomplete"
+
+        self.heater = heater
+        self.temperature = valid_temp
+        last_off = payload.get("last_off_at")
+        if heater is False and type(last_off) in (int, float) and isfinite(last_off) and last_off <= now:
+            self.last_off_at = float(last_off)
+        if cycle is not None:
+            self._skip_missed_ticks(cycle, now, valid_temp)
+        if self._cooling_tail is not None and self._cooling_tail.cycle is not None:
+            self._skip_missed_ticks(self._cooling_tail.cycle, now, valid_temp)
+        self._skip_until_report = valid_temp is None
+        return "resumed"

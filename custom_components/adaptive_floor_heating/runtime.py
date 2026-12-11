@@ -18,6 +18,8 @@ from .const import (
     MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS,
     MODE_MULTI_ZONE_INTEGRATED, DEFAULT_PREDICTION_MODE, DOMAIN,
     HEATER_RECOVERY_OVERRIDE_GRACE, HEATER_UNAVAILABLE_DELAY, PREDICTION_MODES, OFF_MODELS,
+    MAX_CLOCK_SKEW_SECONDS, MAX_PERSISTED_TIMER_FUTURE, MAX_PERSISTED_TIMER_PAST,
+    OVERHEAT_TEMPERATURE, STARTUP_RETRY_INTERVAL, STARTUP_SETTLE_SECONDS,
 )
 from .controller import Decision, Settings, ThermostatController, temperature_celsius
 from .curve_learning import (
@@ -167,7 +169,113 @@ class HeatingRuntime:
         self._learning_reset_pending = False
         self._learning_reset_in_progress = False
         self._unsubs: list[Callable[[], None]] = []
+        # The HA stop listener is one-shot; keep it apart so it is never removed twice.
+        self._stop_unsub: Callable[[], None] | None = None
         self._listeners: set[Callable[[], None]] = set()
+        # Bounded startup settle, persisted temperature fallback, and restart resume state.
+        self._wall_clock_offset = time.time() - hass.loop.time()
+        self._startup_started_at: float | None = None
+        self._startup_settle_until: float | None = None
+        self._startup_sensor_ready = False
+        self._startup_heater_ready = False
+        self._next_learning_sample = 0.0
+        self._startup_persisted_temperature: float | None = None
+        self._startup_persisted_temperature_at: float | None = None
+        self._last_valid_temperature: float | None = None
+        self._last_valid_temperature_at: float | None = None
+        self._pending_operating_state: dict | None = None
+        self._pending_reset_off_wait = False
+        self._pending_tracker_restore: tuple[float, dict, set[str]] | None = None
+        self._startup_resumed_on = False
+        self._startup_forced_off = False
+        # Set when this runtime hands a running heater to the next runtime; related: __init__.py.
+        self._heater_held_on = False
+        self._startup_held_on = False
+
+    @property
+    def in_startup_settle(self) -> bool:
+        """Return whether startup settle grace is currently active."""
+        return (self.started and self._startup_settle_until is not None
+                and self.hass.loop.time() < self._startup_settle_until)
+
+    def _startup_sensor_waiting(self, now: float) -> bool:
+        return (self.started and not self._startup_sensor_ready
+                and self._startup_settle_until is not None and now < self._startup_settle_until)
+
+    def _startup_heater_waiting(self, now: float) -> bool:
+        return (self.started and not self._startup_heater_ready
+                and self._startup_settle_until is not None and now < self._startup_settle_until)
+
+    @property
+    def startup_waiting(self) -> bool:
+        """Return whether startup is still waiting for indoor sensor or heater entities."""
+        if not self.in_startup_settle:
+            return False
+        return not self._startup_sensor_ready or not self._startup_heater_ready
+
+    @property
+    def startup_waiting_entities(self) -> list[str]:
+        """List entities still unavailable during the startup settle window."""
+        if not self.in_startup_settle:
+            return []
+        waiting: list[str] = []
+        if not self._startup_sensor_ready:
+            waiting.append(self.sensor)
+        if not self._startup_heater_ready:
+            waiting.extend(e for e in self.heaters if self._heater_states.get(e) is None)
+        return waiting
+
+    @property
+    def startup_status(self) -> str | None:
+        """Expose a concise startup grace diagnostic for climate attributes; related: climate.py."""
+        if not self.in_startup_settle:
+            return None
+        missing_sensor = not self._startup_sensor_ready
+        missing_heater = not self._startup_heater_ready
+        if missing_sensor and missing_heater:
+            return "waiting_for_sensor_and_heater"
+        if missing_sensor:
+            return "waiting_for_sensor"
+        if missing_heater:
+            return "waiting_for_heater"
+        return "settling"
+
+    def _can_startup_hold(self, now: float, wall_now: float) -> bool:
+        """Hold a confirmed resumed ON run during startup settle while the indoor sensor is late."""
+        if (not self.started or self._startup_sensor_ready
+                or self._startup_settle_until is None or now >= self._startup_settle_until):
+            return False
+        if (self.actuator.observed is not True or not self._startup_resumed_on
+                or not self.controller.startup_off_seen
+                or self.controller.mode not in ("heat", "auto")
+                or self.controller.stopping or self.controller.faults or self.controller.sensor_fault
+                or self._predictive_stop is not None):
+            return False
+        if ((self._minimum_off_until is not None and now < self._minimum_off_until)
+                or now < self._reload_off_until):
+            return False
+        temp = self._startup_persisted_temperature
+        temp_at = self._startup_persisted_temperature_at
+        if (temp is None or temp_at is None
+                or not (-MAX_CLOCK_SKEW_SECONDS <= wall_now - temp_at <= self.controller.settings.sensor_timeout)):
+            if not self._startup_sensor_ready:
+                self._startup_persisted_temperature = None
+                self._startup_persisted_temperature_at = None
+                self.controller.temperature = None
+            return False
+        if temp >= OVERHEAT_TEMPERATURE:
+            self.controller.faults.add("overheat")
+            return False
+        return self.controller.temperature == temp
+
+    def _mono_to_wall(self, mono: float | None) -> float | None:
+        """Convert monotonic time to a stable UTC epoch without sub-second jitter."""
+        if mono is None or not isfinite(mono):
+            return None
+        current_offset = time.time() - self.hass.loop.time()
+        if abs(current_offset - self._wall_clock_offset) > 2.0:
+            self._wall_clock_offset = current_offset
+        return round(mono + self._wall_clock_offset, 1)
 
     async def async_start(self, *, clear_idle_reload_wait: bool = True) -> None:
         """Serialize entity-triggered starts so shared state initializes once."""
@@ -243,10 +351,42 @@ class HeatingRuntime:
         self._closed = False
         self.started = True
         now = self.hass.loop.time()
+        wall_now = time.time()
+        self._wall_clock_offset = wall_now - now
+        self._startup_started_at = now
+        settle_seconds = min(STARTUP_SETTLE_SECONDS, float(self.controller.settings.sensor_timeout))
+        self._startup_settle_until = now + settle_seconds
+        self._startup_sensor_ready = False
+        self._startup_heater_ready = False
+        saved_temp = data.get("last_temperature")
+        saved_temp_at = data.get("last_temperature_at")
+        if (saved_temp is not None and saved_temp_at is not None
+                and -MAX_CLOCK_SKEW_SECONDS <= wall_now - saved_temp_at <= self.controller.settings.sensor_timeout):
+            self._startup_persisted_temperature = saved_temp
+            self._startup_persisted_temperature_at = saved_temp_at
+            self._last_valid_temperature = saved_temp
+            self._last_valid_temperature_at = saved_temp_at
+        else:
+            self._startup_persisted_temperature = None
+            self._startup_persisted_temperature_at = None
+            self._last_valid_temperature = None
+            self._last_valid_temperature_at = None
+        self._pending_operating_state = None
+        self._pending_reset_off_wait = False
+        self._pending_tracker_restore = None
+        self._startup_resumed_on = False
+        self._startup_forced_off = False
+        self._startup_held_on = False
+        if isinstance(self.curve_store, CurveStore) and not self._learning_reset_pending:
+            try:
+                self._pending_tracker_restore = await self.curve_store.take_pending_tracker()
+            except Exception as err:
+                _LOGGER.warning("Pending curve cycle could not be loaded (%s)", type(err).__name__)
         self._curve_cleanup_at = now + 24 * 3600
         self._sensor_samples.clear()
         self._sensor_misses.clear()
         self._next_sensor_check = now
+        self._next_learning_sample = now + BUCKET_SECONDS
         self._read_current_temperature(now, learn=False)
 
         @callback
@@ -269,13 +409,15 @@ class HeatingRuntime:
             "state_reported", event_received,
             event_filter=event_filter,
         ))
-        self._unsubs.append(self.hass.bus.async_listen_once(
+        self._stop_unsub = self.hass.bus.async_listen_once(
             "homeassistant_stop", self._shutdown
-        ))
+        )
         for entity_id in self.heaters:
             self._heater_states[entity_id] = self._heater_state(
                 self.hass.states.get(entity_id)
             )
+        any_heater_missing = any(state is None for state in self._heater_states.values())
+        self._startup_heater_ready = not any_heater_missing
         observed = self._aggregate_heater_state()
         self.actuator.observe(observed, initial=True)
         self._record_confirmed_run(observed, self.actuator.changed_at)
@@ -329,17 +471,153 @@ class HeatingRuntime:
         elif observed is False and (self.store.is_new or reset_off_wait):
             # An already idle Climate starts without a new wait. See storage.py and controller.py.
             self.actuator.changed_at = now - self.controller.settings.minimum_off_time
+        resumed_on = self._restore_operating_state(
+            data.get("operating_state"), now, wall_now, observed, reset_off_wait=reset_off_wait,
+        )
+        self._startup_resumed_on = resumed_on
+        if observed is True and not resumed_on:
+            # Adopting an ON run without a restored ON edge must not arm a new minimum wait.
+            self.actuator.changed_at = now - self.controller.settings.minimum_off_time
         self.observation.seed_heater(observed)
-        self.controller.startup_off_seen = observed is False
+        self.controller.startup_off_seen = (observed is False) or resumed_on
         if observed is None:
             self._mark_heater_unavailable(now)
-        if len(self.heaters) > 1 and observed is not False:
+        mixed_known_heaters = len(self.heaters) > 1 and not any_heater_missing and observed is None
+        if mixed_known_heaters or (len(self.heaters) > 1 and observed is True and not resumed_on):
             self.actuator.request(False, retry=True, force=True)
-        if self.climate_targets is not None:
+        if self.climate_targets is not None and observed is not None and not resumed_on:
             self.actuator.request(False, retry=True)
-        initial_temperature = self.controller.temperature
-        self.curve_tracker.seed(observed, initial_temperature, time.time(), confirmed_off_at=confirmed_off_at)
+        if self._pending_tracker_restore is not None:
+            if self._startup_sensor_ready and self._startup_heater_ready:
+                self._resolve_pending_tracker_restore(wall_now, observed, self.controller.temperature)
+        else:
+            initial_temperature = self.controller.temperature if self._startup_sensor_ready else None
+            self.curve_tracker.seed(observed, initial_temperature, wall_now, confirmed_off_at=confirmed_off_at)
         self.evaluate()
+
+    def _restore_operating_state(
+        self, state: dict | None, now: float, wall_now: float, observed: bool | None, *,
+        reset_off_wait: bool,
+    ) -> bool:
+        """Restore validated wall-clock timers without shortening running waits; related: storage.py."""
+        if not isinstance(state, dict):
+            return False
+        if not reset_off_wait:
+            min_off_wall = state.get("minimum_off_until")
+            if (min_off_wall is not None
+                    and wall_now < min_off_wall <= wall_now + MAX_PERSISTED_TIMER_FUTURE):
+                mono_deadline = now + (min_off_wall - wall_now)
+                self._minimum_off_until = max(self._minimum_off_until or 0.0, mono_deadline)
+        if self.controller.mode == "off" and state.get("off_transition_pending") is True:
+            self._off_transition_pending = True
+        if observed is None:
+            self._pending_operating_state = state
+            self._pending_reset_off_wait = reset_off_wait
+            return False
+        self._pending_operating_state = None
+        saved_observed = state.get("actuator_observed")
+        changed_wall = state.get("actuator_changed_at")
+        valid_changed = (
+            changed_wall is not None
+            and wall_now - MAX_PERSISTED_TIMER_PAST <= changed_wall <= wall_now + MAX_CLOCK_SKEW_SECONDS
+        )
+        # A run kept ON by the previous runtime may report OFF until its switch is restored.
+        if state.get("held_on") is True and valid_changed:
+            self._startup_held_on = True
+        if observed is False:
+            if not reset_off_wait and saved_observed is False and valid_changed:
+                configured_end = changed_wall + self.controller.settings.minimum_off_time
+                if wall_now < configured_end <= wall_now + MAX_PERSISTED_TIMER_FUTURE:
+                    mono_deadline = now + (configured_end - wall_now)
+                    self._minimum_off_until = max(self._minimum_off_until or 0.0, mono_deadline)
+            if state.get("sunrise_coast") is True:
+                self._sunrise_coast = True
+            return False
+
+        # Heater is confirmed ON: restore ON-phase timers and plans with strict bounds.
+        if saved_observed is not True:
+            return False
+        resumed_on = False
+        if valid_changed:
+            self.actuator.changed_at = min(now, now + (changed_wall - wall_now))
+        confirmed_on_wall = state.get("confirmed_on_since")
+        if (confirmed_on_wall is not None
+                and wall_now - MAX_PERSISTED_TIMER_PAST <= confirmed_on_wall <= wall_now + MAX_CLOCK_SKEW_SECONDS):
+            mono_on = min(now, now + (confirmed_on_wall - wall_now))
+            self._confirmed_on_since = mono_on
+            cap_deadline = mono_on + 60 * self.controller.settings.initial_maximum_on_minutes
+            max_on_wall = state.get("maximum_on_deadline")
+            if (max_on_wall is not None
+                    and confirmed_on_wall <= max_on_wall <= wall_now + MAX_PERSISTED_TIMER_FUTURE):
+                self._maximum_on_deadline = min(cap_deadline, now + (max_on_wall - wall_now))
+            else:
+                self._maximum_on_deadline = cap_deadline
+            self._runtime_limit_stop_pending = state.get("runtime_limit_stop_pending") is True
+            resumed_on = self.controller.mode in ("heat", "auto") and not self.controller.faults
+
+        plan = state.get("runtime_off_plan")
+        plan_started_wall = state.get("runtime_off_started_at")
+        plan_off_wall = state.get("runtime_off_planned_at")
+        if (isinstance(plan, dict) and plan_started_wall is not None and plan_off_wall is not None
+                and wall_now - MAX_PERSISTED_TIMER_PAST <= plan_started_wall <= wall_now + MAX_CLOCK_SKEW_SECONDS
+                and plan_started_wall <= plan_off_wall <= wall_now + MAX_PERSISTED_TIMER_FUTURE):
+            if valid_changed and abs(plan_started_wall - changed_wall) <= 2.0:
+                mono_started = self.actuator.changed_at
+            else:
+                mono_started = min(now, now + (plan_started_wall - wall_now))
+                self.actuator.changed_at = mono_started
+            self._runtime_off_started_at = mono_started
+            self._runtime_off_planned_at = mono_started + (plan_off_wall - plan_started_wall)
+            self.runtime_off_plan = deepcopy(plan)
+            self.heating_prediction_info = dict(self.runtime_off_plan)
+
+        stop_raw = state.get("predictive_stop")
+        if isinstance(stop_raw, dict):
+            self._predictive_stop = PredictiveStop(
+                stop_raw["cycle_id"], stop_raw["target"], deepcopy(stop_raw["forecast"]),
+                stop_raw["sunrise_saving"], stop_raw.get("sunrise_response_minutes"),
+            )
+            resumed_on = False
+            if self.controller.mode != "off":
+                self.actuator.request(False, retry=True)
+        return resumed_on
+
+    def _resolve_pending_tracker_restore(
+        self, wall_now: float, observed: bool | None, temperature: float | None, *,
+        force_close_reason: str | None = None,
+    ) -> None:
+        """Apply or close the saved in-progress cycle once startup state is known; related: curve_learning.py."""
+        pending = self._pending_tracker_restore
+        if pending is None:
+            return
+        self._pending_tracker_restore = None
+        _saved_at, payload, saved_types = pending
+        if force_close_reason is not None:
+            status = self.curve_tracker.restore_state(
+                payload, now=wall_now, heater=observed, temperature=temperature,
+                max_gap=-1.0, saved_curve_types=saved_types,
+            )
+        else:
+            status = self.curve_tracker.restore_state(
+                payload, now=wall_now, heater=observed, temperature=temperature,
+                max_gap=float(self.controller.settings.sensor_timeout),
+                saved_curve_types=saved_types,
+            )
+        if status == "closed_incomplete":
+            self._queue_curve_results()
+        elif status == "skipped":
+            self.curve_tracker.seed(observed, temperature, wall_now)
+
+    def _refresh_startup_heaters(self, now: float) -> None:
+        """Poll unavailable heater entities on the fast startup retry cadence."""
+        if self._startup_heater_ready or not self._startup_heater_waiting(now):
+            return
+        for entity_id in self.heaters:
+            if self._heater_states.get(entity_id) is not None:
+                continue
+            state = self.hass.states.get(entity_id)
+            if self._heater_state(state) is not None:
+                self._state_event({"entity_id": entity_id, "new_state": state, "startup_poll": True})
 
     @staticmethod
     def _switch_state(state) -> bool | None:
@@ -436,6 +714,10 @@ class HeatingRuntime:
                 observed = previous_member
             self._heater_states[entity_id] = observed
             aggregate = self._aggregate_heater_state()
+            first_heater_ready = False
+            if not self._startup_heater_ready and all(v is not None for v in self._heater_states.values()):
+                self._startup_heater_ready = True
+                first_heater_ready = True
             limited_stop = self._runtime_limit_stop_pending
             if aggregate is not False and self._solar_observation is not None:
                 self._solar_finished = self._solar_observation.sunrise_at
@@ -450,12 +732,21 @@ class HeatingRuntime:
                 if previous_member is None:
                     self.controller.faults.discard("actuation_fault")
             external = self.actuator.observe(aggregate)
+            if first_heater_ready and self._pending_operating_state is not None and aggregate is not None:
+                resumed_on = self._restore_operating_state(
+                    self._pending_operating_state, now, time.time(), aggregate,
+                    reset_off_wait=self._pending_reset_off_wait,
+                )
+                if resumed_on:
+                    self._startup_resumed_on = True
+                    self.controller.startup_off_seen = True
+            if aggregate is False:
+                self._startup_resumed_on = False
             if aggregate is not previous and not (len(self.heaters) > 1 and aggregate is None and was_pending):
                 self._queue_operation("heater", time.time(), {"on": aggregate})
             self._record_confirmed_run(aggregate, self.actuator.changed_at)
-            if external:
-                self._clear_runtime_off_schedule()
-            if aggregate is False and previous_member is None and now >= self._reload_off_until:
+            if (aggregate is False and previous_member is None and now >= self._reload_off_until
+                    and (self._minimum_off_until is None or now >= self._minimum_off_until)):
                 # A restored OFF state after HA reconnect starts with no cooldown.
                 # Related: controller.py, tests/components/adaptive_floor_heating/test_runtime.py.
                 self.actuator.changed_at = now - self.controller.settings.minimum_off_time
@@ -477,6 +768,21 @@ class HeatingRuntime:
             )
             if explicit_climate_off:
                 external = True
+            # Suppress startup-era bounces without letting an unwanted ON enter minimum-ON.
+            startup_bounce = (
+                external and self.in_startup_settle and not self._off_transition_pending
+            )
+            if startup_bounce:
+                external = False
+                if aggregate is True and self._startup_held_on:
+                    # The switch is only now catching up with the run this runtime inherited.
+                    self._startup_held_on = False
+                    self._startup_resumed_on = True
+                    self.controller.startup_off_seen = True
+                elif aggregate is True and self.controller.mode != "off" and not self.actuator.desired:
+                    self.actuator.request(False, retry=True, force=True)
+            if external:
+                self._clear_runtime_off_schedule()
             # A return from a transient mismatch can itself look like an external edge.
             # Keep the original observation until it changes; related: actuator.py, const.py.
             candidate = self._recovery_overrides.get(entity_id)
@@ -486,19 +792,31 @@ class HeatingRuntime:
                     self._recovery_overrides.pop(entity_id)
                     if not explicit_climate_off and not (candidate_climate_off and observed is True):
                         external = False
-            temperature = self.controller.temperature
+            temperature = self.controller.temperature if self._startup_sensor_ready else None
             transitioning = len(self.heaters) > 1 and aggregate is None and was_pending
             if transitioning:
                 return
+            physical_changed_at = self.actuator.changed_at
+            startup_forced_off = False
+            if aggregate is False:
+                startup_forced_off = previous is True and self._startup_forced_off and not external
+                self._startup_forced_off = False
             if aggregate is False and previous is True and on_started_at is not None:
-                run_seconds = max(0.0, now - on_started_at)
-                off_seconds = max(self.controller.settings.minimum_off_time, 2 * run_seconds)
-                # Wait for the learned response from the ON edge. Related: controller.py, curve_learning.py.
-                stop = self._predictive_stop
-                if not external and requested is False and stop and stop.sunrise_response_minutes is not None:
-                    off_seconds = max(off_seconds, stop.sunrise_response_minutes * 60 - run_seconds)
-                self._minimum_off_until = now + off_seconds
-            elif aggregate is True and previous is not True:
+                if startup_forced_off:
+                    # A startup-forced OFF (missing sensor / aborted hold) must not arm a new cooldown;
+                    # preserve any restored _minimum_off_until while clearing the fresh changed_at floor.
+                    self.actuator.changed_at = now - self.controller.settings.minimum_off_time
+                else:
+                    run_seconds = max(0.0, now - on_started_at)
+                    off_seconds = max(self.controller.settings.minimum_off_time, 2 * run_seconds)
+                    # Wait for the learned response from the ON edge. Related: controller.py, curve_learning.py.
+                    stop = self._predictive_stop
+                    if not external and requested is False and stop and stop.sunrise_response_minutes is not None:
+                        off_seconds = max(off_seconds, stop.sunrise_response_minutes * 60 - run_seconds)
+                    self._minimum_off_until = now + off_seconds
+            elif aggregate is False and previous is True and startup_forced_off:
+                self.actuator.changed_at = now - self.controller.settings.minimum_off_time
+            elif aggregate is True and previous is not True and not first_heater_ready:
                 self._minimum_off_until = None
                 self.heating_prediction_info = {"model": None}
             # Keep safety observations live while deferring Climate learning. Related: actuator.py.
@@ -507,18 +825,22 @@ class HeatingRuntime:
             )
             if aggregate is not None and not learning_held:
                 previous_learning = self.curve_tracker.heater if self.climate_targets is not None else previous
-                learning_now = self.actuator.changed_at if climate_confirmed and aggregate is not previous_learning else now
+                learning_now = physical_changed_at if climate_confirmed and aggregate is not previous_learning else now
                 resumed_learning = self._resolve_learning_outage(now, aggregate)
                 if aggregate is not previous_learning and not resumed_learning:
                     wall_now = time.time() - (now - learning_now)
                     cycle = self.curve_tracker.cycle
-                    predictive_stop = self._predictive_stop
-                    self._predictive_stop = None
-                    if (aggregate is not False or previous_learning is not True or external
-                            or cycle is None or (predictive_stop and predictive_stop.cycle_id != cycle.id)):
-                        predictive_stop = None
-                    sunrise_stop = predictive_stop if predictive_stop and predictive_stop.sunrise_saving else None
-                    self._sunrise_coast = sunrise_stop is not None
+                    predictive_stop = None
+                    if previous_learning is not None:
+                        predictive_stop = self._predictive_stop
+                        self._predictive_stop = None
+                        if (aggregate is not False or previous_learning is not True or external
+                                or cycle is None or (predictive_stop and predictive_stop.cycle_id != cycle.id)):
+                            predictive_stop = None
+                        sunrise_stop = predictive_stop if predictive_stop and predictive_stop.sunrise_saving else None
+                        self._sunrise_coast = sunrise_stop is not None
+                    else:
+                        sunrise_stop = None
                     # Capture both models before the OFF edge clears the active ON trace.
                     # Related: off_response.py; preserve the forecast used by AUTO.
                     live_forecast = predictive_stop.forecast if predictive_stop else self.off_prediction or {}
@@ -526,7 +848,7 @@ class HeatingRuntime:
                             and live_forecast.get("off_control") is not None):
                         live_forecast = {}
                     if (aggregate is False and previous_learning is True and not external
-                            and not self._learning_reset_pending):
+                            and not startup_forced_off and not self._learning_reset_pending):
                         try:
                             self._off_predictions = self._predict_both_off(now, live_forecast=live_forecast)
                         except Exception as err:
@@ -710,9 +1032,9 @@ class HeatingRuntime:
                 self._fault("external_override")
                 self.actuator.request(False, retry=True, force=True)
             if (previous is None and aggregate is not None and not was_pending
-                    and self.controller.mode != "off"):
+                    and self.controller.mode != "off" and not self.controller.startup_off_seen):
                 self.actuator.request(False, retry=True)
-        if not data.get("climate_confirmed"):
+        if not data.get("climate_confirmed") and not data.get("startup_poll"):
             self.evaluate()
 
     # Queue real observations in order; related: curve_learning.py, history.py.
@@ -1113,6 +1435,21 @@ class HeatingRuntime:
         if not self.started or self._closed:
             return
         now = self.hass.loop.time()
+        self._refresh_startup_heaters(now)
+        if self._startup_settle_until is not None and now >= self._startup_settle_until:
+            self._startup_settle_until = None
+            self._startup_persisted_temperature = None
+            self._startup_persisted_temperature_at = None
+            self._startup_resumed_on = False
+            if not self._startup_sensor_ready:
+                self._next_sensor_check = min(self._next_sensor_check, now)
+            if self._pending_tracker_restore is not None:
+                self._resolve_pending_tracker_restore(
+                    time.time(), self.actuator.observed,
+                    self.controller.temperature if self._startup_sensor_ready else None,
+                    force_close_reason="RESTART_GAP",
+                )
+            self._pending_operating_state = None
         # Confirm a lasting mismatch even if no new reports arrive; related: _state_event, const.py.
         for heater, deadline in tuple(self._heater_recovery_deadlines.items()):
             if deadline is not None and now >= deadline:
@@ -1139,7 +1476,8 @@ class HeatingRuntime:
             if self._aggregate_heater_state() is not None:
                 self._heater_unavailable_started = None
                 self.controller.faults.discard("heater_unavailable")
-            elif now - self._heater_unavailable_started >= HEATER_UNAVAILABLE_DELAY:
+            elif (not self._startup_heater_waiting(now)
+                  and now - self._heater_unavailable_started >= HEATER_UNAVAILABLE_DELAY):
                 self._heater_unavailable_started = None
                 self.controller.faults.add("heater_unavailable")
         if self.curve_store is not None and now >= self._curve_cleanup_at:
@@ -1149,16 +1487,25 @@ class HeatingRuntime:
             task.add_done_callback(self._curve_tasks.discard)
         self._resolve_learning_outage(now, None)
         self._read_current_temperature(now)
+        if (self._pending_tracker_restore is not None
+                and self._startup_sensor_ready and self._startup_heater_ready):
+            self._resolve_pending_tracker_restore(
+                time.time(), self.actuator.observed, self.controller.temperature,
+            )
         if (self._learning_outage_deadline is None
                 and (self.climate_targets is None or self.actuator.pending is None)):
             self.curve_tracker.advance(time.time())
         self._queue_curve_results()
-        solar_deadline = self._observe_solar_gain(now, time.time())
+        wall_now = time.time()
+        solar_deadline = self._observe_solar_gain(now, wall_now)
+        startup_hold = self._can_startup_hold(now, wall_now)
         decision = self.controller.decide(
             now, self.actuator.observed, self.actuator.changed_at,
             minimum_off_deadline=self._minimum_off_deadline(),
             heating_stop_target=self.controller.target if self.controller.mode == "auto"
             and self._sunrise_daylight else None,
+            startup_settle=self._startup_heater_waiting(now),
+            startup_hold=startup_hold,
         )
         self.off_prediction = None
         self.hybrid_control_support = None
@@ -1170,9 +1517,9 @@ class HeatingRuntime:
             "heating" if self.actuator.observed is True else "blocked"}
         # The thermostat and safety decisions take priority over the runtime schedule.
         # Related: controller.py, _runtime_cutoff_decision.
-        if decision.state != "HEATING" or self.actuator.observed is not True:
+        if decision.state not in ("HEATING", "STARTUP_HOLD") or self.actuator.observed is not True:
             self._clear_runtime_off_schedule()
-        if self.controller.mode == "auto" and not self._learning_reset_pending:
+        if self.controller.mode == "auto" and not self._learning_reset_pending and decision.state != "STARTUP_HOLD":
             curve_decision = self._safe_model_prediction("curve", decision, now)
             if curve_decision is None:
                 self._clear_runtime_off_schedule()
@@ -1217,7 +1564,9 @@ class HeatingRuntime:
         if decision.state != self.decision.state:
             _LOGGER.info("%s control state: %s", self.heater, decision.state)
         self.decision = decision
-        if self.controller.mode != "off":
+        if self.controller.mode != "off" and not (
+            self.actuator.observed is None and self._startup_heater_waiting(now)
+        ):
             # Freeze the exact forecast sent to the actuator; related: actuator.py, curve_storage.py.
             if (decision.state == "PREDICTIVE_OFF" and self.off_prediction
                     and cycle is not None and self._predictive_stop is None
@@ -1228,11 +1577,36 @@ class HeatingRuntime:
                     cycle.id, self._predictive_off_target(), deepcopy(self.off_prediction), sunrise_learning_exclusion,
                     self._sunrise_response_minutes() if self.sunrise_saving_active else None,
                 )
+            startup_forced_off = (
+                not decision.heating
+                and self.actuator.observed is True
+                and not self._startup_sensor_ready
+                and not self.controller.faults
+                and (
+                    decision.state == "STARTUP"
+                    or (decision.state == "FAULT" and self.controller.sensor_fault)
+                )
+            )
+            if startup_forced_off:
+                self._startup_forced_off = True
+            elif not decision.heating and self.actuator.pending is not False:
+                self._startup_forced_off = False
             self.actuator.request(decision.heating, predictive_start=decision.state == "PREDICTIVE_ON")
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
         deadlines = [self._next_sensor_check]
+        if self._startup_settle_until is not None and now < self._startup_settle_until:
+            deadlines.append(self._startup_settle_until)
+            if self._startup_heater_waiting(now):
+                deadlines.append(min(now + STARTUP_RETRY_INTERVAL, self._startup_settle_until))
+            if decision.state == "STARTUP_HOLD" and self._startup_persisted_temperature_at is not None:
+                freshness_deadline = now + max(
+                    0.0,
+                    self._startup_persisted_temperature_at + self.controller.settings.sensor_timeout - wall_now,
+                )
+                if freshness_deadline < self._startup_settle_until:
+                    deadlines.append(freshness_deadline)
         if solar_deadline is not None:
             deadlines.append(solar_deadline)
         if sunrise_delay is not None:
@@ -1241,7 +1615,7 @@ class HeatingRuntime:
         # Related: history.py advance_time and TemperatureHistory.slope.
         if self.controller.mode == "auto" and self.controller.temperature is not None:
             deadlines.append((int(now // 300) + 1) * 300)
-        if self._heater_unavailable_started is not None:
+        if self._heater_unavailable_started is not None and not self._startup_heater_waiting(now):
             deadlines.append(self._heater_unavailable_started + HEATER_UNAVAILABLE_DELAY)
         deadlines.extend(deadline for deadline in self._heater_recovery_deadlines.values() if deadline is not None)
         if self.curve_store is not None:
@@ -1513,7 +1887,7 @@ class HeatingRuntime:
             return None
         model = self.curve_store.model
         temperature = self.controller.temperature
-        if temperature is None or decision.state in ("FAULT", "OFF", "STARTUP"):
+        if temperature is None or decision.state in ("FAULT", "OFF", "STARTUP", "STARTUP_HOLD"):
             return decision
         target = self.controller.target + self.controller.settings.hot_tolerance
         cycle = self.curve_tracker.cycle
@@ -1542,6 +1916,15 @@ class HeatingRuntime:
         # Publish forecasts during minimum ON without allowing an early stop; related: diagnostics.py, panel.js.
         minimum_on = now - self.actuator.changed_at < self.controller.settings.minimum_on_time
         if cycle is None or cycle.baseline is None:
+            if (self._runtime_off_planned_at is not None and self.runtime_off_plan is not None
+                    and self._runtime_off_started_at == self.actuator.changed_at):
+                self.heating_prediction_info = dict(self.runtime_off_plan)
+                if now < self._runtime_off_planned_at:
+                    return Decision(True, "HEATING", self._runtime_off_planned_at)
+                if minimum_on:
+                    return Decision(True, "WAIT_MIN_ON", self.actuator.changed_at + self.controller.settings.minimum_on_time)
+                self._clear_runtime_off_schedule(completed=True)
+                return Decision(False, "PREDICTIVE_OFF")
             return None
         target = self._predictive_off_target()
         if cycle.invalid_reason not in (None, "AWAY_CYCLE"):
@@ -1949,15 +2332,17 @@ class HeatingRuntime:
         return None
 
     def _read_current_temperature(self, now: float, *, learn: bool = True) -> None:
-        """Update the shared sensor snapshot only when its five-minute check is due."""
+        """Update the shared sensor snapshot on the 5-minute or startup fast-retry cadence."""
         if now < self._next_sensor_check:
-            if self.controller.temperature is not None:
+            if self.controller.temperature is not None and self.controller.last_report is not None:
                 self.controller.last_report = now
                 if (self._learning_outage_deadline is None
                         and (self.climate_targets is None or self.actuator.pending is None)):
                     self.observation.advance_time(now)
             return
-        self._next_sensor_check = now + BUCKET_SECONDS
+        in_settle = self._startup_settle_until is not None and now < self._startup_settle_until
+        any_missing = False
+        indoor_valid_live = False
         for entity_id in dict.fromkeys((self.sensor, *self._optional_sensors, self.sunrise_weather_entity)):
             if entity_id is None:
                 continue
@@ -1968,18 +2353,59 @@ class HeatingRuntime:
             if valid:
                 self._sensor_misses[entity_id] = 0
                 self._sensor_samples[entity_id] = state
+                if entity_id == self.sensor:
+                    indoor_valid_live = True
             else:
+                any_missing = True
+                if in_settle and entity_id == self.sensor and not self._startup_sensor_ready:
+                    self._sensor_misses[entity_id] = 0
+                    continue
                 misses = self._sensor_misses.get(entity_id, 0) + 1
                 self._sensor_misses[entity_id] = min(misses, 2)
                 if misses > 1:
                     self._sensor_samples[entity_id] = None
+        if in_settle and any_missing:
+            self._next_sensor_check = min(now + STARTUP_RETRY_INTERVAL, self._startup_settle_until)
+        else:
+            self._next_sensor_check = now + BUCKET_SECONDS
+        wall_now = time.time()
+        was_sensor_ready = self._startup_sensor_ready
+        if indoor_valid_live:
+            self._startup_sensor_ready = True
+            self._startup_resumed_on = False
+            self._startup_persisted_temperature = None
+            self._startup_persisted_temperature_at = None
+        indoor_just_recovered = indoor_valid_live and not was_sensor_ready
         indoor = self._sensor_samples.get(self.sensor)
         self.temperature_last_reported = getattr(indoor, "last_reported", None)
         temperature = self._temperature(indoor)
+        if indoor_valid_live and temperature is not None:
+            self._last_valid_temperature = temperature
+            self._last_valid_temperature_at = round(wall_now, 1)
+        if in_settle and not self._startup_sensor_ready:
+            # Hold fresh persisted temperature without latching sensor_fault or fabricating reports.
+            fallback = None
+            if (self._startup_persisted_temperature is not None
+                    and self._startup_persisted_temperature_at is not None
+                    and -MAX_CLOCK_SKEW_SECONDS <= wall_now - self._startup_persisted_temperature_at <= self.controller.settings.sensor_timeout):
+                fallback = self._startup_persisted_temperature
+            else:
+                self._startup_persisted_temperature = None
+                self._startup_persisted_temperature_at = None
+            self.controller.temperature = fallback
+            self.controller.last_report = None
+            self.controller.sensor_fault = False
+            if fallback is not None and fallback >= OVERHEAT_TEMPERATURE:
+                self.controller.faults.add("overheat")
+            return
         # Apply the same checked snapshot to control and learning; related: controller.py.
         self.controller.report_temperature(temperature, now)
-        if learn:
-            wall_now = time.time()
+        if (self._pending_tracker_restore is not None
+                and self._startup_sensor_ready and self._startup_heater_ready):
+            self._resolve_pending_tracker_restore(wall_now, self.actuator.observed, temperature)
+        optional_retry_only = in_settle and any_missing and was_sensor_ready and now < self._next_learning_sample
+        if learn and not optional_retry_only:
+            self._next_learning_sample = now + BUCKET_SECONDS
             outdoor = self._optional_temperature(self.outdoor_sensor, now)
             if self.outdoor_sensor is not None:
                 # The next sample supersedes this value, including on the second miss.
@@ -1992,6 +2418,8 @@ class HeatingRuntime:
                 self._report_learning_temperature(None, now, wall_now, outdoor)
             else:
                 self._defer_learning_report(self._report_learning_temperature, temperature, now, wall_now, outdoor)
+        elif learn and indoor_just_recovered:
+            self._next_learning_sample = now + BUCKET_SECONDS
 
     def _apply_learned_prediction(self, decision: Decision, now: float) -> Decision:
         """Apply learned early-start and curve-aware cutoff inside safety bounds."""
@@ -2195,6 +2623,36 @@ class HeatingRuntime:
         attributes.update(available_models=models, reason=None if models else reason)
         return bool(models), attributes
 
+    def _operating_state_snapshot(self) -> dict:
+        """Export wall-clock operating timers and planned stop; related: storage.py."""
+        mono_now = self.hass.loop.time()
+        min_off = self._minimum_off_until
+        if self._reload_off_until > mono_now:
+            min_off = max(min_off or 0.0, self._reload_off_until)
+        if min_off is not None and min_off <= mono_now:
+            min_off = None
+        stop = self._predictive_stop
+        return {
+            "minimum_off_until": self._mono_to_wall(min_off),
+            "actuator_changed_at": (self._mono_to_wall(self.actuator.changed_at)
+                                    if self.actuator.observed is not None else None),
+            "actuator_observed": self.actuator.observed,
+            "confirmed_on_since": self._mono_to_wall(self._confirmed_on_since),
+            "maximum_on_deadline": self._mono_to_wall(self._maximum_on_deadline),
+            "runtime_limit_stop_pending": self._runtime_limit_stop_pending,
+            "runtime_off_started_at": self._mono_to_wall(self._runtime_off_started_at),
+            "runtime_off_planned_at": self._mono_to_wall(self._runtime_off_planned_at),
+            "runtime_off_plan": deepcopy(self.runtime_off_plan) if self.runtime_off_plan else None,
+            "off_transition_pending": self._off_transition_pending,
+            "held_on": self._heater_held_on,
+            "predictive_stop": ({
+                "cycle_id": stop.cycle_id, "target": stop.target,
+                "forecast": deepcopy(stop.forecast), "sunrise_saving": stop.sunrise_saving,
+                "sunrise_response_minutes": stop.sunrise_response_minutes,
+            } if stop is not None else None),
+            "sunrise_coast": self._sunrise_coast,
+        }
+
     def snapshot(self) -> dict:
         return {
             "schema_version": 1, "target": self.controller.target,
@@ -2212,6 +2670,9 @@ class HeatingRuntime:
             "hybrid_feedback": {"bias": self.hybrid_feedback["bias"], "errors": list(self.hybrid_feedback["errors"])},
             "prediction_errors": {model: list(values) for model, values in self.prediction_errors.items()},
             "last_off_prediction": self.last_off_prediction,
+            "last_temperature": self._last_valid_temperature,
+            "last_temperature_at": self._last_valid_temperature_at,
+            "operating_state": self._operating_state_snapshot(),
             "learning_reset_pending": self._learning_reset_pending,
             "preset_temperature": (
                 self.controller.settings.home_temperature if self.preset == "home"
@@ -2350,6 +2811,9 @@ class HeatingRuntime:
         self._off_prediction_confidences.clear()
         self._off_diagnostic_at = self._off_peak_forecast = None
         self._predictive_stop = None
+        self._sunrise_coast = False
+        self._pending_tracker_restore = None
+        self._pending_operating_state = None
         self.off_prediction = None
         self._clear_runtime_off_schedule()
         self.heating_prediction_info = {"model": None}
@@ -2387,7 +2851,11 @@ class HeatingRuntime:
         self.controller.set_mode(mode, self.hass.loop.time(), self.actuator.observed, self.actuator.changed_at)
         if mode != previous_mode:
             self._recovery_overrides.clear()
+        if self._startup_sensor_ready and self._startup_heater_ready:
+            self._startup_settle_until = None
         if mode == "off":
+            self._startup_resumed_on = False
+            self._startup_forced_off = False
             self._off_transition_pending = (
                 self._off_transition_pending or self.actuator.observed is True
                 or (self.actuator.busy and self.actuator.desired)
@@ -2395,6 +2863,8 @@ class HeatingRuntime:
             self.actuator.request(False, retry=True)
         elif (((mode == "auto" and previous_mode != "auto") or previous_mode == "off")
                 and self.actuator.observed is not False):
+            self._startup_resumed_on = False
+            self._startup_forced_off = False
             self.controller.startup_off_seen = False
             self.observation.invalidate_cycle(self.actuator.observed)
             self.actuator.request(False, retry=True)
@@ -2466,10 +2936,21 @@ class HeatingRuntime:
         self.evaluate()
         self._notify()
 
-    # Preserve only the cooldown created during unload; related: __init__.py, actuator.py.
+    # Leave a running floor heating alone on unload; related: __init__.py, storage.py.
+    @property
+    def keeps_heater_running_on_detach(self) -> bool:
+        """Return whether an unload may leave this confirmed heat run to the next owner."""
+        return (self.started and not self._closed
+                and self.actuator.observed is True and self.actuator.desired is True
+                and self.controller.mode in ("heat", "auto")
+                and not self.controller.faults and not self.controller.sensor_fault)
+
     async def async_stop_for_reload(self) -> bool:
-        """Pass an unload-triggered stop to the next owner of the same heater."""
+        """Hand the heater to the next owner instead of forcing OFF a running cycle."""
         if not self.started or self._closed:
+            return True
+        if self.keeps_heater_running_on_detach:
+            await self._detach()
             return True
         already_off = self.actuator.observed is False and self.actuator.pending is not True
         if not await self.async_stop():
@@ -2482,11 +2963,24 @@ class HeatingRuntime:
                 reload_off[heater] = (self.actuator.changed_at, self._minimum_off_deadline())
         return True
 
+    async def _detach(self) -> None:
+        """Persist resumable state and drop listeners while the heater keeps its command."""
+        _LOGGER.info(
+            "%s stays ON across unload or restart; the next runtime resumes the running cycle",
+            self.heater,
+        )
+        self._heater_held_on = True
+        self._queue_curve_results()
+        await self._persist(save_tracker=True)
+        await self._close()
+
     async def async_stop(self) -> bool:
         """Keep fault monitoring alive if a normal unload cannot confirm OFF."""
         if not self.started or self._closed:
             return True
         self.controller.stopping = True
+        self._startup_resumed_on = False
+        self._startup_forced_off = False
         self.actuator.request(False, retry=True)
         self.evaluate()
         stopped = await self.actuator.wait()
@@ -2494,9 +2988,8 @@ class HeatingRuntime:
             self.controller.stopping = False
             self.evaluate()
             return False
-        self.curve_tracker.close_incomplete(time.time(), "RELOAD_OR_SHUTDOWN")
         self._queue_curve_results()
-        await self._persist()
+        await self._persist(save_tracker=True)
         # State events may arrive while storage awaits disk I/O. Do not detach
         # monitoring if a new ON or pending OFF appeared during that await.
         if (self.actuator.observed is not False or self.actuator.busy
@@ -2507,8 +3000,8 @@ class HeatingRuntime:
         await self._close()
         return True
 
-    async def _persist(self) -> None:
-        """Flush intent and learned model independently without masking safe OFF."""
+    async def _persist(self, *, save_tracker: bool = False) -> None:
+        """Flush intent, operating timers, learned model, and active curve cycle."""
         async with self._learning_reset_lock:
             stores = [(self.store, self.snapshot(), "thermostat")]
             if not self._learning_reset_pending:
@@ -2520,6 +3013,19 @@ class HeatingRuntime:
                     _LOGGER.error("Could not persist %s (%s)", label, type(err).__name__)
             if self._curve_tasks:
                 await asyncio.gather(*tuple(self._curve_tasks), return_exceptions=True)
+            if (save_tracker and isinstance(self.curve_store, CurveStore)
+                    and not self._learning_reset_pending):
+                try:
+                    if self._pending_tracker_restore is not None:
+                        orig_saved_at, orig_payload, _ = self._pending_tracker_restore
+                        await self.curve_store.save_pending_tracker(orig_saved_at, orig_payload)
+                    else:
+                        wall_now = time.time()
+                        await self.curve_store.save_pending_tracker(
+                            wall_now, self.curve_tracker.dump_state(wall_now),
+                        )
+                except Exception as err:
+                    _LOGGER.warning("Pending curve cycle could not be saved (%s)", type(err).__name__)
 
     async def _close(self) -> None:
         self._closed = True
@@ -2531,11 +3037,24 @@ class HeatingRuntime:
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()
+        unsub, self._stop_unsub = self._stop_unsub, None
+        if unsub is not None:
+            unsub()
         await self.actuator.close()
 
     # Bound the final storage flush independently; related: actuator.py, test_runtime.py.
     async def _shutdown(self, event) -> None:
-        """Bound best-effort OFF during HA shutdown and stop all callbacks."""
+        """Keep a running heater through HA stop and persist resumable state."""
+        # This one-shot listener is consumed here; dropping the handle prevents a second removal.
+        self._stop_unsub = None
+        if self.keeps_heater_running_on_detach:
+            try:
+                async with asyncio.timeout(15):
+                    await self._detach()
+            except TimeoutError:
+                _LOGGER.error("HA shutdown ended before the running cycle was saved")
+                await self._close()
+            return
         try:
             async with asyncio.timeout(15):
                 await self.async_stop()
@@ -2543,12 +3062,12 @@ class HeatingRuntime:
             _LOGGER.error("HA shutdown ended before heater OFF was confirmed")
         finally:
             try:
-                self.curve_tracker.close_incomplete(time.time(), "HA_SHUTDOWN")
-                self._queue_curve_results()
-                try:
-                    async with asyncio.timeout(5):
-                        await self._persist()
-                except TimeoutError:
-                    _LOGGER.error("HA shutdown ended before final state was persisted")
+                if not self._closed:
+                    self._queue_curve_results()
+                    try:
+                        async with asyncio.timeout(5):
+                            await self._persist(save_tracker=True)
+                    except TimeoutError:
+                        _LOGGER.error("HA shutdown ended before final state was persisted")
             finally:
                 await self._close()
