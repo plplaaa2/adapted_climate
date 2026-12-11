@@ -2357,16 +2357,18 @@ class HeatingRuntime:
         await self.store.save_reset_state({**self.snapshot(), "learning_reset_pending": False})
         self._learning_reset_pending = False
 
+    # Replan using the original confirmed ON observation; related: curve_learning.py, history.py.
     def set_target(self, value: float) -> None:
-        # Preserve measured coast and OFF comparison across target edits; related: climate.py, curve_learning.py, history.py.
         previous = self.controller.target
         self.controller.set_target(value)
         if self.controller.target != previous:
             # A changed threshold invalidates the measured hold; related: curve_learning.py.
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate_hold("MANUAL_TARGET_CHANGE")
-                self.curve_tracker.invalidate("MANUAL_TARGET_CHANGE")
-                self.observation.invalidate_cycle(self.actuator.observed)
+                # Unknown heater state cannot establish a continuous measured run.
+                if self.actuator.observed is not True:
+                    self.curve_tracker.invalidate("MANUAL_TARGET_CHANGE")
+                    self.observation.invalidate_cycle(self.actuator.observed)
                 self._off_predictions = {}
             self._off_peak_deadlines.clear()
             self._clear_runtime_off_schedule()
