@@ -347,6 +347,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .analysis-bucket-chart .grid { stroke:var(--divider-color,#e1e6ec); }
         .analysis-bucket-chart .actual { stroke:var(--primary-color,#03a9f4); stroke-width:2; fill:none; }
         .analysis-curves { margin:20px 0; }
+        /* Align learning cards and collapse the common curve by default; related: test_learning_frontend.cjs. */
+        #learning { display:grid; gap:var(--panel-space); }
+        #learning > .analysis-intro, #learning > .analysis-summary, #learning > .analysis-curves { margin:0; }
+        #learning .common-on summary h2 { display:inline; margin:0; }
         #learning details>summary { cursor:pointer; padding:12px 0; min-height:44px; }
         .analysis-technical { border-top:1px solid var(--divider-color,#e1e6ec); margin-top:12px; }
         .analysis-technical .analysis-subheading { margin-top:12px; }
@@ -587,7 +591,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     });
     learningRoot.querySelector(".analysis-workspace").before(curveBox);
     // Present the ON-only aggregate without changing prediction or control; related: curve_api.py.
-    curveBox.insertAdjacentHTML("afterend", '<article class="box common-on"><h2>공통 난방 곡선</h2><p>장기 곡선 참고값은 초기값 하나로 평균에 반영하며 ON 관측 횟수에는 포함하지 않습니다.</p><p>난방 예측이나 정지 제어에는 사용하지 않습니다.</p><div class="common-on-content"></div></article>');
+    curveBox.insertAdjacentHTML("afterend", '<article class="box common-on"><details><summary><h2>공통 난방 곡선</h2></summary><p>장기 곡선 참고값은 초기값 하나로 평균에 반영하며 ON 관측 횟수에는 포함하지 않습니다.</p><p>난방 예측이나 정지 제어에는 사용하지 않습니다.</p><div class="common-on-content"></div></details></article>');
     // Keep the regular actions together and expose retries only on query failures.
     // Related: refreshVisibleLearning, loadCycles and test_learning_frontend.cjs.
     const actions = learningRoot.querySelector(".analysis-intro>div:last-child");
