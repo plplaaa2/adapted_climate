@@ -72,8 +72,9 @@ class FakeClimateEntity:
 def boundary_modules():
     modules = {name: types.ModuleType(name) for name in (
         "homeassistant", "homeassistant.core", "homeassistant.const", "homeassistant.helpers",
-        "homeassistant.helpers.storage", "homeassistant.exceptions", "homeassistant.components",
+        "homeassistant.helpers.storage", "homeassistant.helpers.start", "homeassistant.exceptions", "homeassistant.components",
         "homeassistant.components.climate",
+        "homeassistant.components.persistent_notification",
         "homeassistant.components.button",
         "homeassistant.components.switch",
         "homeassistant.components.time",
@@ -87,6 +88,16 @@ def boundary_modules():
     for name in ("homeassistant", "homeassistant.helpers", "homeassistant.components"):
         modules[name].__path__ = []
     modules["homeassistant.core"].callback = lambda fn: fn
+    # Capture persistent notifications by ID, matching HA replacement behavior.
+    # Related: runtime.py, test_restart_resume.py.
+    def create_notification(hass, message, title=None, notification_id=None):
+        if not hasattr(hass, "notifications"):
+            hass.notifications = {}
+        hass.notifications[notification_id] = {"message": message, "title": title}
+    modules["homeassistant.components.persistent_notification"].async_create = create_notification
+    # Pretend HA is already running unless a startup test replaces this helper.
+    # Related: runtime.py, test_restart_resume.py.
+    modules["homeassistant.helpers.start"].async_at_started = lambda hass, fn: (fn(hass), lambda: None)[1]
     modules["homeassistant.helpers.storage"].Store = FakeStore
     # Mirror device metadata imports used by climate.py.
     modules["homeassistant.helpers.device_registry"].DeviceInfo = dict

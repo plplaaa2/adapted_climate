@@ -89,6 +89,8 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
             if id(runtime) in seen:
                 continue
             seen.add(id(runtime))
+            if runtime._curve_tasks:
+                await asyncio.gather(*tuple(runtime._curve_tasks), return_exceptions=True)
             await runtime._close()
         self.tmpdir.cleanup()
 
@@ -115,6 +117,127 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         runtime.actuator._retry_delays = (0.01,)
         self.runtimes.append(runtime)
         return runtime
+
+    # Wait for HA started before measuring the recovery window; related: runtime.py, const.py.
+    async def test_startup_grace_starts_after_home_assistant_started(self):
+        callbacks = []
+        self.write("sensor.room", "unavailable", sample=False)
+        self.write("switch.heater", "unavailable", sample=False)
+        with patch("homeassistant.helpers.start.async_at_started",
+                   side_effect=lambda _hass, callback: (callbacks.append(callback), lambda: None)[1]):
+            runtime = self.make_runtime(Settings(sensor_timeout=900))
+            await runtime.async_start()
+        self.assertFalse(runtime._ha_started)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(runtime._startup_settle_until, float("inf"))
+        callbacks[0](self.hass)
+        self.assertTrue(runtime._ha_started)
+        self.assertAlmostEqual(runtime._startup_settle_until - runtime._startup_started_at, 60.0)
+        self.assertFalse(runtime.controller.sensor_fault)
+        self.assertEqual(self.calls, [])
+        with patch.object(self.hass.loop, "time", return_value=runtime._startup_settle_until + 1):
+            runtime.evaluate()
+            await self.settle()
+        self.assertTrue(runtime.controller.sensor_fault)
+        self.assertIn("heater_unavailable", runtime.controller.faults)
+
+    # Successful startup recovery must not produce a warning after the deadline.
+    # Related: runtime.py, test_runtime.py.
+    async def test_ready_startup_does_not_create_persistent_notice(self):
+        self.hass.saved["adaptive_floor_heating.room2.runtime"] = {
+            "schema_version": 1, "mode": "heat", "target": 23.0, "faults": [], "preset": "home",
+        }
+        runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=0))
+        await runtime.async_start()
+        await self.settle()
+        with patch.object(self.hass.loop, "time", return_value=runtime._startup_settle_until + 1):
+            runtime.evaluate()
+            await self.settle()
+        self.assertEqual(getattr(self.hass, "notifications", {}), {})
+
+    # Identify an unavailable heater separately from a working indoor sensor.
+    # Related: runtime.py, test_runtime.py.
+    async def test_unavailable_heater_creates_room_notice_in_english(self):
+        wall_now = time.time()
+        self.hass.config.language = "en"
+        self.write("switch.heater", "unavailable", sample=False)
+        self.hass.saved["adaptive_floor_heating.room2.runtime"] = {
+            "schema_version": 1, "mode": "heat", "target": 23.0, "faults": [], "preset": "home",
+            "operating_state": {
+                "actuator_observed": True, "actuator_changed_at": wall_now - 300,
+                "confirmed_on_since": wall_now - 300, "maximum_on_deadline": wall_now + 3300,
+                "held_on": True,
+            },
+        }
+        runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800, sensor_timeout=900))
+        await runtime.async_start()
+        self.assertEqual(getattr(self.hass, "notifications", {}), {})
+        with patch.object(self.hass.loop, "time", return_value=runtime._startup_settle_until + 1):
+            runtime.evaluate()
+            await self.settle()
+        notice_id = f"{DOMAIN}_startup_{self.entry.entry_id}"
+        notice = self.hass.notifications[notice_id]
+        self.assertEqual(notice["title"], "Floor heating connection needs attention")
+        self.assertIn("switch.heater", notice["message"])
+        self.assertNotIn("sensor.room", notice["message"])
+        self.assertEqual([(domain, action) for domain, action, _ in self.calls], [("switch", "turn_off")])
+
+    # Preserve an inherited ON while the live sensor reconnects without a fresh snapshot.
+    # Related: runtime.py, controller.py.
+    async def test_missing_saved_temperature_waits_one_minute_before_protective_off(self):
+        wall_now = time.time()
+        self.hass.config.language = "ko"
+        self.write("sensor.room", "unavailable", sample=False)
+        self.write("switch.heater", "on", sample=False)
+        self.hass.saved["adaptive_floor_heating.room2.runtime"] = {
+            "schema_version": 1, "mode": "heat", "target": 23.0, "faults": [], "preset": "home",
+            "operating_state": {
+                "actuator_observed": True, "actuator_changed_at": wall_now - 300,
+                "confirmed_on_since": wall_now - 300, "maximum_on_deadline": wall_now + 3300,
+                "held_on": True,
+            },
+        }
+        runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800, sensor_timeout=900))
+        await runtime.async_start()
+        await self.settle()
+        self.assertEqual(runtime.decision.state, "STARTUP_HOLD")
+        self.assertEqual(self.calls, [])
+        with patch.object(self.hass.loop, "time", return_value=runtime._startup_settle_until + 1):
+            runtime.evaluate()
+            await self.settle()
+        self.assertFalse(runtime.actuator.observed)
+        self.assertTrue(runtime.controller.sensor_fault)
+        self.assertEqual([(domain, action) for domain, action, _ in self.calls], [("switch", "turn_off")])
+        notice_id = f"{DOMAIN}_startup_{self.entry.entry_id}"
+        self.assertEqual(len(self.hass.notifications), 1)
+        self.assertEqual(self.hass.notifications[notice_id]["title"], "바닥난방 연결 확인 필요")
+        self.assertIn("sensor.room", self.hass.notifications[notice_id]["message"])
+        self.assertIn("정지를 요청", self.hass.notifications[notice_id]["message"])
+        runtime._notify_startup_connection_problem(["sensor.room"])
+        self.assertEqual(len(self.hass.notifications), 1)
+
+    # An expired saved cutoff wins even while a held switch temporarily reports OFF.
+    # Related: runtime.py, storage.py.
+    async def test_expired_cutoff_stops_while_held_switch_is_not_restored(self):
+        wall_now = time.time()
+        self.write("switch.heater", "off", sample=False)
+        self.hass.saved["adaptive_floor_heating.room2.runtime"] = {
+            "schema_version": 1, "mode": "auto", "target": 23.0, "faults": [], "preset": "home",
+            "operating_state": {
+                "actuator_observed": True, "actuator_changed_at": wall_now - 600,
+                "confirmed_on_since": wall_now - 600, "maximum_on_deadline": wall_now + 3000,
+                "runtime_off_started_at": wall_now - 600, "runtime_off_planned_at": wall_now - 5,
+                "runtime_off_plan": {"model": "runtime", "planned_minutes": 10.0,
+                                     "planned_off_at": wall_now - 5, "off_learning_source": "global"},
+                "held_on": True,
+            },
+        }
+        runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800, sensor_timeout=900))
+        await runtime.async_start()
+        await self.settle()
+        self.assertEqual([(domain, action) for domain, action, _ in self.calls], [("switch", "turn_off")])
+        self.assertFalse(runtime.actuator.observed)
+        self.assertNotEqual(runtime.decision.state, "HEATING")
 
     def write(self, entity_id: str, value: str, attributes: dict | None = None, *, sample: bool = True):
         previous = self.states.get(entity_id)
@@ -720,6 +843,16 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime.decision.state, "HEATING")
         self.assertIs(runtime.actuator.observed, True)
 
+        # Keep the original cutoff and cycle across a temporary OFF report.
+        # Related: runtime.py, curve_storage.py.
+        runtime._runtime_off_started_at = runtime.actuator.changed_at
+        runtime._runtime_off_planned_at = runtime.actuator.changed_at + 1800
+        runtime.runtime_off_plan = {
+            "model": "runtime", "planned_minutes": 30.0,
+            "planned_off_at": base_wall + 1800,
+            "off_learning_source": "global", "outdoor_temperature": 5.0,
+        }
+        cycle_id = runtime.curve_tracker.cycle.id
         with patch("custom_components.adaptive_floor_heating.runtime.time.time",
                    return_value=base_wall + 60):
             await runtime._shutdown(None)
@@ -728,6 +861,7 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
 
         # The template switch reports OFF until its wallpad climate entity restores.
         self.write("switch.heater", "off", sample=False)
+        calls_before = len(self.calls)
         with patch("custom_components.adaptive_floor_heating.runtime.time.time",
                    return_value=base_wall + 120):
             resumed = self.make_runtime(
@@ -735,9 +869,12 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
             )
             await resumed.async_start()
             await self.settle()
-        calls_before = len(self.calls)
-        self.write("switch.heater", "on")
-        await self.settle()
+        self.assertEqual(len(self.calls), calls_before)
+        self.assertIsNotNone(resumed._pending_tracker_restore)
+        with patch("custom_components.adaptive_floor_heating.runtime.time.time",
+                   return_value=base_wall + 125):
+            self.write("switch.heater", "on")
+            await self.settle()
 
         # Catching up is a resume, not an external override or a bounce to correct with OFF.
         self.assertEqual([(d, a) for d, a, _ in self.calls[calls_before:]], [])
@@ -745,6 +882,16 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(resumed.actuator.observed, True)
         self.assertIsNone(resumed._minimum_off_until)
         self.assertEqual(resumed.decision.state, "HEATING")
+        self.assertIsNotNone(resumed.runtime_off_plan)
+        self.assertAlmostEqual(resumed.runtime_off_plan["planned_off_at"], base_wall + 1800, delta=2)
+        self.assertEqual(resumed.curve_tracker.cycle.id, cycle_id)
+        cutoff = resumed._runtime_off_planned_at
+        with patch("custom_components.adaptive_floor_heating.runtime.time.time", return_value=base_wall + 1801):
+            with patch.object(self.hass.loop, "time", return_value=cutoff + 1):
+                resumed.evaluate()
+                self.assertEqual(resumed.decision.state, "PREDICTIVE_OFF")
+                await self.settle()
+        self.assertFalse(resumed.actuator.observed)
         if resumed._curve_tasks:
             await asyncio.gather(*tuple(resumed._curve_tasks), return_exceptions=True)
 
@@ -998,6 +1145,7 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotEqual(runtime.decision.state, "WAIT_MIN_OFF")
         self.assertIsNone(runtime._minimum_off_until)
         self.assertEqual(self.calls, [])
+        self.assertEqual(getattr(self.hass, "notifications", {}), {})
         self.assertEqual(len(runtime.observation.history.samples), 1)
         self.assertEqual(runtime.observation.history.samples[0].temperature, 20.4)
 

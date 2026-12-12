@@ -150,6 +150,7 @@ class HeatingRuntime:
         self._runtime_off_started_at: float | None = None
         self._runtime_off_planned_at: float | None = None
         self.runtime_off_plan: dict | None = None
+        self._restored_runtime_off_plan = False
         self._off_transition_pending = False
         self._heater_recovery_deadlines: dict[str, float | None] = {}
         self._recovery_overrides: dict[str, tuple[bool, bool]] = {}
@@ -176,6 +177,7 @@ class HeatingRuntime:
         self._wall_clock_offset = time.time() - hass.loop.time()
         self._startup_started_at: float | None = None
         self._startup_settle_until: float | None = None
+        self._ha_started = False
         self._startup_sensor_ready = False
         self._startup_heater_ready = False
         self._next_learning_sample = 0.0
@@ -287,6 +289,7 @@ class HeatingRuntime:
         if self.started:
             return
         from homeassistant.core import callback
+        from homeassistant.helpers.start import async_at_started
 
         data = await self.store.load(
             default_target=self.controller.settings.home_temperature,
@@ -354,8 +357,10 @@ class HeatingRuntime:
         wall_now = time.time()
         self._wall_clock_offset = wall_now - now
         self._startup_started_at = now
-        settle_seconds = min(STARTUP_SETTLE_SECONDS, float(self.controller.settings.sensor_timeout))
-        self._startup_settle_until = now + settle_seconds
+        # Begin the recovery deadline at HA started, not at integration setup.
+        # Related: const.py, tests/components/adaptive_floor_heating/test_restart_resume.py.
+        self._ha_started = False
+        self._startup_settle_until = float("inf")
         self._startup_sensor_ready = False
         self._startup_heater_ready = False
         saved_temp = data.get("last_temperature")
@@ -488,11 +493,24 @@ class HeatingRuntime:
         if self.climate_targets is not None and observed is not None and not resumed_on:
             self.actuator.request(False, retry=True)
         if self._pending_tracker_restore is not None:
-            if self._startup_sensor_ready and self._startup_heater_ready:
+            if (self._ha_started and self._startup_sensor_ready and self._startup_heater_ready
+                    and self._pending_operating_state is None):
                 self._resolve_pending_tracker_restore(wall_now, observed, self.controller.temperature)
         else:
             initial_temperature = self.controller.temperature if self._startup_sensor_ready else None
             self.curve_tracker.seed(observed, initial_temperature, wall_now, confirmed_off_at=confirmed_off_at)
+        @callback
+        def ha_started(_hass):
+            if not self.started or self._closed:
+                return
+            self._ha_started = True
+            self._startup_started_at = self.hass.loop.time()
+            self._startup_settle_until = self._startup_started_at + STARTUP_SETTLE_SECONDS
+            if not self._startup_sensor_ready:
+                self._next_sensor_check = min(self._next_sensor_check, self._startup_started_at)
+            self.evaluate()
+
+        self._unsubs.append(async_at_started(self.hass, ha_started))
         self.evaluate()
 
     def _restore_operating_state(
@@ -525,6 +543,12 @@ class HeatingRuntime:
         if state.get("held_on") is True and valid_changed:
             self._startup_held_on = True
         if observed is False:
+            # Keep the original ON plan while a restoring entity may still report OFF.
+            # Related: curve_learning.py, tests/components/adaptive_floor_heating/test_restart_resume.py.
+            if self._startup_held_on and saved_observed is True:
+                self._pending_operating_state = state
+                self._pending_reset_off_wait = reset_off_wait
+                return False
             if not reset_off_wait and saved_observed is False and valid_changed:
                 configured_end = changed_wall + self.controller.settings.minimum_off_time
                 if wall_now < configured_end <= wall_now + MAX_PERSISTED_TIMER_FUTURE:
@@ -569,6 +593,7 @@ class HeatingRuntime:
             self._runtime_off_started_at = mono_started
             self._runtime_off_planned_at = mono_started + (plan_off_wall - plan_started_wall)
             self.runtime_off_plan = deepcopy(plan)
+            self._restored_runtime_off_plan = True
             self.heating_prediction_info = dict(self.runtime_off_plan)
 
         stop_raw = state.get("predictive_stop")
@@ -732,7 +757,8 @@ class HeatingRuntime:
                 if previous_member is None:
                     self.controller.faults.discard("actuation_fault")
             external = self.actuator.observe(aggregate)
-            if first_heater_ready and self._pending_operating_state is not None and aggregate is not None:
+            if (self._pending_operating_state is not None and aggregate is not None
+                    and (first_heater_ready or (self._startup_held_on and aggregate is True))):
                 resumed_on = self._restore_operating_state(
                     self._pending_operating_state, now, time.time(), aggregate,
                     reset_off_wait=self._pending_reset_off_wait,
@@ -1426,6 +1452,30 @@ class HeatingRuntime:
         if self.started and not self._closed and self._queued is None:
             self._queued = self.hass.loop.call_soon(self._evaluate_queued)
 
+    # Report startup recovery failures once per entry without affecting heater control.
+    # Related: test_restart_resume.py, Home Assistant persistent_notification.
+    def _notify_startup_connection_problem(self, missing: list[str]) -> None:
+        try:
+            from homeassistant.components import persistent_notification
+
+            language = str(getattr(self.hass.config, "language", "en")).lower()
+            room = self.entry.title
+            entities = ", ".join(missing)
+            if language.startswith("ko"):
+                title = "바닥난방 연결 확인 필요"
+                message = (f"{room}의 연결된 기기 상태를 확인할 수 없어 난방 정지를 요청했습니다. "
+                           f"다음 엔티티와 관련 구성요소를 확인해 주세요: {entities}")
+            else:
+                title = "Floor heating connection needs attention"
+                message = (f"A heating stop was requested for {room} because connected entities "
+                           f"could not be verified. Check these entities and their integrations: {entities}")
+            persistent_notification.async_create(
+                self.hass, message, title=title,
+                notification_id=f"{DOMAIN}_startup_{self.entry.entry_id}",
+            )
+        except Exception:
+            _LOGGER.exception("Could not create startup recovery notification for %s", self.entry.entry_id)
+
     def _evaluate_queued(self) -> None:
         self._queued = None
         self.evaluate()
@@ -1436,7 +1486,67 @@ class HeatingRuntime:
             return
         now = self.hass.loop.time()
         self._refresh_startup_heaters(now)
-        if self._startup_settle_until is not None and now >= self._startup_settle_until:
+        # Wait for HA startup without changing the heater or fabricating observations.
+        # Related: homeassistant.helpers.start, storage.py, test_restart_resume.py.
+        if (not self._ha_started and self.controller.mode != "off"
+                and not self.controller.faults and not self.controller.sensor_fault
+                and not (self.actuator.observed is True and (
+                    (self._runtime_off_planned_at is not None and now >= self._runtime_off_planned_at)
+                    or (self._maximum_on_deadline is not None and now >= self._maximum_on_deadline)))):
+            self._read_current_temperature(now)
+            if not self.controller.faults and not self.controller.sensor_fault:
+                if self._timer is not None:
+                    self._timer.cancel()
+                self._timer = self.hass.loop.call_later(STARTUP_RETRY_INTERVAL, self.evaluate)
+                self._notify()
+                return
+        # A known inherited ON may continue while the sensor reconnects, until the
+        # saved cutoff, maximum runtime, or startup deadline. Related: controller.py, storage.py.
+        if (self._ha_started and self.in_startup_settle and self._startup_resumed_on
+                and self.actuator.observed is True and not self._startup_sensor_ready
+                and self.controller.mode in ("heat", "auto")
+                and not self.controller.faults and not self.controller.sensor_fault):
+            self._read_current_temperature(now)
+            deadlines = [self._startup_settle_until, now + STARTUP_RETRY_INTERVAL]
+            deadlines.extend(deadline for deadline in (self._runtime_off_planned_at, self._maximum_on_deadline)
+                             if deadline is not None)
+            if (not self._startup_sensor_ready and self.controller.temperature is None and not self.controller.faults
+                    and not self.controller.sensor_fault and min(deadlines) > now):
+                if self._timer is not None:
+                    self._timer.cancel()
+                self.decision = Decision(True, "STARTUP_HOLD", min(deadlines))
+                self._timer = self.hass.loop.call_later(min(deadlines) - now, self.evaluate)
+                self._notify()
+                return
+        # Preserve the saved ON plan and learning cycle while a held heater restores.
+        # Related: storage.py, curve_learning.py, test_restart_resume.py.
+        pending_cutoff = (self._pending_operating_state or {}).get("runtime_off_planned_at")
+        pending_due = (isinstance(pending_cutoff, (int, float)) and time.time() >= pending_cutoff)
+        if (self.in_startup_settle and not pending_due and self._pending_operating_state is not None
+                and self._pending_operating_state.get("held_on") is True
+                and self.actuator.observed is not True
+                and self.controller.mode in ("heat", "auto")
+                and not self.controller.faults and not self.controller.sensor_fault):
+            self._read_current_temperature(now)
+            if not self.controller.faults and not self.controller.sensor_fault:
+                if self._timer is not None:
+                    self._timer.cancel()
+                self._timer = self.hass.loop.call_later(
+                    min(STARTUP_RETRY_INTERVAL, self._startup_settle_until - now), self.evaluate,
+                )
+                self._notify()
+                return
+        if self._startup_settle_until is not None and (now >= self._startup_settle_until or pending_due):
+            unresolved_held = (self._pending_operating_state is not None
+                               and self._pending_operating_state.get("held_on") is True
+                               and self.actuator.observed is not True)
+            # The first timeout produces one persistent notice per room; related: climate.py.
+            if (now >= self._startup_settle_until and self.controller.mode in ("heat", "auto")):
+                missing = [] if self._startup_sensor_ready else [self.sensor]
+                missing.extend(heater for heater in self.heaters
+                               if self._heater_states.get(heater) is None or unresolved_held)
+                if missing:
+                    self._notify_startup_connection_problem(missing)
             self._startup_settle_until = None
             self._startup_persisted_temperature = None
             self._startup_persisted_temperature_at = None
@@ -1450,6 +1560,11 @@ class HeatingRuntime:
                     force_close_reason="RESTART_GAP",
                 )
             self._pending_operating_state = None
+            if unresolved_held:
+                self.controller.faults.add("heater_unavailable")
+                self._minimum_off_until = max(self._minimum_off_until or 0.0,
+                                              now + self.controller.settings.minimum_off_time)
+                self.actuator.request(False, retry=True, force=True)
         # Confirm a lasting mismatch even if no new reports arrive; related: _state_event, const.py.
         for heater, deadline in tuple(self._heater_recovery_deadlines.items()):
             if deadline is not None and now >= deadline:
@@ -1487,8 +1602,9 @@ class HeatingRuntime:
             task.add_done_callback(self._curve_tasks.discard)
         self._resolve_learning_outage(now, None)
         self._read_current_temperature(now)
-        if (self._pending_tracker_restore is not None
-                and self._startup_sensor_ready and self._startup_heater_ready):
+        if (self._ha_started and self._pending_tracker_restore is not None
+                and self._startup_sensor_ready and self._startup_heater_ready
+                and self._pending_operating_state is None):
             self._resolve_pending_tracker_restore(
                 time.time(), self.actuator.observed, self.controller.temperature,
             )
@@ -1519,7 +1635,16 @@ class HeatingRuntime:
         # Related: controller.py, _runtime_cutoff_decision.
         if decision.state not in ("HEATING", "STARTUP_HOLD") or self.actuator.observed is not True:
             self._clear_runtime_off_schedule()
-        if self.controller.mode == "auto" and not self._learning_reset_pending and decision.state != "STARTUP_HOLD":
+        if (self._restored_runtime_off_plan and self._runtime_off_planned_at is not None
+                and self.actuator.observed is True and decision.state in ("HEATING", "STARTUP_HOLD")):
+            # Preserve the committed cutoff after restart without rerunning forecast aggregation.
+            # Related: storage.py, controller.py, test_restart_resume.py.
+            if now >= self._runtime_off_planned_at:
+                self._clear_runtime_off_schedule(completed=True)
+                decision = Decision(False, "PREDICTIVE_OFF")
+            else:
+                decision = Decision(True, decision.state, self._runtime_off_planned_at)
+        elif self.controller.mode == "auto" and not self._learning_reset_pending and decision.state != "STARTUP_HOLD":
             curve_decision = self._safe_model_prediction("curve", decision, now)
             if curve_decision is None:
                 self._clear_runtime_off_schedule()
@@ -2215,6 +2340,7 @@ class HeatingRuntime:
         self._runtime_off_started_at = None
         self._runtime_off_planned_at = None
         self.runtime_off_plan = None
+        self._restored_runtime_off_plan = False
 
     # Reserve one stop per run and let the next cycle's learning adjust future plans.
     # Related: curve_learning.py, controller.py, frontend/panel.js.
@@ -2400,8 +2526,9 @@ class HeatingRuntime:
             return
         # Apply the same checked snapshot to control and learning; related: controller.py.
         self.controller.report_temperature(temperature, now)
-        if (self._pending_tracker_restore is not None
-                and self._startup_sensor_ready and self._startup_heater_ready):
+        if (self._ha_started and self._pending_tracker_restore is not None
+                and self._startup_sensor_ready and self._startup_heater_ready
+                and self._pending_operating_state is None):
             self._resolve_pending_tracker_restore(wall_now, self.actuator.observed, temperature)
         optional_retry_only = in_settle and any_missing and was_sensor_ready and now < self._next_learning_sample
         if learn and not optional_retry_only:

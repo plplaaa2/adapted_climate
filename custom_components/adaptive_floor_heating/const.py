@@ -48,7 +48,7 @@ HEATER_UNAVAILABLE_DELAY = 10.0
 # Allow device reports to stabilize after reconnect; related: runtime.py.
 HEATER_RECOVERY_OVERRIDE_GRACE = 10.0
 # Bounded startup grace and fast entity retries after restart/reload; related: runtime.py, climate.py.
-STARTUP_SETTLE_SECONDS = 120.0
+STARTUP_SETTLE_SECONDS = 60.0
 STARTUP_RETRY_INTERVAL = 5.0
 # Grace for a reload to claim a heater left running by its previous runtime; related: __init__.py.
 HEATER_HOLD_GRACE_SECONDS = 120.0
