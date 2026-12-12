@@ -145,7 +145,9 @@ class ThermostatController:
     # Accept an AUTO stop target from daylight saving; related: runtime.py.
     def decide(self, now: float, heater: bool | None, changed_at: float,
                minimum_off_deadline: float | None = None, *,
-               heating_stop_target: float | None = None) -> Decision:
+               heating_stop_target: float | None = None,
+               startup_settle: bool = False,
+               startup_hold: bool = False) -> Decision:
         """Apply safety first, then hysteresis and minimum transition times.
 
         ``minimum_off_deadline`` may extend, but never shorten, the configured
@@ -154,11 +156,20 @@ class ThermostatController:
         ready = self.sensor_ready(now)
         if self.temperature is not None and self.temperature >= OVERHEAT_TEMPERATURE:
             self.faults.add("overheat")
-        if self.faults or self.sensor_fault or heater is None:
+        if self.faults or self.sensor_fault or (heater is None and not startup_settle):
             return Decision(False, "FAULT")
         if self.stopping or self.mode == "off":
             return Decision(False, "OFF")
-        if not ready or not self.startup_off_seen:
+        if not ready or heater is None or not self.startup_off_seen:
+            if (startup_hold and heater is True and self.startup_off_seen
+                    and self.temperature is not None):
+                hot_tolerance = (self.settings.heat_hot_tolerance if self.mode == "heat"
+                                 else self.settings.hot_tolerance)
+                stop_target = (self.target + hot_tolerance
+                               if heating_stop_target is None else heating_stop_target)
+                if self.temperature >= stop_target:
+                    return Decision(False, "IDLE")
+                return Decision(True, "STARTUP_HOLD")
             return Decision(False, "STARTUP")
         if heater:
             hot_tolerance = (self.settings.heat_hot_tolerance if self.mode == "heat"

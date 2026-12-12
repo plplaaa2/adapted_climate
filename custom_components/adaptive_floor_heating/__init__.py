@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING
 from math import isfinite
 
@@ -9,8 +10,12 @@ from .const import (
     CONF_CLIMATE_HIGH, CONF_CLIMATE_LOW,
     CONF_HEATER, CONF_MODE, CONF_ROOM_COUNT, CONF_TEMPERATURE_SENSOR, CONF_ZONES,
     CONF_OUTDOOR_TEMPERATURE_SENSOR, CONF_SUNRISE_WEATHER_ENTITY,
-    DOMAIN, MODE_MULTI_ZONE, MODE_MULTI_ZONE_INTEGRATED, MODE_STANDALONE,
+    DOMAIN, HEATER_HOLD_GRACE_SECONDS, MODE_MULTI_ZONE, MODE_MULTI_ZONE_INTEGRATED, MODE_STANDALONE,
 )
+
+_LOGGER = logging.getLogger(__name__)
+# Heaters a runtime left running for its successor; related: runtime.py.
+HELD_HEATERS = "held_heaters"
 
 if TYPE_CHECKING:
     from homeassistant.config_entries import ConfigEntry
@@ -98,17 +103,22 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             for heater in heaters:
                 owners.pop(heater, None)
         raise
+    # A successor now controls the heaters its predecessor kept running; related: runtime.py.
+    held = hass.data.setdefault(DOMAIN, {}).setdefault(HELD_HEATERS, {})
+    for heater in heaters:
+        held.pop(heater, None)
     entry.async_on_unload(entry.add_update_listener(_async_update_options))
     return True
 
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Confirm OFF before unloading entities or releasing exclusive ownership."""
+    """Detach control without interrupting a running heat cycle; related: runtime.py."""
     from homeassistant.const import Platform
 
     runtime = entry.runtime_data
     if runtime is None:
         return True
+    keeps_running = runtime.keeps_heater_running_on_detach
     if not await runtime.async_stop_for_reload():
         return False
     unloaded = await hass.config_entries.async_unload_platforms(
@@ -117,9 +127,52 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     if unloaded:
         for heater in runtime.heaters:
             hass.data[DOMAIN]["owners"].pop(heater, None)
+        if keeps_running:
+            _async_guard_held_heaters(hass, runtime.heaters, runtime.climate_targets)
     else:
         await runtime.async_start(clear_idle_reload_wait=False)
     return unloaded
+
+
+def _async_guard_held_heaters(hass: HomeAssistant, heaters, climate_targets) -> None:
+    """Turn a heater OFF if no runtime claims it within the hold grace; related: runtime.py."""
+    from homeassistant.core import callback
+
+    held = hass.data.setdefault(DOMAIN, {}).setdefault(HELD_HEATERS, {})
+    token = object()
+    low = climate_targets[False] if isinstance(climate_targets, dict) else None
+    for heater in heaters:
+        held[heater] = (token, low)
+
+    async def release(released: list[str]) -> None:
+        for heater in released:
+            try:
+                if heater.startswith("climate.") and low is not None:
+                    await hass.services.async_call(
+                        "climate", "set_temperature",
+                        {"entity_id": heater, "temperature": low}, blocking=False,
+                    )
+                else:
+                    await hass.services.async_call(
+                        "switch", "turn_off", {"entity_id": heater}, blocking=False,
+                    )
+            except Exception as err:
+                _LOGGER.error("Held heater %s could not be released (%s)", heater, type(err).__name__)
+        _LOGGER.warning(
+            "Turned off %s: no thermostat reloaded within %ss",
+            ", ".join(released), HEATER_HOLD_GRACE_SECONDS,
+        )
+
+    @callback
+    def check(_now=None) -> None:
+        released = [heater for heater in heaters
+                    if (record := held.get(heater)) is not None and record[0] is token]
+        for heater in released:
+            held.pop(heater, None)
+        if released:
+            hass.async_create_task(release(released))
+
+    hass.loop.call_later(HEATER_HOLD_GRACE_SECONDS, check)
 
 
 async def _async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None:

@@ -197,7 +197,7 @@
       "prediction_status": {
         "name": "Heating diagnostic status",
         "state": {
-          "idle": "Idle", "inactive": "Prediction inactive", "fault": "Fault",
+          "idle": "Idle", "inactive": "Prediction inactive", "starting": "Waiting for entities after restart", "fault": "Fault",
           "minimum_on": "Waiting for minimum ON time", "insufficient_reports": "Collecting temperature observations",
           "insufficient_evidence": "Insufficient prediction evidence", "ready": "Prediction available",
           "waiting_peak": "Confirming post-OFF peak", "completed": "Observation complete",

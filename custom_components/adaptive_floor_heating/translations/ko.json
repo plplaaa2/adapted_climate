@@ -196,7 +196,7 @@
       "prediction_status": {
         "name": "난방 진단 상태",
         "state": {
-          "idle": "대기", "inactive": "예측 운전 비활성", "fault": "오류",
+          "idle": "대기", "inactive": "예측 운전 비활성", "starting": "재시작 후 엔티티 대기 중", "fault": "오류",
           "minimum_on": "최소 가동 시간 대기", "insufficient_reports": "온도 관측 수집 중",
           "insufficient_evidence": "예측 근거 부족", "ready": "예측 가능",
           "waiting_peak": "정지 후 최고점 확인 중", "completed": "관측 완료",
