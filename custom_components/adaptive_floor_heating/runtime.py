@@ -2647,6 +2647,10 @@ class HeatingRuntime:
         if self.controller.temperature is None:
             info["reason"] = "temperature_unavailable"
             return decision
+        # Start prediction only below the target; related: controller.py, docs/operation.md.
+        if self.controller.temperature >= self.controller.target:
+            info.update(status="blocked", reason="target_not_reached")
+            return decision
         if self.controller.temperature <= threshold:
             info["status"] = "blocked"
             return decision

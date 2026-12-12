@@ -2815,6 +2815,41 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cooling_layers", self.runtime.start_prediction)
         self.runtime.curve_store = None
 
+    # Guard both prediction sources at the target; related: runtime.py, controller.py.
+    async def test_predictive_on_requires_temperature_below_target(self):
+        import time
+        from custom_components.adaptive_floor_heating.controller import Decision
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+
+        await self.runtime.async_start()
+        now, wall = self.hass.loop.time(), time.time()
+        model = CurveStandards()
+        model.load_runtime_samples([(30, .4, 20)] * 10)
+        self.runtime.curve_store = SimpleNamespace(model=model)
+        self.runtime.prediction_mode = "comfort"
+        self.runtime.controller.target = 23
+        self.runtime.actuator.changed_at = now - 7200
+        base = Decision(False, "IDLE")
+        cycle = CurveCycle(
+            "cooling", wall - 2000, "THRESHOLD_START", "BALANCED", "WARM_HEATING",
+            22, 23.15, wall, wall + 300, off_at=wall - 1000,
+            peak_at=wall - 300, peak_temperature=23.4,
+        )
+        with patch.object(model, "predict_cooling", return_value=(-.5, ("test",))):
+            with patch.object(type(self.runtime.observation), "temperature_slope", new_callable=PropertyMock, return_value=-3):
+                for source in ("curve", "slope"):
+                    self.runtime.curve_tracker.cycle = cycle if source == "curve" else None
+                    self.runtime.curve_tracker.last_off_at = None
+                    for temperature, expected in ((23.2, "IDLE"), (23.0, "IDLE"), (22.9, "PREDICTIVE_ON")):
+                        with self.subTest(source=source, temperature=temperature):
+                            self.runtime.controller.temperature = temperature
+                            self.assertEqual(self.runtime._predictive_start(base, now).state, expected)
+                            if expected == "IDLE":
+                                self.assertEqual(self.runtime.start_prediction["reason"], "target_not_reached")
+                            else:
+                                self.assertEqual(self.runtime.start_prediction["cooling_source"], "global" if source == "curve" else "slope")
+        self.runtime.curve_store = None
+
     # Use recent cooling when the current OFF period has no usable curve; related: runtime.py, history.py.
     async def test_predictive_start_falls_back_to_recent_slope(self):
         from custom_components.adaptive_floor_heating.controller import Decision
