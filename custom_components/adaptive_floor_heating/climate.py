@@ -25,7 +25,8 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
     _attr_has_entity_name = True
     # Keep large live diagnostics out of Recorder. Related: curve_api.py, frontend/panel.js.
     _unrecorded_attributes = frozenset({
-        "control_state", "faults", "heater_entity_id", "heater_entity_ids",
+        "control_state", "faults", "startup_status", "startup_waiting_entities",
+        "heater_entity_id", "heater_entity_ids",
         "temperature_sensor_entity_id", "heater_confirmed_on", "heater_command_pending",
         "curve_fallback_reason", "hybrid_control_support", "start_prediction",
         "heating_prediction_info", "prediction_on", "sunrise_saving_enabled",
@@ -74,9 +75,11 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
     @property
     def available(self) -> bool:
         model = self._runtime.controller
-        return (self._runtime.started and not model.sensor_fault
-                and model.temperature is not None
-                and self._runtime.actuator.observed is not None)
+        if not self._runtime.started or model.sensor_fault:
+            return False
+        if getattr(self._runtime, "startup_waiting", False):
+            return True
+        return model.temperature is not None and self._runtime.actuator.observed is not None
 
     # Expose controller temperatures in Celsius; related: controller.py, runtime.py.
     @property
@@ -104,6 +107,8 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
             return None
         if self.hvac_mode == HVACMode.OFF:
             return HVACAction.OFF
+        if observed is None:
+            return None
         return HVACAction.HEATING if observed else HVACAction.IDLE
 
     @property
@@ -120,6 +125,8 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
             "operation_history_available": runtime.curve_store is not None,
             "control_state": runtime.decision.state,
             "faults": faults,
+            "startup_status": getattr(runtime, "startup_status", None),
+            "startup_waiting_entities": list(getattr(runtime, "startup_waiting_entities", ())),
             "heater_entity_id": runtime.heater,
             "heater_entity_ids": list(runtime.heaters),
             "temperature_sensor_entity_id": runtime.sensor,

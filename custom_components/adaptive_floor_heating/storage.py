@@ -187,6 +187,98 @@ def _decode_residual_feedback(data: Any) -> dict:
     return {"bias": float(data["bias"]), "errors": list(data["errors"])}
 
 
+def _decode_last_temperature(data: dict) -> tuple[float | None, float | None]:
+    """Validate optional last known indoor temperature independently of thermostat intent."""
+    temp = data.get("last_temperature")
+    recorded_at = data.get("last_temperature_at")
+    if (type(temp) not in (int, float) or not isfinite(temp) or not -10 <= temp <= 50
+            or not _valid_wall_time(recorded_at)):
+        return None, None
+    return float(temp), float(recorded_at)
+
+
+def _decode_runtime_off_plan(data: Any) -> dict | None:
+    """Validate persisted runtime cutoff plan without risking thermostat intent; related: runtime.py."""
+    if not isinstance(data, dict):
+        return None
+    allowed = {"model", "planned_minutes", "planned_off_at", "off_learning_source",
+               "outdoor_temperature", "runtime_shutdown_limits"}
+    if not set(data).issubset(allowed):
+        return None
+    if data.get("model") != "runtime":
+        return None
+    minutes = data.get("planned_minutes")
+    planned_off_at = data.get("planned_off_at")
+    source = data.get("off_learning_source")
+    outdoor = data.get("outdoor_temperature")
+    limits = data.get("runtime_shutdown_limits")
+    if (type(minutes) not in (int, float) or not isfinite(minutes) or not 0 < minutes <= 720
+            or not _valid_wall_time(planned_off_at)
+            or source not in (None, "global", "long_term")
+            or (outdoor is not None and (type(outdoor) not in (int, float)
+                                         or not isfinite(outdoor) or not -80 <= outdoor <= 80))
+            or (limits is not None and not _valid_runtime_limits(limits))):
+        return None
+    restored = {
+        "model": "runtime",
+        "planned_minutes": float(minutes),
+        "planned_off_at": float(planned_off_at),
+        "off_learning_source": source,
+        "outdoor_temperature": float(outdoor) if outdoor is not None else None,
+    }
+    if limits is not None:
+        restored["runtime_shutdown_limits"] = dict(limits)
+    return restored
+
+
+def _decode_predictive_stop(data: Any) -> dict | None:
+    """Validate optional persisted PredictiveStop independently of thermostat intent."""
+    if not isinstance(data, dict):
+        return None
+    cycle_id = data.get("cycle_id")
+    target = data.get("target")
+    forecast = data.get("forecast")
+    sunrise_saving = data.get("sunrise_saving")
+    response = data.get("sunrise_response_minutes")
+    if (not isinstance(cycle_id, str) or not cycle_id
+            or type(target) not in (int, float) or not isfinite(target) or abs(target) > 100
+            or not isinstance(forecast, dict) or not forecast
+            or type(sunrise_saving) is not bool
+            or (response is not None and (type(response) not in (int, float)
+                                          or not isfinite(response) or not 0 < response <= 720))):
+        return None
+    return {
+        "cycle_id": cycle_id, "target": float(target), "forecast": dict(forecast),
+        "sunrise_saving": sunrise_saving,
+        "sunrise_response_minutes": float(response) if response is not None else None,
+    }
+
+
+def _decode_operating_state(data: Any) -> dict | None:
+    """Restore optional wall-clock operating timers; corrupt fields drop cleanly."""
+    if not isinstance(data, dict):
+        return None
+    def wall(key: str) -> float | None:
+        value = data.get(key)
+        return float(value) if _valid_wall_time(value) else None
+    observed = data.get("actuator_observed")
+    return {
+        "minimum_off_until": wall("minimum_off_until"),
+        "actuator_changed_at": wall("actuator_changed_at"),
+        "actuator_observed": observed if type(observed) is bool else None,
+        "confirmed_on_since": wall("confirmed_on_since"),
+        "maximum_on_deadline": wall("maximum_on_deadline"),
+        "runtime_limit_stop_pending": data.get("runtime_limit_stop_pending") is True,
+        "runtime_off_started_at": wall("runtime_off_started_at"),
+        "runtime_off_planned_at": wall("runtime_off_planned_at"),
+        "runtime_off_plan": _decode_runtime_off_plan(data.get("runtime_off_plan")),
+        "off_transition_pending": data.get("off_transition_pending") is True,
+        "held_on": data.get("held_on") is True,
+        "predictive_stop": _decode_predictive_stop(data.get("predictive_stop")),
+        "sunrise_coast": data.get("sunrise_coast") is True,
+    }
+
+
 def decode_state(
     data: Any, default_target: float = DEFAULT_HOME_TEMPERATURE, *,
     home_temperature: float = DEFAULT_HOME_TEMPERATURE, away_temperature: float = 18.0,
@@ -273,6 +365,7 @@ def decode_state(
         # Use the one durable legacy outcome immediately; older stores retained no error history.
         for model, error in comparison["errors"].items():
             prediction_errors[model].append(float(error))
+    last_temperature, last_temperature_at = _decode_last_temperature(data)
     return {
         "schema_version": 1, "target": float(target), "mode": mode,
         "additive_feedback": _decode_residual_feedback(data.get("additive_feedback")),
@@ -287,6 +380,9 @@ def decode_state(
         "prediction_bias": _decode_prediction_bias(data.get("prediction_bias")),
         "prediction_errors": prediction_errors,
         "last_off_prediction": _decode_off_prediction(data.get("last_off_prediction")),
+        "last_temperature": last_temperature,
+        "last_temperature_at": last_temperature_at,
+        "operating_state": _decode_operating_state(data.get("operating_state")),
         "learning_reset_pending": data.get("learning_reset_pending") is True,
         # Older snapshots have no recorded AUTO origin; related: runtime.py, controller.py.
         "auto_external_override": (mode == "off" and "external_override" in faults

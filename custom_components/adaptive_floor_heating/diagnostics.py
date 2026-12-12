@@ -38,7 +38,7 @@ OBSERVATION_STATUSES = (
     "peak_confirming", "cooling", "fault",
 )
 PREDICTION_STATUSES = (
-    "idle", "inactive", "fault", "minimum_on", "insufficient_reports",
+    "idle", "inactive", "starting", "fault", "minimum_on", "insufficient_reports",
     "insufficient_evidence", "ready", "waiting_peak", "completed",
 )
 
@@ -47,6 +47,8 @@ def prediction_status(runtime) -> str:
     """Report the current prediction phase without exposing numeric estimates as sensors."""
     if runtime.controller.faults or runtime.controller.sensor_fault:
         return "fault"
+    if getattr(runtime, "startup_waiting", False):
+        return "starting"
     if runtime.controller.mode != "auto":
         return "inactive"
     if runtime.actuator.observed is not True:
@@ -106,7 +108,7 @@ def heating_diagnostic_status(phases: dict) -> str:
     learning = phases["learning_status"]
     observation = phases["observation_status"]
     prediction = phases["prediction_status"]
-    if prediction == "fault":
+    if prediction in ("fault", "starting"):
         return prediction
     if learning == "storage_error":
         return learning
@@ -124,9 +126,12 @@ def heating_diagnostic_status(phases: dict) -> str:
 def diagnostic_attributes(runtime, key: str) -> dict:
     """Attach an explanation to a phase sensor without copying measurements into its value."""
     if key == "prediction_status":
+        reason = (getattr(runtime, "startup_status", None)
+                  if getattr(runtime, "startup_waiting", False)
+                  else getattr(runtime, "curve_fallback_reason", None))
         return {
             "control_state": getattr(getattr(runtime, "decision", None), "state", None),
-            "reason": getattr(runtime, "curve_fallback_reason", None),
+            "reason": reason,
         }
     if key == "learning_status":
         store = getattr(runtime, "curve_store", None)
