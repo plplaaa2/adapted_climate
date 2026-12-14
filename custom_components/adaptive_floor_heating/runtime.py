@@ -2625,8 +2625,10 @@ class HeatingRuntime:
         elif learn and indoor_just_recovered:
             self._next_learning_sample = now + BUCKET_SECONDS
 
+    # Keep existing-model start and residual wait; OFF control belongs to the curve path.
+    # Related: off_response.py, curve_learning.py, tests/components/adaptive_floor_heating/test_runtime.py.
     def _apply_learned_prediction(self, decision: Decision, now: float) -> Decision:
-        """Apply learned early-start and curve-aware cutoff inside safety bounds."""
+        """Apply learned early-start and residual waiting inside safety bounds."""
         temperature = self.controller.temperature
         if temperature is None:
             return decision
@@ -2648,9 +2650,6 @@ class HeatingRuntime:
         if decision.state != "HEATING":
             return decision
         if self.actuator.observed is False:
-            learned_wait = self._wait_after_off(now, "existing")
-            if learned_wait is not None:
-                return learned_wait
             # Bound residual waiting to this observed coast; related: history.py.
             off_at = self.observation.off_at
             off_temperature = self.observation.off_temperature
@@ -2667,35 +2666,7 @@ class HeatingRuntime:
                 if predicted_peak >= residual_target:
                     return Decision(False, "PREDICTIVE_WAIT", off_at + peak_delay * 60)
             return decision
-        if (self.actuator.observed is not True
-                or now - self.actuator.changed_at < self.controller.settings.minimum_on_time):
-            return decision
-        # Predict OFF response from slope and learned equivalent time; related: off_response.py.
-        profile = self.observation.heating_profile(now, self.controller.settings.sensor_timeout)
-        if profile is None:
-            return decision
-        prediction = self.thermal_model.predict_off_response(
-            profile[0], self.observation.temperature_slope,
-            context=self.observation.off_context(now),
-            max_peak_wait_minutes=self.controller.settings.peak_observation_hours * 60,
-        )
-        if prediction is None:
-            return decision
-        predicted_peak = temperature + prediction.rise + self.prediction_bias["existing"]
-        self.off_prediction = {
-            "model": "existing", "predicted_peak": predicted_peak,
-            "peak_minutes": prediction.peak_minutes,
-            "confidence": self._prediction_confidence("existing")[0],
-            "comparison_count": self._prediction_confidence("existing")[1],
-            "model_confidence": prediction.confidence,
-            # Preserve the actual predictor's trajectory, never synthesize a display curve.
-            # Related: off_response.py and frontend/panel.js forecast display gating.
-            "trajectory": list(prediction.points), "generated_at": time.time(),
-            "temperature": temperature, "accepted_cycles": self.thermal_model.accepted_cycles,
-        }
-        if predicted_peak < residual_target:
-            return decision
-        return Decision(False, "PREDICTIVE_OFF")
+        return decision
 
     # Publish the actual ON evidence without changing the decision; related: curve_learning.py, climate.py, frontend/panel.js.
     def _predictive_start(self, decision: Decision, now: float) -> Decision:
