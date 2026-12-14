@@ -1486,10 +1486,18 @@ class HeatingRuntime:
             return
         now = self.hass.loop.time()
         self._refresh_startup_heaters(now)
+        # Honor the earliest persisted safety cutoff while the heater reconnects; related: storage.py.
+        pending_state = self._pending_operating_state or {}
+        pending_cutoffs = [pending_state.get("runtime_off_planned_at"), pending_state.get("maximum_on_deadline")]
+        pending_on = pending_state.get("confirmed_on_since")
+        if isinstance(pending_on, (int, float)) and not isinstance(pending_on, bool):
+            pending_cutoffs.append(pending_on + 60 * self.controller.settings.initial_maximum_on_minutes)
+        pending_due = any(isinstance(cutoff, (int, float)) and not isinstance(cutoff, bool)
+                          and time.time() >= cutoff for cutoff in pending_cutoffs)
         # Wait for HA startup without changing the heater or fabricating observations.
         # Related: homeassistant.helpers.start, storage.py, test_restart_resume.py.
         if (not self._ha_started and self.controller.mode != "off"
-                and not self.controller.faults and not self.controller.sensor_fault
+                and not self.controller.faults and not self.controller.sensor_fault and not pending_due
                 and not (self.actuator.observed is True and (
                     (self._runtime_off_planned_at is not None and now >= self._runtime_off_planned_at)
                     or (self._maximum_on_deadline is not None and now >= self._maximum_on_deadline)))):
@@ -1520,8 +1528,6 @@ class HeatingRuntime:
                 return
         # Preserve the saved ON plan and learning cycle while a held heater restores.
         # Related: storage.py, curve_learning.py, test_restart_resume.py.
-        pending_cutoff = (self._pending_operating_state or {}).get("runtime_off_planned_at")
-        pending_due = (isinstance(pending_cutoff, (int, float)) and time.time() >= pending_cutoff)
         if (self.in_startup_settle and not pending_due and self._pending_operating_state is not None
                 and self._pending_operating_state.get("held_on") is True
                 and self.actuator.observed is not True
@@ -2953,10 +2959,17 @@ class HeatingRuntime:
         self._learning_reset_pending = False
 
     # Replan using the original confirmed ON observation; related: curve_learning.py, history.py.
+    def _clear_pending_runtime_off_schedule(self) -> None:
+        """Discard a stale restored target plan; related: storage.py, test_restart_resume.py."""
+        if self._pending_operating_state is not None:
+            for key in ("runtime_off_plan", "runtime_off_started_at", "runtime_off_planned_at"):
+                self._pending_operating_state.pop(key, None)
+
     def set_target(self, value: float) -> None:
         previous = self.controller.target
         self.controller.set_target(value)
         if self.controller.target != previous:
+            self._clear_pending_runtime_off_schedule()
             # A changed threshold invalidates the measured hold; related: curve_learning.py.
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate_hold("MANUAL_TARGET_CHANGE")
@@ -3027,6 +3040,7 @@ class HeatingRuntime:
             else self.controller.settings.away_temperature
         )
         if self.controller.target != previous_target:
+            self._clear_pending_runtime_off_schedule()
             # Recalculate the reservation for the new preset target; related: _runtime_cutoff_decision.
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate_hold("MANUAL_TARGET_CHANGE")

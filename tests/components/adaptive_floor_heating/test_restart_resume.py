@@ -239,6 +239,23 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runtime.actuator.observed)
         self.assertNotEqual(runtime.decision.state, "HEATING")
 
+    async def test_expired_maximum_stops_while_held_switch_is_not_restored(self):
+        wall_now = time.time()
+        self.write("switch.heater", "off", sample=False)
+        self.hass.saved["adaptive_floor_heating.room2.runtime"] = {
+            "schema_version": 1, "mode": "auto", "target": 23.0, "faults": [], "preset": "home",
+            "operating_state": {
+                "actuator_observed": True, "actuator_changed_at": wall_now - 600,
+                "confirmed_on_since": wall_now - 600, "maximum_on_deadline": wall_now - 5,
+                "runtime_off_planned_at": wall_now + 300, "held_on": True,
+            },
+        }
+        runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800, sensor_timeout=900))
+        await runtime.async_start()
+        await self.settle()
+        self.assertEqual([(domain, action) for domain, action, _ in self.calls], [("switch", "turn_off")])
+        self.assertNotEqual(runtime.decision.state, "HEATING")
+
     def write(self, entity_id: str, value: str, attributes: dict | None = None, *, sample: bool = True):
         previous = self.states.get(entity_id)
         if attributes is None:

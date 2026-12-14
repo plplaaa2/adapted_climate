@@ -1488,6 +1488,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.controller.mode, "off")
         self.assertIn("external_override", self.runtime.controller.faults)
 
+    async def test_target_change_discards_only_pending_target_plan(self):
+        pending = {"runtime_off_plan": {"planned_minutes": 20},
+                   "runtime_off_started_at": 100.0, "runtime_off_planned_at": 200.0,
+                   "confirmed_on_since": 100.0, "maximum_on_deadline": 300.0}
+        self.runtime._pending_operating_state = pending
+        with patch.object(self.runtime, "evaluate"):
+            self.runtime.set_target(self.runtime.controller.target)
+            self.assertIn("runtime_off_planned_at", pending)
+            self.runtime.set_target(24.0 if self.runtime.controller.target != 24.0 else 23.0)
+        self.assertNotIn("runtime_off_planned_at", pending)
+        self.assertNotIn("runtime_off_plan", pending)
+        self.assertEqual(pending["confirmed_on_since"], 100.0)
+        self.assertEqual(pending["maximum_on_deadline"], 300.0)
+
     async def test_target_change_keeps_off_forecast_for_new_target(self):
         self.runtime.actuator.observed = False
         self.runtime.observation.off_at = 10.0
@@ -2187,13 +2201,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         off_at = self.runtime.last_off_prediction["off_at"]
         self.runtime._off_predictions = {"curve": 21.3}
         self.runtime._off_peak_deadlines = {"curve": self.hass.loop.time() + 600}
+        original_deadlines = dict(self.runtime._off_peak_deadlines)
         self.runtime.set_target(19.5)
         self.assertIs(self.runtime.curve_tracker.cycle, cycle)
         self.assertIsNone(cycle.invalid_reason)
         self.assertIsNone(cycle.hold_exclusion)
         self.assertEqual(cycle.hold_settings["target_temperature"], 20)
         self.assertEqual(self.runtime.observation.off_at, observed_off_at)
-        self.assertEqual(self.runtime._off_peak_deadlines, {})
+        self.assertEqual(self.runtime._off_peak_deadlines, original_deadlines)
         for elapsed, temperature in ((610, 21.0), (620, 20.8), (630, 20.7)):
             with patch("custom_components.adaptive_floor_heating.runtime.time.time", return_value=off_at + elapsed), \
                  patch.object(self.hass.loop, "time", return_value=observed_off_at + elapsed):
