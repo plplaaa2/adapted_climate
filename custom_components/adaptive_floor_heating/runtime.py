@@ -1506,8 +1506,10 @@ class HeatingRuntime:
         pending_on = pending_state.get("confirmed_on_since")
         if isinstance(pending_on, (int, float)) and not isinstance(pending_on, bool):
             pending_cutoffs.append(pending_on + 60 * self.controller.settings.initial_maximum_on_minutes)
-        pending_due = any(isinstance(cutoff, (int, float)) and not isinstance(cutoff, bool)
-                          and time.time() >= cutoff for cutoff in pending_cutoffs)
+        pending_due = pending_state.get("held_on") is True and any(
+            isinstance(cutoff, (int, float)) and not isinstance(cutoff, bool)
+            and time.time() >= cutoff for cutoff in pending_cutoffs
+        )
         # Wait for HA startup without changing the heater or fabricating observations.
         # Related: homeassistant.helpers.start, storage.py, test_restart_resume.py.
         if (not self._ha_started and self.controller.mode != "off"
