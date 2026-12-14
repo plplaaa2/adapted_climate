@@ -893,6 +893,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.curve_store = SimpleNamespace(
             max_peak_wait_minutes=360,
             model=SimpleNamespace(max_peak_wait_minutes=360),
+            sunrise_runtime_model=SimpleNamespace(max_peak_wait_minutes=360),
         )
         self.runtime.set_peak_observation_hours(8)
         self.assertEqual(self.runtime.controller.settings.peak_observation_hours, 8)
@@ -900,6 +901,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.curve_tracker.max_peak_wait_seconds, 8 * 3600)
         self.assertEqual(self.runtime.curve_store.max_peak_wait_minutes, 480)
         self.assertEqual(self.runtime.curve_store.model.max_peak_wait_minutes, 480)
+        self.assertEqual(self.runtime.curve_store.sunrise_runtime_model.max_peak_wait_minutes, 480)
+        self.runtime.set_peak_observation_hours(2)
+        self.assertEqual(self.runtime.curve_store.model.max_peak_wait_minutes, 120)
+        self.assertEqual(self.runtime.curve_store.sunrise_runtime_model.max_peak_wait_minutes, 120)
         with self.assertRaises(ValueError):
             self.runtime.set_peak_observation_hours(13)
 

@@ -3064,6 +3064,7 @@ class HeatingRuntime:
         if self.curve_store is not None:
             self.curve_store.max_peak_wait_minutes = hours * 60
             self.curve_store.model.max_peak_wait_minutes = hours * 60
+            self.curve_store.sunrise_runtime_model.max_peak_wait_minutes = hours * 60
         self.evaluate()
         self._notify()
 
