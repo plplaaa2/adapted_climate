@@ -2965,7 +2965,6 @@ class HeatingRuntime:
                     self.curve_tracker.invalidate("MANUAL_TARGET_CHANGE")
                     self.observation.invalidate_cycle(self.actuator.observed)
                 self._off_predictions = {}
-            self._off_peak_deadlines.clear()
             self._clear_runtime_off_schedule()
         self.evaluate()
 

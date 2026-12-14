@@ -1488,6 +1488,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.controller.mode, "off")
         self.assertIn("external_override", self.runtime.controller.faults)
 
+    async def test_target_change_keeps_off_forecast_for_new_target(self):
+        self.runtime.actuator.observed = False
+        self.runtime.observation.off_at = 10.0
+        self.runtime.observation._off_temperature = 20.0
+        self.runtime.controller.temperature = 20.0
+        self.runtime._off_predictions = {"curve": 22.0}
+        self.runtime._off_peak_deadlines = {"curve": 100.0}
+        with patch.object(self.runtime, "evaluate"):
+            self.runtime.set_target(21.0)
+            self.assertIsNotNone(self.runtime._wait_after_off(50.0, "curve"))
+            self.runtime.set_target(24.0)
+            self.assertIsNone(self.runtime._wait_after_off(50.0, "curve"))
+        self.assertEqual(self.runtime._off_peak_deadlines, {"curve": 100.0})
+
     async def test_rejected_mode_change_preserves_learning_and_plans(self):
         self.runtime._off_predictions = {"curve": 22.0}
         self.runtime._runtime_off_planned_at = 123.0
