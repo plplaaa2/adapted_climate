@@ -2633,7 +2633,7 @@ class HeatingRuntime:
         if temperature is None:
             return decision
 
-        # Aim residual cutoff/wait at the AUTO upper threshold; related: controller.py.
+        # Aim residual waiting at the AUTO upper threshold; related: controller.py.
         residual_target = self.controller.stop_target("auto")
         # A pending delayed response takes priority over predictive ON; related: off_response.py.
         if self.actuator.observed is False and decision.state in ("IDLE", "HEATING"):
