@@ -1558,12 +1558,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertIs(self.runtime.actuator.observed, False)
         self.write("sensor.room", "18")
-        with self.assertRaisesRegex(ValueError, "minimum OFF time"):
-            self.runtime.set_mode("heat")
-
-        self.runtime.set_mode("auto")
+        self.runtime.set_mode("heat")
         await self.settle()
-        self.assertEqual(self.runtime.controller.mode, "auto")
+        self.assertEqual(self.runtime.controller.mode, "heat")
         self.assertFalse(self.runtime.controller.faults)
         self.assertEqual(self.runtime.decision.state, "WAIT_MIN_OFF")
         self.assertEqual(self.runtime.decision.deadline, self.runtime._minimum_off_until)

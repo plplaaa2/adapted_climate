@@ -98,10 +98,9 @@ class ControllerTests(unittest.TestCase):
         model.set_mode("heat", 1801, False, 1)
         self.assertFalse(model.faults)
 
-    # Restrict early AUTO selection to its recorded override; related: runtime.py, storage.py.
+    # Other faults and invalid sensors retain their recovery guards; related: runtime.py.
     def test_auto_recovery_still_checks_fault_origin_and_sensor(self):
         cases = (
-            (False, {"external_override"}, 22),
             (True, {"external_override", "overheat"}, 22),
             (True, {"external_override"}, None),
         )
@@ -115,6 +114,16 @@ class ControllerTests(unittest.TestCase):
                     model.set_mode("auto", 1, False, 0)
                 self.assertEqual(model.mode, "off")
                 self.assertEqual(model.faults, faults)
+
+    def test_external_override_recovery_for_auto_and_heat(self):
+        for mode in ("auto", "heat"):
+            with self.subTest(mode=mode):
+                model = self.model(22)
+                model.mode = "off"
+                model.faults = {"external_override"}
+                model.set_mode(mode, 1, False, 0)
+                self.assertFalse(model.faults)
+                self.assertEqual(model.decide(1, False, 0).state, "WAIT_MIN_OFF")
 
     def test_target_change_preserves_mode_and_minimum_time(self):
         model = self.model(23)

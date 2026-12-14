@@ -126,16 +126,15 @@ class ThermostatController:
             raise ValueError("Target temperature must be between 18 and 30°C")
         self.target = round(float(value), 1)
 
-    # Recover AUTO while the actuator still observes its OFF deadline; related: runtime.py, storage.py.
+    # Clear external override independently of restart cooldown; related: runtime.py, storage.py.
     def set_mode(self, mode: str, now: float, heater: bool | None, changed_at: float) -> None:
         """Clear an eligible fault when the user selects HEAT or AUTO."""
         if mode not in ("off", "heat", "auto"):
             raise ValueError("Only OFF, HEAT and AUTO are supported")
         if mode in ("heat", "auto") and self.faults:
-            resume_auto = (mode == "auto" and self.auto_external_override
-                           and self.faults == {"external_override"})
+            resume_external = self.faults == {"external_override"}
             if (not self.sensor_ready(now) or heater is not False
-                    or (not resume_auto and now - changed_at < self.settings.minimum_off_time)
+                    or (not resume_external and now - changed_at < self.settings.minimum_off_time)
                     or ("overheat" in self.faults and self.temperature > OVERHEAT_RESET)):
                 raise ValueError("Wait for valid temperature, confirmed OFF and the minimum OFF time")
             self.faults.clear()
