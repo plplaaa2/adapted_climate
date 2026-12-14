@@ -1741,6 +1741,7 @@ class HeatingRuntime:
             # Related: actuator.py, controller.py, tests/components/adaptive_floor_heating/test_runtime.py.
             protective_stop = not decision.heating and (
                 decision.state in ("FAULT", "MAXIMUM_RUNTIME_LIMIT") or self._runtime_limit_stop_pending
+                or startup_forced_off
             )
             if not target_buffered or protective_stop:
                 self.actuator.request(decision.heating, predictive_start=decision.state == "PREDICTIVE_ON")
