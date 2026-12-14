@@ -489,6 +489,89 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         for entity in entities:
             await entity.async_will_remove_from_hass()
 
+    async def test_climate_maximum_runtime_preempts_response_stability(self):
+        self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
+        self.entry.data["heater"] = "climate.boiler"
+        self.entry.options.update(climate_low=18, climate_high=30)
+        self.write("sensor.room", "18")
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        commands = []
+        async def send(domain, action, data, blocking):
+            commands.append(data["temperature"])
+        self.hass.services.async_call = send
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = .10
+        self.runtime.set_mode("heat")
+        await self.settle()
+        self.runtime.actuator.observed = True
+        self.runtime._maximum_on_deadline = self.hass.loop.time() - 1
+        self.runtime.controller.faults.add("overheat")
+        self.runtime.evaluate()
+        await self.settle()
+        self.assertEqual(commands, [30, 18])
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        await self.runtime.actuator._task
+
+    async def test_climate_overheat_stop_waits_for_response_stability(self):
+        self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
+        self.entry.data["heater"] = "climate.boiler"
+        self.entry.options.update(climate_low=18, climate_high=30)
+        self.write("sensor.room", "18")
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        commands = []
+        async def send(domain, action, data, blocking):
+            commands.append(data["temperature"])
+        self.hass.services.async_call = send
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = .08
+        self.runtime.set_mode("heat")
+        await self.settle()
+        self.write("climate.boiler", "heat", {"temperature": 30, "hvac_action": "heating"})
+        task = self.runtime.actuator._task
+        self.runtime.controller.faults.add("overheat")
+        self.runtime.evaluate()
+        await self.settle()
+        self.assertEqual(commands, [30])
+        await task
+        await self.settle()
+        self.assertEqual(commands, [30, 18])
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        await self.runtime.actuator._task
+
+    async def test_climate_buffer_holds_raw_state_and_explicit_off_preempts(self):
+        self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
+        self.entry.data["heater"] = "climate.boiler"
+        self.entry.options.update(climate_low=18, climate_high=30)
+        self.write("sensor.room", "18")
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        commands = []
+        async def send(domain, action, data, blocking):
+            commands.append(data["temperature"])
+        self.hass.services.async_call = send
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = .10
+        self.runtime.set_mode("heat")
+        await self.settle()
+        self.assertEqual(commands, [30])
+        self.write("climate.boiler", "heat", {"temperature": 30, "hvac_action": "heating"})
+        self.assertIs(self.runtime.actuator.observed, False)
+        self.runtime.set_target(19.0)
+        self.runtime.evaluate()
+        await self.settle()
+        self.assertEqual(commands, [30])
+        self.runtime.set_mode("off")
+        await self.settle()
+        self.assertEqual(commands, [30, 18])
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        await self.runtime.actuator._task
+        self.assertFalse(self.runtime.controller.faults)
+
     # Confirm both Climate commands after their echoes; related: runtime.py, actuator.py.
     async def test_climate_echoes_do_not_confirm_commands_or_start_learning_early(self):
         self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
@@ -504,7 +587,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.assertEqual(self.runtime.actuator._confirmation_delay, 1)
+        self.assertEqual(self.runtime.actuator._stability_seconds, 3)
         self.runtime.actuator._confirmation_delay = 0.05
+        self.runtime.actuator._stability_seconds = 0.03
         self.runtime.set_mode("auto")
         await self.settle()
         self.assertEqual(commands[-1], ("climate", "set_temperature", {
@@ -519,10 +604,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.runtime._confirmed_on_since)
         self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
         self.write("climate.boiler", "heat", {"temperature": 30, "hvac_action": "heating"})
-        self.assertTrue(self.runtime.actuator.observed)
+        stable_started = self.hass.loop.time()
+        self.assertFalse(self.runtime.actuator.observed)
         self.assertFalse(self.runtime.observation.heater_state)
         self.assertEqual(len(commands), 1)
         await self.runtime.actuator._task
+        self.assertLessEqual(self.runtime.actuator.changed_at, stable_started)
         self.assertTrue(self.runtime.observation.heater_state)
         self.assertEqual(self.runtime._confirmed_on_since, self.runtime.actuator.changed_at)
         self.assertEqual(self.runtime.controller.mode, "auto")
@@ -539,7 +626,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.write("climate.boiler", "heat", {"temperature": 30, "hvac_action": "heating"})
         self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
         await self.settle()
-        self.assertFalse(self.runtime.actuator.observed)
+        self.assertTrue(self.runtime.actuator.observed)
         self.assertTrue(self.runtime.observation.heater_state)
         self.assertEqual(len(commands), 2)
         await self.runtime.actuator._task
@@ -588,6 +675,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         self.runtime.set_mode("heat")
         await self.settle()
         self.assertEqual(targets, [30])
@@ -625,6 +713,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         self.runtime.set_mode("auto")
         await self.settle()
         self.write("sensor.room", "25")
@@ -637,6 +726,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         await self.settle()
         self.assertEqual(self.runtime.controller.mode, "auto")
         self.assertEqual(targets, [30, 18, 30])
@@ -652,6 +742,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         self.write("sensor.room", "17")
         self.runtime.set_mode("auto")
         await self.settle()
@@ -893,6 +984,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.curve_store = SimpleNamespace(
             max_peak_wait_minutes=360,
             model=SimpleNamespace(max_peak_wait_minutes=360),
+            sunrise_runtime_model=SimpleNamespace(max_peak_wait_minutes=360),
         )
         self.runtime.set_peak_observation_hours(8)
         self.assertEqual(self.runtime.controller.settings.peak_observation_hours, 8)
@@ -900,6 +992,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.curve_tracker.max_peak_wait_seconds, 8 * 3600)
         self.assertEqual(self.runtime.curve_store.max_peak_wait_minutes, 480)
         self.assertEqual(self.runtime.curve_store.model.max_peak_wait_minutes, 480)
+        self.assertEqual(self.runtime.curve_store.sunrise_runtime_model.max_peak_wait_minutes, 480)
+        self.runtime.set_peak_observation_hours(2)
+        self.assertEqual(self.runtime.curve_store.model.max_peak_wait_minutes, 120)
+        self.assertEqual(self.runtime.curve_store.sunrise_runtime_model.max_peak_wait_minutes, 120)
         with self.assertRaises(ValueError):
             self.runtime.set_peak_observation_hours(13)
 
@@ -1419,6 +1515,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         self.runtime.set_mode("auto")
         self.write("climate.boiler", "unavailable")
         self.write("climate.boiler", "heat", {"temperature": 18})
@@ -1469,6 +1566,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         self.runtime.set_mode("auto")
         self.write("climate.boiler", "unavailable")
         self.write("climate.boiler", "heat", {"temperature": 18})
@@ -1482,6 +1580,85 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.evaluate()
         self.assertEqual(self.runtime.controller.mode, "off")
         self.assertIn("external_override", self.runtime.controller.faults)
+
+    async def test_climate_target_buffer_blocks_other_evaluations_but_not_off(self):
+        self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
+        self.entry.data["heater"] = "climate.boiler"
+        self.entry.options.update(climate_low=18, climate_high=30)
+        self.write("sensor.room", "22")
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        self.runtime.set_mode("heat")
+        with patch.object(self.runtime.actuator, "request") as request:
+            self.runtime.set_target(24.1)
+            self.runtime.evaluate()
+            request.assert_not_called()
+            self.runtime._climate_target_timer.cancel()
+            self.runtime._climate_target_ready()
+            self.assertTrue(request.called)
+            request.reset_mock()
+            self.runtime.set_target(23.2)
+            self.runtime.set_mode("off")
+            request.assert_called_with(False, retry=True)
+            self.assertIsNone(self.runtime._climate_target_timer)
+
+    async def test_climate_target_changes_restart_buffer_and_keep_latest_target(self):
+        self.runtime.climate_targets = (18, 30)
+        with patch.object(self.runtime, "evaluate") as evaluate:
+            self.runtime.set_target(23.2)
+            first = self.runtime._climate_target_timer
+            self.runtime.set_target(24.1)
+            self.assertTrue(first.cancelled())
+            self.runtime.set_target(21.3)
+            self.runtime.set_target(22.7)
+            self.assertEqual(self.runtime.controller.target, 22.7)
+            self.assertIsNotNone(self.runtime._climate_target_timer)
+            self.runtime._climate_target_timer.cancel()
+            self.runtime._climate_target_ready()
+            self.assertIsNone(self.runtime._climate_target_timer)
+            self.assertEqual(evaluate.call_count, 5)
+
+    async def test_target_change_discards_only_pending_target_plan(self):
+        pending = {"runtime_off_plan": {"planned_minutes": 20},
+                   "runtime_off_started_at": 100.0, "runtime_off_planned_at": 200.0,
+                   "confirmed_on_since": 100.0, "maximum_on_deadline": 300.0}
+        self.runtime._pending_operating_state = pending
+        with patch.object(self.runtime, "evaluate"):
+            self.runtime.set_target(self.runtime.controller.target)
+            self.assertIn("runtime_off_planned_at", pending)
+            self.runtime.set_target(24.0 if self.runtime.controller.target != 24.0 else 23.0)
+        self.assertNotIn("runtime_off_planned_at", pending)
+        self.assertNotIn("runtime_off_plan", pending)
+        self.assertEqual(pending["confirmed_on_since"], 100.0)
+        self.assertEqual(pending["maximum_on_deadline"], 300.0)
+
+    async def test_target_change_keeps_off_forecast_for_new_target(self):
+        self.runtime.actuator.observed = False
+        self.runtime.observation.off_at = 10.0
+        self.runtime.observation._off_temperature = 20.0
+        self.runtime.controller.temperature = 20.0
+        self.runtime._off_predictions = {"curve": 22.0}
+        self.runtime._off_peak_deadlines = {"curve": 100.0}
+        with patch.object(self.runtime, "evaluate"):
+            self.runtime.set_target(21.0)
+            self.assertIsNotNone(self.runtime._wait_after_off(50.0, "curve"))
+            self.runtime.set_target(24.0)
+            self.assertIsNone(self.runtime._wait_after_off(50.0, "curve"))
+        self.assertEqual(self.runtime._off_peak_deadlines, {"curve": 100.0})
+
+    async def test_rejected_mode_change_preserves_learning_and_plans(self):
+        self.runtime._off_predictions = {"curve": 22.0}
+        self.runtime._runtime_off_planned_at = 123.0
+        self.runtime.runtime_off_plan = {"planned_minutes": 30}
+        with patch.object(self.runtime.controller, "set_mode", side_effect=ValueError("rejected")):
+            with patch.object(self.runtime.curve_tracker, "invalidate") as invalidate:
+                with self.assertRaisesRegex(ValueError, "rejected"):
+                    self.runtime.set_mode("heat")
+                invalidate.assert_not_called()
+        self.assertEqual(self.runtime._off_predictions, {"curve": 22.0})
+        self.assertEqual(self.runtime._runtime_off_planned_at, 123.0)
+        self.assertEqual(self.runtime.runtime_off_plan, {"planned_minutes": 30})
 
     async def test_external_switch_change_latches_off(self):
         await self.start_heating()
@@ -1512,12 +1689,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertIs(self.runtime.actuator.observed, False)
         self.write("sensor.room", "18")
-        with self.assertRaisesRegex(ValueError, "minimum OFF time"):
-            self.runtime.set_mode("heat")
-
-        self.runtime.set_mode("auto")
+        self.runtime.set_mode("heat")
         await self.settle()
-        self.assertEqual(self.runtime.controller.mode, "auto")
+        self.assertEqual(self.runtime.controller.mode, "heat")
         self.assertFalse(self.runtime.controller.faults)
         self.assertEqual(self.runtime.decision.state, "WAIT_MIN_OFF")
         self.assertEqual(self.runtime.decision.deadline, self.runtime._minimum_off_until)
@@ -2155,13 +2329,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         off_at = self.runtime.last_off_prediction["off_at"]
         self.runtime._off_predictions = {"curve": 21.3}
         self.runtime._off_peak_deadlines = {"curve": self.hass.loop.time() + 600}
+        original_deadlines = dict(self.runtime._off_peak_deadlines)
         self.runtime.set_target(19.5)
         self.assertIs(self.runtime.curve_tracker.cycle, cycle)
         self.assertIsNone(cycle.invalid_reason)
         self.assertIsNone(cycle.hold_exclusion)
         self.assertEqual(cycle.hold_settings["target_temperature"], 20)
         self.assertEqual(self.runtime.observation.off_at, observed_off_at)
-        self.assertEqual(self.runtime._off_peak_deadlines, {})
+        self.assertEqual(self.runtime._off_peak_deadlines, original_deadlines)
         for elapsed, temperature in ((610, 21.0), (620, 20.8), (630, 20.7)):
             with patch("custom_components.adaptive_floor_heating.runtime.time.time", return_value=off_at + elapsed), \
                  patch.object(self.hass.loop, "time", return_value=observed_off_at + elapsed):
@@ -2679,6 +2854,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         from custom_components.adaptive_floor_heating.controller import Decision
 
         await self.runtime.async_start()
+        self.runtime.actuator._timeout = 0.5
         self.confirm_commands = False
         with patch.object(self.runtime, "_safe_model_prediction", return_value=Decision(True, "PREDICTIVE_ON")):
             self.runtime.set_mode("auto")

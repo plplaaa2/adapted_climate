@@ -1,5 +1,17 @@
 # 변경 내역
 
+## 미배포
+
+### 버그 수정
+
+- **Climate 목표온도를 빠르게 변경할 때 제어 명령과 응답을 안정화합니다.** 목표온도는 즉시 표시하고, 3초 동안 추가 변경이 없으면 최신 목표로 다시 판단합니다. 명령 응답도 3초 동안 안정적으로 유지된 뒤 확정하며, 명시적인 OFF 요청과 최대 가동시간 보호는 계속 우선합니다. [#55](https://github.com/plplaaa2/adapted_climate/issues/55)
+- **Climate 난방기의 재시작 전 OFF 시각을 복원합니다.** 재시작 전후 OFF가 확인되면 실제 정지 시각과 기존 최소 OFF 대기 마감을 유지합니다. AUTO와 HEAT에서 외부 제어 감지 오류를 해제할 때는 온도 센서와 OFF 상태를 확인하며, 난방 재가동에는 기존 최소 OFF 대기를 적용합니다. [#55](https://github.com/plplaaa2/adapted_climate/issues/55)
+- **재시작 후 난방기 복원을 기다리는 동안 종료 계획과 최대 가동시간을 함께 확인합니다.** 목표온도가 바뀌면 이전 종료 계획은 다시 계산하고, 최초 ON 시각과 최대 가동시간 제한은 유지합니다. [#56](https://github.com/plplaaa2/adapted_climate/issues/56)
+- **목표온도를 직접 바꾸거나 프리셋으로 바꿀 때 잔열 대기를 일관되게 판단합니다.** 유효한 잔열 예측과 최고점 대기 시각을 유지하고 변경된 목표를 기준으로 대기 필요성을 다시 평가합니다. [#57](https://github.com/plplaaa2/adapted_climate/issues/57)
+- **허용되지 않은 모드 전환이 학습 상태와 예측 계획을 지우지 않도록 수정합니다.** 모드 전환이 성공한 경우에만 필요한 상태를 초기화합니다. [#58](https://github.com/plplaaa2/adapted_climate/issues/58)
+- **최고점 관측시간을 변경하면 일반 모델과 일출 절약 모델에 함께 적용합니다.** 진행 중인 관측은 유지합니다. [#59](https://github.com/plplaaa2/adapted_climate/issues/59)
+- **실내온도가 목표온도 이상일 때 예측 난방이 시작되지 않도록 수정합니다.** [#52](https://github.com/plplaaa2/adapted_climate/issues/52)
+
 ## 1.2.4
 
 - **최고점이나 냉각 커브를 사용할 수 없어도 예측 ON을 판단합니다.** 커브를 사용할 수 있으면 기존 예측을 우선하며, 사용할 수 없으면 최근 실내온도 변화율과 학습된 난방 반응 지연을 사용합니다. [#39](https://github.com/plplaaa2/adapted_climate/issues/39)

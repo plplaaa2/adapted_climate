@@ -76,6 +76,7 @@ class HeatingRuntime:
         # Extended after each confirmed ON→OFF edge: configured minimum is a
         # floor, while a long floor-heating run gets twice its runtime to coast.
         self._minimum_off_until: float | None = None
+        self._restored_climate_off_at: float | None = None
         self._reload_off_until = 0.0
         # Follow the selected indoor sensor after the safe reload; related: __init__.py, config_flow.py.
         self.sensor = entry.options.get(CONF_TEMPERATURE_SENSOR, entry.data[CONF_TEMPERATURE_SENSOR])
@@ -159,12 +160,15 @@ class HeatingRuntime:
             confirmed=self._climate_confirmed if self.climate_targets is not None else None,
             confirmation_delay=settings.climate_command_wait if self.climate_targets is not None else 0,
             command_confirmed=self._climate_command_confirmed if self.climate_targets is not None else None,
+            stability_state=self._climate_raw_state if self.climate_targets is not None else None,
+            stability_seconds=3 if self.climate_targets is not None else 0,
         )
         self.decision = Decision(False, "STARTUP")
         self.started = False
         self._closed = False
         self._timer = None
         self._queued = None
+        self._climate_target_timer = None
         self._start_lock = asyncio.Lock()
         self._learning_reset_lock = asyncio.Lock()
         self._learning_reset_pending = False
@@ -536,7 +540,7 @@ class HeatingRuntime:
         saved_observed = state.get("actuator_observed")
         changed_wall = state.get("actuator_changed_at")
         valid_changed = (
-            changed_wall is not None
+            isinstance(changed_wall, (int, float)) and not isinstance(changed_wall, bool)
             and wall_now - MAX_PERSISTED_TIMER_PAST <= changed_wall <= wall_now + MAX_CLOCK_SKEW_SECONDS
         )
         # A run kept ON by the previous runtime may report OFF until its switch is restored.
@@ -550,6 +554,11 @@ class HeatingRuntime:
                 self._pending_reset_off_wait = reset_off_wait
                 return False
             if not reset_off_wait and saved_observed is False and valid_changed:
+                # Restore a confirmed Climate OFF edge, not the entity's last_changed timestamp.
+                # Related: actuator.py, controller.py, storage.py.
+                if self.climate_targets is not None:
+                    self.actuator.changed_at = min(now, now + (changed_wall - wall_now))
+                    self._restored_climate_off_at = self.actuator.changed_at
                 configured_end = changed_wall + self.controller.settings.minimum_off_time
                 if wall_now < configured_end <= wall_now + MAX_PERSISTED_TIMER_FUTURE:
                     mono_deadline = now + (configured_end - wall_now)
@@ -691,12 +700,18 @@ class HeatingRuntime:
         """Check the reported setpoint in HA's configured unit; related: actuator.py."""
         return self._reported_climate_request(self.hass.states.get(self.heater)) is heating
 
+    # Separate unconfirmed Climate reports from control and learning; related: actuator.py.
+    def _climate_raw_state(self) -> tuple[bool | None, bool | None]:
+        state = self.hass.states.get(self.heater)
+        return self._reported_climate_request(state), self._heater_state(state)
+
     def _climate_command_confirmed(self, heating: bool) -> None:
         """Release the latest physical state to learning. Related: actuator.py, curve_learning.py."""
         state = self.hass.states.get(self.heater)
         self._state_event({
             "entity_id": self.heater, "new_state": state,
             "climate_confirmed": True, "confirmed_request": heating,
+            "confirmed_since": self.actuator._stable_since,
         })
 
     @staticmethod
@@ -716,6 +731,12 @@ class HeatingRuntime:
         state = data.get("new_state")
         now = self.hass.loop.time()
         if entity_id in self._heater_states:
+            if (self.climate_targets is not None and self.actuator.pending is not None
+                    and not data.get("climate_confirmed")):
+                raw = (self._reported_climate_request(state), self._heater_state(state))
+                self.actuator.observe_raw(raw)
+                if raw[1] is not None:
+                    return
             was_pending = self.actuator.busy
             previous = self.actuator.observed
             on_started_at = self._confirmed_on_since
@@ -757,6 +778,13 @@ class HeatingRuntime:
                 if previous_member is None:
                     self.controller.faults.discard("actuation_fault")
             external = self.actuator.observe(aggregate)
+            if (climate_confirmed and aggregate is not previous
+                    and data.get("confirmed_since") is not None):
+                self.actuator.changed_at = data["confirmed_since"]
+            if (aggregate is False and previous is None and self._restored_climate_off_at is not None):
+                self.actuator.changed_at = self._restored_climate_off_at
+            elif aggregate is True:
+                self._restored_climate_off_at = None
             if (self._pending_operating_state is not None and aggregate is not None
                     and (first_heater_ready or (self._startup_held_on and aggregate is True))):
                 resumed_on = self._restore_operating_state(
@@ -769,9 +797,11 @@ class HeatingRuntime:
             if aggregate is False:
                 self._startup_resumed_on = False
             if aggregate is not previous and not (len(self.heaters) > 1 and aggregate is None and was_pending):
-                self._queue_operation("heater", time.time(), {"on": aggregate})
+                recorded_at = time.time() - (now - self.actuator.changed_at) if climate_confirmed else time.time()
+                self._queue_operation("heater", recorded_at, {"on": aggregate})
             self._record_confirmed_run(aggregate, self.actuator.changed_at)
-            if (aggregate is False and previous_member is None and now >= self._reload_off_until
+            if (aggregate is False and previous_member is None and self._restored_climate_off_at is None
+                    and now >= self._reload_off_until
                     and (self._minimum_off_until is None or now >= self._minimum_off_until)):
                 # A restored OFF state after HA reconnect starts with no cooldown.
                 # Related: controller.py, tests/components/adaptive_floor_heating/test_runtime.py.
@@ -828,21 +858,23 @@ class HeatingRuntime:
                 startup_forced_off = previous is True and self._startup_forced_off and not external
                 self._startup_forced_off = False
             if aggregate is False and previous is True and on_started_at is not None:
+                self._restored_climate_off_at = None
                 if startup_forced_off:
                     # A startup-forced OFF (missing sensor / aborted hold) must not arm a new cooldown;
                     # preserve any restored _minimum_off_until while clearing the fresh changed_at floor.
                     self.actuator.changed_at = now - self.controller.settings.minimum_off_time
                 else:
-                    run_seconds = max(0.0, now - on_started_at)
+                    run_seconds = max(0.0, physical_changed_at - on_started_at)
                     off_seconds = max(self.controller.settings.minimum_off_time, 2 * run_seconds)
                     # Wait for the learned response from the ON edge. Related: controller.py, curve_learning.py.
                     stop = self._predictive_stop
                     if not external and requested is False and stop and stop.sunrise_response_minutes is not None:
                         off_seconds = max(off_seconds, stop.sunrise_response_minutes * 60 - run_seconds)
-                    self._minimum_off_until = now + off_seconds
+                    self._minimum_off_until = physical_changed_at + off_seconds
             elif aggregate is False and previous is True and startup_forced_off:
                 self.actuator.changed_at = now - self.controller.settings.minimum_off_time
             elif aggregate is True and previous is not True and not first_heater_ready:
+                self._restored_climate_off_at = None
                 self._minimum_off_until = None
                 self.heating_prediction_info = {"model": None}
             # Keep safety observations live while deferring Climate learning. Related: actuator.py.
@@ -876,7 +908,7 @@ class HeatingRuntime:
                     if (aggregate is False and previous_learning is True and not external
                             and not startup_forced_off and not self._learning_reset_pending):
                         try:
-                            self._off_predictions = self._predict_both_off(now, live_forecast=live_forecast)
+                            self._off_predictions = self._predict_both_off(learning_now, live_forecast=live_forecast)
                         except Exception as err:
                             self._off_predictions = {}
                             self._off_prediction_confidences = {}
@@ -1486,10 +1518,21 @@ class HeatingRuntime:
             return
         now = self.hass.loop.time()
         self._refresh_startup_heaters(now)
+        # Honor the earliest persisted safety cutoff while the heater reconnects; related: storage.py.
+        pending_state = self._pending_operating_state or {}
+        pending_cutoffs = [pending_state.get("runtime_off_planned_at"), pending_state.get("maximum_on_deadline")]
+        pending_on = pending_state.get("confirmed_on_since")
+        if isinstance(pending_on, (int, float)) and not isinstance(pending_on, bool):
+            pending_cutoffs.append(pending_on + 60 * self.controller.settings.initial_maximum_on_minutes)
+        valid_pending_cutoffs = [cutoff for cutoff in pending_cutoffs
+                                 if isinstance(cutoff, (int, float)) and not isinstance(cutoff, bool)
+                                 and isfinite(cutoff)] if pending_state.get("held_on") is True else []
+        pending_wait = max(0.0, min(valid_pending_cutoffs) - time.time()) if valid_pending_cutoffs else None
+        pending_due = pending_wait == 0.0
         # Wait for HA startup without changing the heater or fabricating observations.
         # Related: homeassistant.helpers.start, storage.py, test_restart_resume.py.
         if (not self._ha_started and self.controller.mode != "off"
-                and not self.controller.faults and not self.controller.sensor_fault
+                and not self.controller.faults and not self.controller.sensor_fault and not pending_due
                 and not (self.actuator.observed is True and (
                     (self._runtime_off_planned_at is not None and now >= self._runtime_off_planned_at)
                     or (self._maximum_on_deadline is not None and now >= self._maximum_on_deadline)))):
@@ -1497,7 +1540,8 @@ class HeatingRuntime:
             if not self.controller.faults and not self.controller.sensor_fault:
                 if self._timer is not None:
                     self._timer.cancel()
-                self._timer = self.hass.loop.call_later(STARTUP_RETRY_INTERVAL, self.evaluate)
+                delay = min(STARTUP_RETRY_INTERVAL, pending_wait) if pending_wait is not None else STARTUP_RETRY_INTERVAL
+                self._timer = self.hass.loop.call_later(max(0.001, delay), self.evaluate)
                 self._notify()
                 return
         # A known inherited ON may continue while the sensor reconnects, until the
@@ -1520,8 +1564,6 @@ class HeatingRuntime:
                 return
         # Preserve the saved ON plan and learning cycle while a held heater restores.
         # Related: storage.py, curve_learning.py, test_restart_resume.py.
-        pending_cutoff = (self._pending_operating_state or {}).get("runtime_off_planned_at")
-        pending_due = (isinstance(pending_cutoff, (int, float)) and time.time() >= pending_cutoff)
         if (self.in_startup_settle and not pending_due and self._pending_operating_state is not None
                 and self._pending_operating_state.get("held_on") is True
                 and self.actuator.observed is not True
@@ -1532,7 +1574,9 @@ class HeatingRuntime:
                 if self._timer is not None:
                     self._timer.cancel()
                 self._timer = self.hass.loop.call_later(
-                    min(STARTUP_RETRY_INTERVAL, self._startup_settle_until - now), self.evaluate,
+                    max(0.001, min(STARTUP_RETRY_INTERVAL, self._startup_settle_until - now,
+                                   pending_wait if pending_wait is not None else STARTUP_RETRY_INTERVAL)),
+                    self.evaluate,
                 )
                 self._notify()
                 return
@@ -1682,18 +1726,22 @@ class HeatingRuntime:
         if self._recovery_overrides and decision.heating:
             decision = Decision(False, "IDLE")
         maximum_on_deadline = self._maximum_on_deadline
-        if (decision.heating and self.actuator.observed is True
+        if ((decision.heating or (self.climate_targets is not None and self.actuator.busy
+                                  and "overheat" in self.controller.faults))
+                and self.actuator.observed is True
                 and maximum_on_deadline is not None and now >= maximum_on_deadline):
             self._runtime_limit_stop_pending = True
             decision = Decision(False, "MAXIMUM_RUNTIME_LIMIT")
         if decision.state != self.decision.state:
             _LOGGER.info("%s control state: %s", self.heater, decision.state)
         self.decision = decision
+        target_buffered = self.climate_targets is not None and self._climate_target_timer is not None
         if self.controller.mode != "off" and not (
             self.actuator.observed is None and self._startup_heater_waiting(now)
         ):
             # Freeze the exact forecast sent to the actuator; related: actuator.py, curve_storage.py.
-            if (decision.state == "PREDICTIVE_OFF" and self.off_prediction
+            if (not target_buffered and not (self.climate_targets is not None and self.actuator.busy)
+                    and decision.state == "PREDICTIVE_OFF" and self.off_prediction
                     and cycle is not None and self._predictive_stop is None
                     and self.actuator.pending is not False and not self.actuator.off_exhausted):
                 # Classify saving for learning using the cycle's ON edge; related: curve_learning.py, curve_storage.py.
@@ -1716,7 +1764,19 @@ class HeatingRuntime:
                 self._startup_forced_off = True
             elif not decision.heating and self.actuator.pending is not False:
                 self._startup_forced_off = False
-            self.actuator.request(decision.heating, predictive_start=decision.state == "PREDICTIVE_ON")
+            # Delay target-driven Climate commands while preserving protective stops.
+            # Related: actuator.py, controller.py, tests/components/adaptive_floor_heating/test_runtime.py.
+            response_buffered = self.climate_targets is not None and self.actuator.busy
+            fault_stop = decision.state == "FAULT" and (
+                not response_buffered or self.controller.sensor_fault
+                or bool(self.controller.faults - {"overheat"}) or self.actuator.observed is None
+            )
+            protective_stop = not decision.heating and (
+                fault_stop or decision.state == "MAXIMUM_RUNTIME_LIMIT"
+                or self._runtime_limit_stop_pending or startup_forced_off
+            )
+            if (not target_buffered and not response_buffered) or protective_stop:
+                self.actuator.request(decision.heating, predictive_start=decision.state == "PREDICTIVE_ON")
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
@@ -1763,7 +1823,9 @@ class HeatingRuntime:
             )
         if decision.deadline is not None:
             deadlines.append(decision.deadline)
-        if decision.heating and maximum_on_deadline is not None and now < maximum_on_deadline:
+        if ((decision.heating or (self.climate_targets is not None and self.actuator.busy
+                                  and self.actuator.observed is True))
+                and maximum_on_deadline is not None and now < maximum_on_deadline):
             deadlines.append(maximum_on_deadline)
         if (self.controller.mode != "off" and decision.state == "HEATING"
                 and self.actuator.observed is True):
@@ -2952,11 +3014,31 @@ class HeatingRuntime:
         await self.store.save_reset_state({**self.snapshot(), "learning_reset_pending": False})
         self._learning_reset_pending = False
 
+    # Debounce Climate target changes without buffering automatic evaluations; related: actuator.py.
+    def _buffer_climate_target(self) -> None:
+        if self.climate_targets is None:
+            return
+        if self._climate_target_timer is not None:
+            self._climate_target_timer.cancel()
+        self._climate_target_timer = self.hass.loop.call_later(3.0, self._climate_target_ready)
+
+    def _climate_target_ready(self) -> None:
+        self._climate_target_timer = None
+        self.evaluate()
+
     # Replan using the original confirmed ON observation; related: curve_learning.py, history.py.
+    def _clear_pending_runtime_off_schedule(self) -> None:
+        """Discard a stale restored target plan; related: storage.py, test_restart_resume.py."""
+        if self._pending_operating_state is not None:
+            for key in ("runtime_off_plan", "runtime_off_started_at", "runtime_off_planned_at"):
+                self._pending_operating_state.pop(key, None)
+
     def set_target(self, value: float) -> None:
         previous = self.controller.target
         self.controller.set_target(value)
         if self.controller.target != previous:
+            self._buffer_climate_target()
+            self._clear_pending_runtime_off_schedule()
             # A changed threshold invalidates the measured hold; related: curve_learning.py.
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate_hold("MANUAL_TARGET_CHANGE")
@@ -2965,26 +3047,32 @@ class HeatingRuntime:
                     self.curve_tracker.invalidate("MANUAL_TARGET_CHANGE")
                     self.observation.invalidate_cycle(self.actuator.observed)
                 self._off_predictions = {}
-            self._off_peak_deadlines.clear()
             self._clear_runtime_off_schedule()
         self.evaluate()
 
+    # Preserve learning and plans when a mode request fails; related: controller.py, curve_learning.py.
     def set_mode(self, mode: str) -> None:
         if self.controller.stopping:
             raise ValueError("The integration is stopping; retry after reload")
         previous_mode = self.controller.mode
+        self._read_current_temperature(self.hass.loop.time())
+        confirmed_heater = self.actuator.observed
+        if self.climate_targets is not None and self.actuator.busy and self.controller.faults:
+            confirmed_heater = None
+        self.controller.set_mode(mode, self.hass.loop.time(), confirmed_heater, self.actuator.changed_at)
         if mode != previous_mode:
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate("MANUAL_MODE_CHANGE")
             self._off_predictions = {}
             self._clear_runtime_off_schedule()
-        self._read_current_temperature(self.hass.loop.time())
-        self.controller.set_mode(mode, self.hass.loop.time(), self.actuator.observed, self.actuator.changed_at)
         if mode != previous_mode:
             self._recovery_overrides.clear()
         if self._startup_sensor_ready and self._startup_heater_ready:
             self._startup_settle_until = None
         if mode == "off":
+            if self._climate_target_timer is not None:
+                self._climate_target_timer.cancel()
+                self._climate_target_timer = None
             self._startup_resumed_on = False
             self._startup_forced_off = False
             self._off_transition_pending = (
@@ -3027,6 +3115,8 @@ class HeatingRuntime:
             else self.controller.settings.away_temperature
         )
         if self.controller.target != previous_target:
+            self._buffer_climate_target()
+            self._clear_pending_runtime_off_schedule()
             # Recalculate the reservation for the new preset target; related: _runtime_cutoff_decision.
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate_hold("MANUAL_TARGET_CHANGE")
@@ -3064,6 +3154,7 @@ class HeatingRuntime:
         if self.curve_store is not None:
             self.curve_store.max_peak_wait_minutes = hours * 60
             self.curve_store.model.max_peak_wait_minutes = hours * 60
+            self.curve_store.sunrise_runtime_model.max_peak_wait_minutes = hours * 60
         self.evaluate()
         self._notify()
 
@@ -3161,10 +3252,11 @@ class HeatingRuntime:
     async def _close(self) -> None:
         self._closed = True
         self.started = False
-        for handle in (self._timer, self._queued):
+        for handle in (self._timer, self._queued, self._climate_target_timer):
             if handle is not None:
                 handle.cancel()
         self._timer = self._queued = None
+        self._climate_target_timer = None
         for unsub in self._unsubs:
             unsub()
         self._unsubs.clear()

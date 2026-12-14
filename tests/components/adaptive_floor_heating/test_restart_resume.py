@@ -239,6 +239,40 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runtime.actuator.observed)
         self.assertNotEqual(runtime.decision.state, "HEATING")
 
+    async def test_climate_off_time_restored_only_for_confirmed_saved_off(self):
+        runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800))
+        runtime.climate_targets = (18, 30)
+        state = {"actuator_observed": False, "actuator_changed_at": 9500.0,
+                 "minimum_off_until": 11000.0}
+        runtime._restore_operating_state(state, 1000.0, 10000.0, False, reset_off_wait=False)
+        self.assertEqual(runtime.actuator.changed_at, 500.0)
+        self.assertEqual(runtime._minimum_off_until, 2300.0)
+        runtime._restored_climate_off_at = None
+        runtime.actuator.changed_at = 1000.0
+        state["actuator_observed"] = True
+        runtime._restore_operating_state(state, 1000.0, 10000.0, False, reset_off_wait=False)
+        self.assertEqual(runtime.actuator.changed_at, 1000.0)
+        state.update(actuator_observed=False, actuator_changed_at="invalid")
+        runtime._restore_operating_state(state, 1000.0, 10000.0, False, reset_off_wait=False)
+        self.assertEqual(runtime.actuator.changed_at, 1000.0)
+
+    async def test_expired_maximum_stops_while_held_switch_is_not_restored(self):
+        wall_now = time.time()
+        self.write("switch.heater", "off", sample=False)
+        self.hass.saved["adaptive_floor_heating.room2.runtime"] = {
+            "schema_version": 1, "mode": "auto", "target": 23.0, "faults": [], "preset": "home",
+            "operating_state": {
+                "actuator_observed": True, "actuator_changed_at": wall_now - 600,
+                "confirmed_on_since": wall_now - 600, "maximum_on_deadline": wall_now - 5,
+                "runtime_off_planned_at": wall_now + 300, "held_on": True,
+            },
+        }
+        runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800, sensor_timeout=900))
+        await runtime.async_start()
+        await self.settle()
+        self.assertEqual([(domain, action) for domain, action, _ in self.calls], [("switch", "turn_off")])
+        self.assertNotEqual(runtime.decision.state, "HEATING")
+
     def write(self, entity_id: str, value: str, attributes: dict | None = None, *, sample: bool = True):
         previous = self.states.get(entity_id)
         if attributes is None:
@@ -471,6 +505,7 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.write("climate.boiler", "heat", {"temperature": 18.0, "hvac_action": "idle"}, sample=False)
         runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=0))
         runtime.actuator._confirmation_delay = 0
+        runtime.actuator._stability_seconds = 0
         await runtime.async_start()
         await self.settle()
 
