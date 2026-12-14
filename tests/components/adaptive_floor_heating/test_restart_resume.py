@@ -239,6 +239,23 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runtime.actuator.observed)
         self.assertNotEqual(runtime.decision.state, "HEATING")
 
+    async def test_climate_off_time_restored_only_for_confirmed_saved_off(self):
+        runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800))
+        runtime.climate_targets = (18, 30)
+        state = {"actuator_observed": False, "actuator_changed_at": 9500.0,
+                 "minimum_off_until": 11000.0}
+        runtime._restore_operating_state(state, 1000.0, 10000.0, False, reset_off_wait=False)
+        self.assertEqual(runtime.actuator.changed_at, 500.0)
+        self.assertEqual(runtime._minimum_off_until, 2300.0)
+        runtime._restored_climate_off_at = False
+        runtime.actuator.changed_at = 1000.0
+        state["actuator_observed"] = True
+        runtime._restore_operating_state(state, 1000.0, 10000.0, False, reset_off_wait=False)
+        self.assertEqual(runtime.actuator.changed_at, 1000.0)
+        state.update(actuator_observed=False, actuator_changed_at="invalid")
+        runtime._restore_operating_state(state, 1000.0, 10000.0, False, reset_off_wait=False)
+        self.assertEqual(runtime.actuator.changed_at, 1000.0)
+
     async def test_expired_maximum_stops_while_held_switch_is_not_restored(self):
         wall_now = time.time()
         self.write("switch.heater", "off", sample=False)
