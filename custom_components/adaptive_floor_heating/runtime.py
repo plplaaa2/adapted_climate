@@ -496,8 +496,7 @@ class HeatingRuntime:
         if self.climate_targets is not None and observed is not None and not resumed_on:
             self.actuator.request(False, retry=True)
         if self._pending_tracker_restore is not None:
-            if (self._ha_started and self._startup_sensor_ready and self._startup_heater_ready
-                    and self._pending_operating_state is None):
+            if self._tracker_restore_ready():
                 self._resolve_pending_tracker_restore(wall_now, observed, self.controller.temperature)
         else:
             initial_temperature = self.controller.temperature if self._startup_sensor_ready else None
@@ -613,6 +612,13 @@ class HeatingRuntime:
             if self.controller.mode != "off":
                 self.actuator.request(False, retry=True)
         return resumed_on
+
+    # Share normal restore readiness without changing forced restart-gap closure.
+    # Related: curve_learning.py, storage.py, test_restart_resume.py.
+    def _tracker_restore_ready(self) -> bool:
+        return (self._pending_tracker_restore is not None and self._ha_started
+                and self._startup_sensor_ready and self._startup_heater_ready
+                and self._pending_operating_state is None)
 
     def _resolve_pending_tracker_restore(
         self, wall_now: float, observed: bool | None, temperature: float | None, *,
@@ -1659,9 +1665,7 @@ class HeatingRuntime:
             task.add_done_callback(self._curve_tasks.discard)
         self._resolve_learning_outage(now, None)
         self._read_current_temperature(now)
-        if (self._ha_started and self._pending_tracker_restore is not None
-                and self._startup_sensor_ready and self._startup_heater_ready
-                and self._pending_operating_state is None):
+        if self._tracker_restore_ready():
             self._resolve_pending_tracker_restore(
                 time.time(), self.actuator.observed, self.controller.temperature,
             )
@@ -2601,9 +2605,7 @@ class HeatingRuntime:
             return
         # Apply the same checked snapshot to control and learning; related: controller.py.
         self.controller.report_temperature(temperature, now)
-        if (self._ha_started and self._pending_tracker_restore is not None
-                and self._startup_sensor_ready and self._startup_heater_ready
-                and self._pending_operating_state is None):
+        if self._tracker_restore_ready():
             self._resolve_pending_tracker_restore(wall_now, self.actuator.observed, temperature)
         optional_retry_only = in_settle and any_missing and was_sensor_ready and now < self._next_learning_sample
         if learn and not optional_retry_only:
