@@ -1006,8 +1006,7 @@ class HeatingRuntime:
                         "MANUAL_STOP" if self.controller.mode == "off" else "UNKNOWN"
                     )
                     # Share the configured stop tolerance with curve_learning.py and curve_storage.py.
-                    stop_tolerance = (self.controller.settings.heat_hot_tolerance
-                                      if self.controller.mode == "heat" else self.controller.settings.hot_tolerance)
+                    stop_tolerance = self.controller.stop_tolerance()
                     self.curve_tracker.switch(
                         aggregate, wall_now, start_reason=start_reason,
                         off_reason=off_reason, mode=self.prediction_mode.upper(),
@@ -1028,7 +1027,7 @@ class HeatingRuntime:
                         off_setpoint=self.controller.target if aggregate is False else None,
                         off_stop_tolerance=stop_tolerance if aggregate is False else None,
                         target_peak_temperature=(predictive_stop.target if predictive_stop
-                                                 else self.controller.target + stop_tolerance),
+                                                 else self.controller.stop_target()),
                         outdoor_temperature=self._optional_temperature(self.outdoor_sensor, now),
                         outdoor_expires_at=wall_now + max(0.0, self._next_sensor_check - now) + BUCKET_SECONDS,
                         hold_settings={
@@ -1425,9 +1424,7 @@ class HeatingRuntime:
 
     # Apply the reduced OFF target during daylight and the scheduled window; related: controller.py.
     def _predictive_off_target(self) -> float:
-        if self._sunrise_active or self._sunrise_daylight:
-            return self.controller.target
-        return self.controller.target + self.controller.settings.hot_tolerance
+        return self.controller.stop_target("auto", sunrise=self._sunrise_active or self._sunrise_daylight)
 
     @property
     def sunrise_saving_active(self) -> bool:
@@ -1671,7 +1668,7 @@ class HeatingRuntime:
         decision = self.controller.decide(
             now, self.actuator.observed, self.actuator.changed_at,
             minimum_off_deadline=self._minimum_off_deadline(),
-            heating_stop_target=self.controller.target if self.controller.mode == "auto"
+            heating_stop_target=self.controller.stop_target("auto", sunrise=True) if self.controller.mode == "auto"
             and self._sunrise_daylight else None,
             startup_settle=self._startup_heater_waiting(now),
             startup_hold=startup_hold,
@@ -2085,7 +2082,7 @@ class HeatingRuntime:
         temperature = self.controller.temperature
         if temperature is None or decision.state in ("FAULT", "OFF", "STARTUP", "STARTUP_HOLD"):
             return decision
-        target = self.controller.target + self.controller.settings.hot_tolerance
+        target = self.controller.stop_target("auto")
         cycle = self.curve_tracker.cycle
         if cycle is not None and cycle.invalid_reason == "EXTERNAL_OVERRIDE":
             return None
@@ -2200,7 +2197,7 @@ class HeatingRuntime:
             if limits["minimum"] is not None:
                 return {**limits, "mode": "sunrise_saving", "source": "sunrise_saving"}
         # Bootstrap only from the regular average, scaled by the lower temperature demand.
-        regular_target = self.controller.target + self.controller.settings.hot_tolerance
+        regular_target = self.controller.stop_target("auto")
         rise = regular_target - start
         ratio = min(1.0, max(0.0, (target - start) / rise)) if rise > 0 else 0.0
         samples = model.runtime_average_samples
@@ -2523,7 +2520,7 @@ class HeatingRuntime:
         baseline, temperature = self.observation.off_temperature, self.controller.temperature
         if baseline is not None and temperature is not None and temperature < baseline - 0.5:
             return None
-        target = self.controller.target + self.controller.settings.hot_tolerance
+        target = self.controller.stop_target("auto")
         if deadline is not None and peak is not None and now < deadline and peak >= target:
             return Decision(False, "PREDICTIVE_WAIT", deadline)
         return None
@@ -2626,7 +2623,7 @@ class HeatingRuntime:
             return decision
 
         # Aim residual cutoff/wait at the AUTO upper threshold; related: controller.py.
-        residual_target = self.controller.target + self.controller.settings.hot_tolerance
+        residual_target = self.controller.stop_target("auto")
         # A pending delayed response takes priority over predictive ON; related: off_response.py.
         if self.actuator.observed is False and decision.state in ("IDLE", "HEATING"):
             learned_wait = self._wait_after_off(now, "existing")
