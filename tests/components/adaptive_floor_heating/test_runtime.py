@@ -489,6 +489,23 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         for entity in entities:
             await entity.async_will_remove_from_hass()
 
+    async def test_off_deadline_combines_existing_waits_and_run_duration(self):
+        self.runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800))
+        self.runtime.actuator.changed_at = 1000.0
+        for explicit, reload_wait in ((None, 0.0), (2500.0, 0.0), (4000.0, 3500.0), (2000.0, 5000.0)):
+            with self.subTest(explicit=explicit, reload_wait=reload_wait):
+                self.runtime._minimum_off_until = explicit
+                self.runtime._reload_off_until = reload_wait
+                self.assertEqual(self.runtime._minimum_off_deadline(),
+                                 max(2800.0, explicit or 2800.0, reload_wait))
+        self.assertEqual(self.runtime._minimum_off_duration(300), 1800)
+        self.assertEqual(self.runtime._minimum_off_duration(1200), 2400)
+        self.runtime._minimum_off_until = 4000.0
+        self.runtime._set_minimum_off_deadline(3000.0, extend=True)
+        self.assertEqual(self.runtime._minimum_off_until, 4000.0)
+        self.runtime._set_minimum_off_deadline(3000.0)
+        self.assertEqual(self.runtime._minimum_off_until, 3000.0)
+
     async def test_climate_maximum_runtime_preempts_response_stability(self):
         self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
         self.entry.data["heater"] = "climate.boiler"

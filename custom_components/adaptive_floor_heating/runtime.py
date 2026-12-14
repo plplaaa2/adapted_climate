@@ -257,8 +257,7 @@ class HeatingRuntime:
                 or self.controller.stopping or self.controller.faults or self.controller.sensor_fault
                 or self._predictive_stop is not None):
             return False
-        if ((self._minimum_off_until is not None and now < self._minimum_off_until)
-                or now < self._reload_off_until):
+        if now < self._extended_off_deadline():
             return False
         temp = self._startup_persisted_temperature
         temp_at = self._startup_persisted_temperature_at
@@ -529,7 +528,7 @@ class HeatingRuntime:
             if (min_off_wall is not None
                     and wall_now < min_off_wall <= wall_now + MAX_PERSISTED_TIMER_FUTURE):
                 mono_deadline = now + (min_off_wall - wall_now)
-                self._minimum_off_until = max(self._minimum_off_until or 0.0, mono_deadline)
+                self._set_minimum_off_deadline(mono_deadline, extend=True)
         if self.controller.mode == "off" and state.get("off_transition_pending") is True:
             self._off_transition_pending = True
         if observed is None:
@@ -562,7 +561,7 @@ class HeatingRuntime:
                 configured_end = changed_wall + self.controller.settings.minimum_off_time
                 if wall_now < configured_end <= wall_now + MAX_PERSISTED_TIMER_FUTURE:
                     mono_deadline = now + (configured_end - wall_now)
-                    self._minimum_off_until = max(self._minimum_off_until or 0.0, mono_deadline)
+                    self._set_minimum_off_deadline(mono_deadline, extend=True)
             if state.get("sunrise_coast") is True:
                 self._sunrise_coast = True
             return False
@@ -865,12 +864,12 @@ class HeatingRuntime:
                     self.actuator.changed_at = now - self.controller.settings.minimum_off_time
                 else:
                     run_seconds = max(0.0, physical_changed_at - on_started_at)
-                    off_seconds = max(self.controller.settings.minimum_off_time, 2 * run_seconds)
+                    off_seconds = self._minimum_off_duration(run_seconds)
                     # Wait for the learned response from the ON edge. Related: controller.py, curve_learning.py.
                     stop = self._predictive_stop
                     if not external and requested is False and stop and stop.sunrise_response_minutes is not None:
                         off_seconds = max(off_seconds, stop.sunrise_response_minutes * 60 - run_seconds)
-                    self._minimum_off_until = physical_changed_at + off_seconds
+                    self._set_minimum_off_deadline(physical_changed_at + off_seconds)
             elif aggregate is False and previous is True and startup_forced_off:
                 self.actuator.changed_at = now - self.controller.settings.minimum_off_time
             elif aggregate is True and previous is not True and not first_heater_ready:
@@ -1228,10 +1227,21 @@ class HeatingRuntime:
         """Return the sampled value of a configured temperature sensor."""
         return self._temperature(self._sensor_samples.get(entity_id))
 
+    # Centralize explicit OFF waits without changing startup or reload exceptions.
+    # Related: controller.py, actuator.py, storage.py, test_restart_resume.py.
+    def _extended_off_deadline(self) -> float:
+        return max(self._minimum_off_until or 0.0, self._reload_off_until)
+
+    def _set_minimum_off_deadline(self, deadline: float, *, extend: bool = False) -> None:
+        self._minimum_off_until = max(self._minimum_off_until or 0.0, deadline) if extend else deadline
+
+    def _minimum_off_duration(self, run_seconds: float) -> float:
+        return max(self.controller.settings.minimum_off_time, 2 * run_seconds)
+
     def _minimum_off_deadline(self) -> float:
         """Return the configured OFF deadline extended by the last ON runtime."""
         configured = self.actuator.changed_at + self.controller.settings.minimum_off_time
-        return max(configured, self._minimum_off_until or configured, self._reload_off_until)
+        return max(configured, self._extended_off_deadline())
 
     # Resolve daily schedule boundaries on the HA local clock; related: time.py, storage.py.
     # Freeze the OFF forecast and astronomical sunrise; related: curve_learning.py.
@@ -1606,8 +1616,7 @@ class HeatingRuntime:
             self._pending_operating_state = None
             if unresolved_held:
                 self.controller.faults.add("heater_unavailable")
-                self._minimum_off_until = max(self._minimum_off_until or 0.0,
-                                              now + self.controller.settings.minimum_off_time)
+                self._set_minimum_off_deadline(now + self.controller.settings.minimum_off_time, extend=True)
                 self.actuator.request(False, retry=True, force=True)
         # Confirm a lasting mismatch even if no new reports arrive; related: _state_event, const.py.
         for heater, deadline in tuple(self._heater_recovery_deadlines.items()):
