@@ -1488,6 +1488,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.controller.mode, "off")
         self.assertIn("external_override", self.runtime.controller.faults)
 
+    async def test_rejected_mode_change_preserves_learning_and_plans(self):
+        self.runtime._off_predictions = {"curve": 22.0}
+        self.runtime._runtime_off_planned_at = 123.0
+        self.runtime.runtime_off_plan = {"planned_minutes": 30}
+        with patch.object(self.runtime.controller, "set_mode", side_effect=ValueError("rejected")):
+            with patch.object(self.runtime.curve_tracker, "invalidate") as invalidate:
+                with self.assertRaisesRegex(ValueError, "rejected"):
+                    self.runtime.set_mode("heat")
+                invalidate.assert_not_called()
+        self.assertEqual(self.runtime._off_predictions, {"curve": 22.0})
+        self.assertEqual(self.runtime._runtime_off_planned_at, 123.0)
+        self.assertEqual(self.runtime.runtime_off_plan, {"planned_minutes": 30})
+
     async def test_external_switch_change_latches_off(self):
         await self.start_heating()
         self.write("switch.heater", "off")

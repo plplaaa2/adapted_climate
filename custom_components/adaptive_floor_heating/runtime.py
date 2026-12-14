@@ -2969,17 +2969,18 @@ class HeatingRuntime:
             self._clear_runtime_off_schedule()
         self.evaluate()
 
+    # Preserve learning and plans when a mode request fails; related: controller.py, curve_learning.py.
     def set_mode(self, mode: str) -> None:
         if self.controller.stopping:
             raise ValueError("The integration is stopping; retry after reload")
         previous_mode = self.controller.mode
+        self._read_current_temperature(self.hass.loop.time())
+        self.controller.set_mode(mode, self.hass.loop.time(), self.actuator.observed, self.actuator.changed_at)
         if mode != previous_mode:
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate("MANUAL_MODE_CHANGE")
             self._off_predictions = {}
             self._clear_runtime_off_schedule()
-        self._read_current_temperature(self.hass.loop.time())
-        self.controller.set_mode(mode, self.hass.loop.time(), self.actuator.observed, self.actuator.changed_at)
         if mode != previous_mode:
             self._recovery_overrides.clear()
         if self._startup_sensor_ready and self._startup_heater_ready:
