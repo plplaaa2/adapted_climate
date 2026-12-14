@@ -456,7 +456,7 @@ class HeatingRuntime:
             self._minimum_off_until = None
         confirmed_off_at = None
         if observed is False and stopped_at:
-            self.actuator.changed_at = max(stopped_at)
+            self._set_off_changed_at(max(stopped_at))
         elif observed is False and self.climate_targets is None:
             # Resume the minimum-OFF clock from HA's restored switch timestamps.
             # Related: actuator.py, controller.py, tests/components/adaptive_floor_heating/test_runtime.py.
@@ -475,10 +475,10 @@ class HeatingRuntime:
                     time.time() - confirmed_off_at,
                     0.0,
                 )
-                self.actuator.changed_at = now - elapsed_off
+                self._set_off_changed_at(now - elapsed_off)
         elif observed is False and (self.store.is_new or reset_off_wait):
             # An already idle Climate starts without a new wait. See storage.py and controller.py.
-            self.actuator.changed_at = now - self.controller.settings.minimum_off_time
+            self._set_off_changed_at(now - self.controller.settings.minimum_off_time)
         resumed_on = self._restore_operating_state(
             data.get("operating_state"), now, wall_now, observed, reset_off_wait=reset_off_wait,
         )
@@ -555,8 +555,7 @@ class HeatingRuntime:
                 # Restore a confirmed Climate OFF edge, not the entity's last_changed timestamp.
                 # Related: actuator.py, controller.py, storage.py.
                 if self.climate_targets is not None:
-                    self.actuator.changed_at = min(now, now + (changed_wall - wall_now))
-                    self._restored_climate_off_at = self.actuator.changed_at
+                    self._set_off_changed_at(min(now, now + (changed_wall - wall_now)), retain_climate=True)
                 configured_end = changed_wall + self.controller.settings.minimum_off_time
                 if wall_now < configured_end <= wall_now + MAX_PERSISTED_TIMER_FUTURE:
                     mono_deadline = now + (configured_end - wall_now)
@@ -785,9 +784,12 @@ class HeatingRuntime:
             external = self.actuator.observe(aggregate)
             if (climate_confirmed and aggregate is not previous
                     and data.get("confirmed_since") is not None):
-                self.actuator.changed_at = data["confirmed_since"]
+                if aggregate is False:
+                    self._set_off_changed_at(data["confirmed_since"])
+                else:
+                    self.actuator.changed_at = data["confirmed_since"]
             if (aggregate is False and previous is None and self._restored_climate_off_at is not None):
-                self.actuator.changed_at = self._restored_climate_off_at
+                self._set_off_changed_at(self._restored_climate_off_at)
             elif aggregate is True:
                 self._restored_climate_off_at = None
             if (self._pending_operating_state is not None and aggregate is not None
@@ -810,7 +812,7 @@ class HeatingRuntime:
                     and (self._minimum_off_until is None or now >= self._minimum_off_until)):
                 # A restored OFF state after HA reconnect starts with no cooldown.
                 # Related: controller.py, tests/components/adaptive_floor_heating/test_runtime.py.
-                self.actuator.changed_at = now - self.controller.settings.minimum_off_time
+                self._set_off_changed_at(now - self.controller.settings.minimum_off_time)
                 self._minimum_off_until = None
             if previous_member is not None and observed is not None and previous_member != observed:
                 expected = self.actuator.pending
@@ -867,7 +869,7 @@ class HeatingRuntime:
                 if startup_forced_off:
                     # A startup-forced OFF (missing sensor / aborted hold) must not arm a new cooldown;
                     # preserve any restored _minimum_off_until while clearing the fresh changed_at floor.
-                    self.actuator.changed_at = now - self.controller.settings.minimum_off_time
+                    self._set_off_changed_at(now - self.controller.settings.minimum_off_time)
                 else:
                     run_seconds = max(0.0, physical_changed_at - on_started_at)
                     off_seconds = self._minimum_off_duration(run_seconds)
@@ -877,7 +879,7 @@ class HeatingRuntime:
                         off_seconds = max(off_seconds, stop.sunrise_response_minutes * 60 - run_seconds)
                     self._set_minimum_off_deadline(physical_changed_at + off_seconds)
             elif aggregate is False and previous is True and startup_forced_off:
-                self.actuator.changed_at = now - self.controller.settings.minimum_off_time
+                self._set_off_changed_at(now - self.controller.settings.minimum_off_time)
             elif aggregate is True and previous is not True and not first_heater_ready:
                 self._restored_climate_off_at = None
                 self._minimum_off_until = None
@@ -1234,6 +1236,11 @@ class HeatingRuntime:
 
     # Centralize explicit OFF waits without changing startup or reload exceptions.
     # Related: controller.py, actuator.py, storage.py, test_restart_resume.py.
+    def _set_off_changed_at(self, changed_at: float, *, retain_climate: bool = False) -> None:
+        self.actuator.changed_at = changed_at
+        if retain_climate:
+            self._restored_climate_off_at = changed_at
+
     def _extended_off_deadline(self) -> float:
         return max(self._minimum_off_until or 0.0, self._reload_off_until)
 
