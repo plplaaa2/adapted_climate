@@ -505,6 +505,7 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.write("climate.boiler", "heat", {"temperature": 18.0, "hvac_action": "idle"}, sample=False)
         runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=0))
         runtime.actuator._confirmation_delay = 0
+        runtime.actuator._stability_seconds = 0
         await runtime.async_start()
         await self.settle()
 

@@ -489,6 +489,89 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         for entity in entities:
             await entity.async_will_remove_from_hass()
 
+    async def test_climate_maximum_runtime_preempts_response_stability(self):
+        self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
+        self.entry.data["heater"] = "climate.boiler"
+        self.entry.options.update(climate_low=18, climate_high=30)
+        self.write("sensor.room", "18")
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        commands = []
+        async def send(domain, action, data, blocking):
+            commands.append(data["temperature"])
+        self.hass.services.async_call = send
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = .10
+        self.runtime.set_mode("heat")
+        await self.settle()
+        self.runtime.actuator.observed = True
+        self.runtime._maximum_on_deadline = self.hass.loop.time() - 1
+        self.runtime.controller.faults.add("overheat")
+        self.runtime.evaluate()
+        await self.settle()
+        self.assertEqual(commands, [30, 18])
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        await self.runtime.actuator._task
+
+    async def test_climate_overheat_stop_waits_for_response_stability(self):
+        self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
+        self.entry.data["heater"] = "climate.boiler"
+        self.entry.options.update(climate_low=18, climate_high=30)
+        self.write("sensor.room", "18")
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        commands = []
+        async def send(domain, action, data, blocking):
+            commands.append(data["temperature"])
+        self.hass.services.async_call = send
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = .08
+        self.runtime.set_mode("heat")
+        await self.settle()
+        self.write("climate.boiler", "heat", {"temperature": 30, "hvac_action": "heating"})
+        task = self.runtime.actuator._task
+        self.runtime.controller.faults.add("overheat")
+        self.runtime.evaluate()
+        await self.settle()
+        self.assertEqual(commands, [30])
+        await task
+        await self.settle()
+        self.assertEqual(commands, [30, 18])
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        await self.runtime.actuator._task
+
+    async def test_climate_buffer_holds_raw_state_and_explicit_off_preempts(self):
+        self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
+        self.entry.data["heater"] = "climate.boiler"
+        self.entry.options.update(climate_low=18, climate_high=30)
+        self.write("sensor.room", "18")
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        commands = []
+        async def send(domain, action, data, blocking):
+            commands.append(data["temperature"])
+        self.hass.services.async_call = send
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = .10
+        self.runtime.set_mode("heat")
+        await self.settle()
+        self.assertEqual(commands, [30])
+        self.write("climate.boiler", "heat", {"temperature": 30, "hvac_action": "heating"})
+        self.assertIs(self.runtime.actuator.observed, False)
+        self.runtime.set_target(19.0)
+        self.runtime.evaluate()
+        await self.settle()
+        self.assertEqual(commands, [30])
+        self.runtime.set_mode("off")
+        await self.settle()
+        self.assertEqual(commands, [30, 18])
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        await self.runtime.actuator._task
+        self.assertFalse(self.runtime.controller.faults)
+
     # Confirm both Climate commands after their echoes; related: runtime.py, actuator.py.
     async def test_climate_echoes_do_not_confirm_commands_or_start_learning_early(self):
         self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
@@ -504,7 +587,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.assertEqual(self.runtime.actuator._confirmation_delay, 1)
+        self.assertEqual(self.runtime.actuator._stability_seconds, 3)
         self.runtime.actuator._confirmation_delay = 0.05
+        self.runtime.actuator._stability_seconds = 0.03
         self.runtime.set_mode("auto")
         await self.settle()
         self.assertEqual(commands[-1], ("climate", "set_temperature", {
@@ -519,10 +604,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.runtime._confirmed_on_since)
         self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
         self.write("climate.boiler", "heat", {"temperature": 30, "hvac_action": "heating"})
-        self.assertTrue(self.runtime.actuator.observed)
+        stable_started = self.hass.loop.time()
+        self.assertFalse(self.runtime.actuator.observed)
         self.assertFalse(self.runtime.observation.heater_state)
         self.assertEqual(len(commands), 1)
         await self.runtime.actuator._task
+        self.assertLessEqual(self.runtime.actuator.changed_at, stable_started)
         self.assertTrue(self.runtime.observation.heater_state)
         self.assertEqual(self.runtime._confirmed_on_since, self.runtime.actuator.changed_at)
         self.assertEqual(self.runtime.controller.mode, "auto")
@@ -539,7 +626,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.write("climate.boiler", "heat", {"temperature": 30, "hvac_action": "heating"})
         self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
         await self.settle()
-        self.assertFalse(self.runtime.actuator.observed)
+        self.assertTrue(self.runtime.actuator.observed)
         self.assertTrue(self.runtime.observation.heater_state)
         self.assertEqual(len(commands), 2)
         await self.runtime.actuator._task
@@ -588,6 +675,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         self.runtime.set_mode("heat")
         await self.settle()
         self.assertEqual(targets, [30])
@@ -625,6 +713,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         self.runtime.set_mode("auto")
         await self.settle()
         self.write("sensor.room", "25")
@@ -637,6 +726,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         await self.settle()
         self.assertEqual(self.runtime.controller.mode, "auto")
         self.assertEqual(targets, [30, 18, 30])
@@ -652,6 +742,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         self.write("sensor.room", "17")
         self.runtime.set_mode("auto")
         await self.settle()
@@ -1424,6 +1515,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         self.runtime.set_mode("auto")
         self.write("climate.boiler", "unavailable")
         self.write("climate.boiler", "heat", {"temperature": 18})
@@ -1474,6 +1566,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
         self.runtime = self.entry.runtime_data
         self.runtime.actuator._confirmation_delay = 0
+        self.runtime.actuator._stability_seconds = 0
         self.runtime.set_mode("auto")
         self.write("climate.boiler", "unavailable")
         self.write("climate.boiler", "heat", {"temperature": 18})
