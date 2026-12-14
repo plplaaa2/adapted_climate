@@ -2854,6 +2854,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         from custom_components.adaptive_floor_heating.controller import Decision
 
         await self.runtime.async_start()
+        self.runtime.actuator._timeout = 0.5
         self.confirm_commands = False
         with patch.object(self.runtime, "_safe_model_prediction", return_value=Decision(True, "PREDICTIVE_ON")):
             self.runtime.set_mode("auto")
