@@ -1488,6 +1488,44 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.controller.mode, "off")
         self.assertIn("external_override", self.runtime.controller.faults)
 
+    async def test_climate_target_buffer_blocks_other_evaluations_but_not_off(self):
+        self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
+        self.entry.data["heater"] = "climate.boiler"
+        self.entry.options.update(climate_low=18, climate_high=30)
+        self.write("sensor.room", "22")
+        self.write("climate.boiler", "heat", {"temperature": 18, "hvac_action": "idle"})
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        self.runtime.set_mode("heat")
+        with patch.object(self.runtime.actuator, "request") as request:
+            self.runtime.set_target(24.1)
+            self.runtime.evaluate()
+            request.assert_not_called()
+            self.runtime._climate_target_timer.cancel()
+            self.runtime._climate_target_ready()
+            self.assertTrue(request.called)
+            request.reset_mock()
+            self.runtime.set_target(23.2)
+            self.runtime.set_mode("off")
+            request.assert_called_with(False, retry=True)
+            self.assertIsNone(self.runtime._climate_target_timer)
+
+    async def test_climate_target_changes_restart_buffer_and_keep_latest_target(self):
+        self.runtime.climate_targets = (18, 30)
+        with patch.object(self.runtime, "evaluate") as evaluate:
+            self.runtime.set_target(23.2)
+            first = self.runtime._climate_target_timer
+            self.runtime.set_target(24.1)
+            self.assertTrue(first.cancelled())
+            self.runtime.set_target(21.3)
+            self.runtime.set_target(22.7)
+            self.assertEqual(self.runtime.controller.target, 22.7)
+            self.assertIsNotNone(self.runtime._climate_target_timer)
+            self.runtime._climate_target_timer.cancel()
+            self.runtime._climate_target_ready()
+            self.assertIsNone(self.runtime._climate_target_timer)
+            self.assertEqual(evaluate.call_count, 5)
+
     async def test_target_change_discards_only_pending_target_plan(self):
         pending = {"runtime_off_plan": {"planned_minutes": 20},
                    "runtime_off_started_at": 100.0, "runtime_off_planned_at": 200.0,
