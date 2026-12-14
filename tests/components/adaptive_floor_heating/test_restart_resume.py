@@ -247,7 +247,7 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         runtime._restore_operating_state(state, 1000.0, 10000.0, False, reset_off_wait=False)
         self.assertEqual(runtime.actuator.changed_at, 500.0)
         self.assertEqual(runtime._minimum_off_until, 2300.0)
-        runtime._restored_climate_off_at = False
+        runtime._restored_climate_off_at = None
         runtime.actuator.changed_at = 1000.0
         state["actuator_observed"] = True
         runtime._restore_operating_state(state, 1000.0, 10000.0, False, reset_off_wait=False)

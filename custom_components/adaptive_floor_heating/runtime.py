@@ -76,7 +76,7 @@ class HeatingRuntime:
         # Extended after each confirmed ON→OFF edge: configured minimum is a
         # floor, while a long floor-heating run gets twice its runtime to coast.
         self._minimum_off_until: float | None = None
-        self._restored_climate_off_at = False
+        self._restored_climate_off_at: float | None = None
         self._reload_off_until = 0.0
         # Follow the selected indoor sensor after the safe reload; related: __init__.py, config_flow.py.
         self.sensor = entry.options.get(CONF_TEMPERATURE_SENSOR, entry.data[CONF_TEMPERATURE_SENSOR])
@@ -555,7 +555,7 @@ class HeatingRuntime:
                 # Related: actuator.py, controller.py, storage.py.
                 if self.climate_targets is not None:
                     self.actuator.changed_at = min(now, now + (changed_wall - wall_now))
-                    self._restored_climate_off_at = True
+                    self._restored_climate_off_at = self.actuator.changed_at
                 configured_end = changed_wall + self.controller.settings.minimum_off_time
                 if wall_now < configured_end <= wall_now + MAX_PERSISTED_TIMER_FUTURE:
                     mono_deadline = now + (configured_end - wall_now)
@@ -763,6 +763,10 @@ class HeatingRuntime:
                 if previous_member is None:
                     self.controller.faults.discard("actuation_fault")
             external = self.actuator.observe(aggregate)
+            if (aggregate is False and previous is None and self._restored_climate_off_at is not None):
+                self.actuator.changed_at = self._restored_climate_off_at
+            elif aggregate is True:
+                self._restored_climate_off_at = None
             if (self._pending_operating_state is not None and aggregate is not None
                     and (first_heater_ready or (self._startup_held_on and aggregate is True))):
                 resumed_on = self._restore_operating_state(
@@ -777,7 +781,7 @@ class HeatingRuntime:
             if aggregate is not previous and not (len(self.heaters) > 1 and aggregate is None and was_pending):
                 self._queue_operation("heater", time.time(), {"on": aggregate})
             self._record_confirmed_run(aggregate, self.actuator.changed_at)
-            if (aggregate is False and previous_member is None and not self._restored_climate_off_at
+            if (aggregate is False and previous_member is None and self._restored_climate_off_at is None
                     and now >= self._reload_off_until
                     and (self._minimum_off_until is None or now >= self._minimum_off_until)):
                 # A restored OFF state after HA reconnect starts with no cooldown.
@@ -835,7 +839,7 @@ class HeatingRuntime:
                 startup_forced_off = previous is True and self._startup_forced_off and not external
                 self._startup_forced_off = False
             if aggregate is False and previous is True and on_started_at is not None:
-                self._restored_climate_off_at = False
+                self._restored_climate_off_at = None
                 if startup_forced_off:
                     # A startup-forced OFF (missing sensor / aborted hold) must not arm a new cooldown;
                     # preserve any restored _minimum_off_until while clearing the fresh changed_at floor.
@@ -851,7 +855,7 @@ class HeatingRuntime:
             elif aggregate is False and previous is True and startup_forced_off:
                 self.actuator.changed_at = now - self.controller.settings.minimum_off_time
             elif aggregate is True and previous is not True and not first_heater_ready:
-                self._restored_climate_off_at = False
+                self._restored_climate_off_at = None
                 self._minimum_off_until = None
                 self.heating_prediction_info = {"model": None}
             # Keep safety observations live while deferring Climate learning. Related: actuator.py.
