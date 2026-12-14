@@ -797,7 +797,8 @@ class HeatingRuntime:
             if aggregate is False:
                 self._startup_resumed_on = False
             if aggregate is not previous and not (len(self.heaters) > 1 and aggregate is None and was_pending):
-                self._queue_operation("heater", time.time(), {"on": aggregate})
+                recorded_at = time.time() - (now - self.actuator.changed_at) if climate_confirmed else time.time()
+                self._queue_operation("heater", recorded_at, {"on": aggregate})
             self._record_confirmed_run(aggregate, self.actuator.changed_at)
             if (aggregate is False and previous_member is None and self._restored_climate_off_at is None
                     and now >= self._reload_off_until
@@ -907,7 +908,7 @@ class HeatingRuntime:
                     if (aggregate is False and previous_learning is True and not external
                             and not startup_forced_off and not self._learning_reset_pending):
                         try:
-                            self._off_predictions = self._predict_both_off(now, live_forecast=live_forecast)
+                            self._off_predictions = self._predict_both_off(learning_now, live_forecast=live_forecast)
                         except Exception as err:
                             self._off_predictions = {}
                             self._off_prediction_confidences = {}
