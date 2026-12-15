@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass, field
 
+from .curve_types import CurveResult
+
 SOLAR_START_DELAY_SECONDS = 3600
 SOLAR_RISE_MINIMUM_C = 0.1
 SOLAR_RISE_MINIMUM_SPAN_SECONDS = 10 * 60
@@ -58,9 +60,6 @@ class SolarGainObservation:
         return False
 
     def result(self, now, mode, preset):
-        # Resolve the shared result type lazily; related: curve_learning.py.
-        from .curve_learning import CurveResult
-
         rise_start_at = self.rise_started_at
         baseline = self.minimum_temperature
         ended_at = self.window_ended_at if self.window_ended_at is not None else now
