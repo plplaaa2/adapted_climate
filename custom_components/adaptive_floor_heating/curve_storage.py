@@ -21,6 +21,7 @@ from .curve_learning import (
     stop_target_error, stop_target_outcome,
 )
 from .curve_memory import CurveMemory
+from . import operation_history_storage
 from .peak_prediction import control_hold, heating_outdoor_bucket, long_term_control_supported
 from .peak_prediction import sample as peak_sample
 from .off_response import MAX_OFF_PROFILES, valid_profile
@@ -1469,39 +1470,20 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
 
     # Store independent, idempotent observations. Related: runtime.py and curve_api.py.
     def _write_operation_history(self, events, migration=None):
-        with closing(self._connect()) as conn, conn:
-            # Claim a migration in the same transaction as its rows. Related: runtime.py.
-            if migration is not None and not conn.execute(
-                "INSERT OR IGNORE INTO schema_meta VALUES (?, '1')", (migration,)
-            ).rowcount:
-                return
-            conn.executemany(
-                "INSERT OR IGNORE INTO operation_history VALUES (?,?,?)",
-                [(kind, stamp, json.dumps(payload, allow_nan=False)) for kind, stamp, payload in events],
-            )
+        return operation_history_storage.write_operation_history(self._connect, events, migration)
 
     async def save_operation_history(self, events, *, migration=None):
         async with self.lock:
             await asyncio.to_thread(self._write_operation_history, events, migration)
 
     def _operation_backfilled(self, migration):
-        with closing(self._connect()) as conn:
-            return conn.execute("SELECT 1 FROM schema_meta WHERE key=?", (migration,)).fetchone() is not None
+        return operation_history_storage.operation_backfilled(self._connect, migration)
 
     async def operation_backfilled(self, migration):
         return await asyncio.to_thread(self._operation_backfilled, migration)
 
     def _read_operation_history(self, start, end):
-        with closing(self._connect()) as conn:
-            rows = conn.execute(
-                """SELECT kind, recorded_at, payload FROM operation_history
-                   WHERE recorded_at BETWEEN ? AND ?
-                      OR (kind, recorded_at) IN (
-                          SELECT kind, max(recorded_at) FROM operation_history
-                          WHERE recorded_at < ? GROUP BY kind)
-                   ORDER BY recorded_at, kind""", (start, end, start),
-            ).fetchall()
-        return [{"kind": kind, "at": stamp, "data": json.loads(payload)} for kind, stamp, payload in rows]
+        return operation_history_storage.read_operation_history(self._connect, start, end)
 
     async def read_operation_history(self, start, end):
         return await asyncio.to_thread(self._read_operation_history, start, end)
