@@ -9,6 +9,9 @@ from .history import PeakTracker, TemperatureHistory
 
 # Keep five-minute observation intervals consistent; related: curve_learning.py.
 BUCKET_SECONDS = 300.0
+CURVE_TYPES = (
+    "WARM_HEATING", "PREDICTIVE_WARM_HEATING", "COOLING", "SOLAR_GAIN", "SUNRISE_HEATING",
+)
 
 
 @dataclass
