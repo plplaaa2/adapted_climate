@@ -1,0 +1,483 @@
+"""Predictive OFF control; related: runtime.py, peak_prediction.py, controller.py, storage.py."""
+
+from __future__ import annotations
+
+import logging
+import time
+
+from .controller import Decision
+from .curve_learning import MIN_RUNTIME_SAMPLES, CurveCycle, CurveStandards
+from .peak_prediction import heating_outdoor_bucket, weighted_residual
+
+_LOGGER = logging.getLogger(f"{__package__}.runtime")
+
+
+class PredictiveOffControl:
+    """Implement OFF planning against the owning runtime state; related: runtime.py."""
+
+    def _hybrid_peak(self, now: float) -> tuple[dict | None, int]:
+        """Estimate weighted residual heat from completed observations; related: peak_prediction.py."""
+        cycle = self.curve_tracker.cycle
+        if self.curve_store is None or cycle is None or cycle.invalid_reason not in (None, "AWAY_CYCLE"):
+            return None, 0
+        wall_now = time.time()
+        try:
+            return weighted_residual(
+                self.curve_store.model.peak_samples, temperature=self.controller.temperature,
+                minutes=max(0, (wall_now - cycle.started_at) / 60),
+                outdoor=self._optional_temperature(self.outdoor_sensor, now), now=wall_now,
+            )
+        except Exception as err:
+            _LOGGER.warning("Residual forecast unavailable (%s); retaining the base OFF decision", type(err).__name__)
+            return None, 0
+
+    def _apply_curve_prediction(self, decision: Decision, now: float) -> Decision | None:
+        """Use learned heater-runtime response for OFF; related: curve_learning.py."""
+        if self.curve_store is None or self._curve_storage_failed:
+            return None
+        model = self.curve_store.model
+        temperature = self.controller.temperature
+        if temperature is None or decision.state in ("FAULT", "OFF", "STARTUP", "STARTUP_HOLD"):
+            return decision
+        target = self.controller.stop_target("auto")
+        cycle = self.curve_tracker.cycle
+        if cycle is not None and cycle.invalid_reason == "EXTERNAL_OVERRIDE":
+            return None
+        if self.actuator.observed is False:
+            learned_wait = self._wait_after_off(now, "curve")
+            # Keep an OFF-edge forecast authoritative through the minimum-OFF
+            # boundary: a low immediate reading must not restart floor heating
+            # before its delayed residual heat has been observed.
+            if learned_wait is not None and decision.state in ("IDLE", "WAIT_MIN_OFF", "HEATING"):
+                return learned_wait
+            if decision.state == "HEATING":
+                if (cycle is not None and cycle.off_at is not None and cycle.peak_at is None
+                        and not model.memory[cycle.curve_type].responses
+                        and not model.off_profiles[cycle.curve_type]):
+                    rise = model.residual_rise(cycle.curve_type)
+                    delay = model.peak_delay_minutes(cycle.curve_type)
+                    if rise is not None and delay is not None and cycle.off_temperature is not None:
+                        until_peak = cycle.off_at + delay * 60 - time.time()
+                        if until_peak > 0 and cycle.off_temperature + rise >= target:
+                            return Decision(False, "PREDICTIVE_WAIT", now + until_peak)
+            return self._predictive_start(decision, now)
+        if decision.state != "HEATING" or self.actuator.observed is not True:
+            return decision
+        # Publish forecasts during minimum ON without allowing an early stop; related: diagnostics.py, panel.js.
+        minimum_on = now - self.actuator.changed_at < self.controller.settings.minimum_on_time
+        if cycle is None or cycle.baseline is None:
+            if (self._runtime_off_planned_at is not None and self.runtime_off_plan is not None
+                    and self._runtime_off_started_at == self.actuator.changed_at):
+                self.heating_prediction_info = dict(self.runtime_off_plan)
+                if now < self._runtime_off_planned_at:
+                    return Decision(True, "HEATING", self._runtime_off_planned_at)
+                if minimum_on:
+                    return Decision(True, "WAIT_MIN_ON", self.actuator.changed_at + self.controller.settings.minimum_on_time)
+                self._clear_runtime_off_schedule(completed=True)
+                return Decision(False, "PREDICTIVE_OFF")
+            return None
+        target = self._predictive_off_target()
+        if cycle.invalid_reason not in (None, "AWAY_CYCLE"):
+            return None
+        original_plan = self.runtime_off_plan
+        runtime_decision = self._apply_runtime_off(decision, now, minimum_on, target, temperature, cycle, model)
+        plan = self.runtime_off_plan
+        if runtime_decision is not None and runtime_decision.state == "PREDICTIVE_OFF":
+            plan = original_plan or self.heating_prediction_info
+
+        # Keep the runtime cutoff authoritative; related: peak_prediction.py, storage.py and frontend/panel.js.
+        forecast, comparable = self._hybrid_peak(now)
+        planned_minutes = plan.get("planned_minutes") if plan else None
+        at_cutoff = runtime_decision is not None and runtime_decision.state == "PREDICTIVE_OFF"
+        control = {
+            "action": "plan_off" if at_cutoff else "keep_plan" if plan else "base_control",
+            "reason": None,
+            "comparable_cycles": comparable,
+            "planned_minutes": planned_minutes,
+            "forecast_available": forecast is not None,
+        }
+        self.hybrid_control_support = control
+        # Let residual forecasts recover half of the shortfall extension; related: curve_learning.py and test_runtime.py.
+        live = self.off_prediction or {}
+        early_minimum = max(live.get("runtime_control_minimum") or 0, live.get("shortfall_minimum") or 0)
+        reserved_limits = plan.get("runtime_shutdown_limits", {}) if plan else {}
+        if reserved_limits.get("planned_by") == "shortfall":
+            bracket = reserved_limits["long_term_bracket_minimum"]
+            learned = reserved_limits["minimum"] if bracket is None else reserved_limits["average_floor"]
+            base = max(reserved_limits["model_minutes"], reserved_limits["configured_minimum"],
+                       learned or 0, bracket or 0)
+            early_minimum = (base + planned_minutes) / 2
+            live_limits = live.get("runtime_shutdown_limits") or {}
+            live_bracket = live_limits.get("long_term_bracket_minimum")
+            live_learned = live_limits.get("minimum") if live_bracket is None else live_limits.get("average_floor")
+            early_minimum = max(early_minimum, live_learned or 0, live_bracket or 0)
+        if forecast is None:
+            control["reason"] = "INSUFFICIENT_HYBRID_EVIDENCE"
+        elif plan is None:
+            control["reason"] = "NO_RUNTIME_PLAN"
+        elif not at_cutoff and (minimum_on or (now - self.actuator.changed_at) / 60 < early_minimum):
+            control["reason"] = "BELOW_MEASURED_RUNTIME"
+        elif not at_cutoff and forecast["predicted_peak"] < target:
+            control["reason"] = "BELOW_TARGET"
+        elif not at_cutoff:
+            control["action"] = "early_off"
+            confidence, count = self._prediction_confidence("weighted_residual")
+            self.off_prediction = {
+                **(self.off_prediction or {}), "model": "curve", "off_model": "hybrid",
+                "predicted_peak": forecast["predicted_peak"], "confidence": confidence,
+                "comparison_count": count, "peak_forecast": forecast, "generated_at": time.time(),
+                "runtime_extrapolated": False,
+                "advance_minutes": (self._runtime_off_planned_at - now) / 60,
+            }
+            self.off_prediction.pop("off_learning_source", None)
+            self.heating_prediction_info = {"model": "hybrid"}
+            runtime_decision = Decision(False, "PREDICTIVE_OFF")
+
+        if self.off_prediction is not None:
+            if limits := self.off_prediction.get("runtime_shutdown_limits"):
+                control["runtime_shutdown_limits"] = limits
+            if plan and "runtime_shutdown_limits" in plan:
+                control["reserved_runtime_shutdown_limits"] = plan["runtime_shutdown_limits"]
+            self.off_prediction["off_control"] = control
+            if forecast is not None and control["action"] != "early_off":
+                self.off_prediction["residual_preview"] = forecast
+        return runtime_decision
+
+    # Use saving-only runtime support or a demand-scaled provisional floor; related: curve_storage.py.
+    def _off_runtime_limits(self, model, outdoor, start, target):
+        if not self.sunrise_saving_active:
+            return {**model.runtime_shutdown_limits(outdoor, start, target), "mode": "regular",
+                    "source": "regular"}
+        sunrise = getattr(self.curve_store, "sunrise_runtime_model", None)
+        if sunrise is not None and len(sunrise.runtime_samples) >= MIN_RUNTIME_SAMPLES:
+            limits = sunrise.runtime_shutdown_limits(outdoor, start, target)
+            if limits["minimum"] is not None:
+                return {**limits, "mode": "sunrise_saving", "source": "sunrise_saving"}
+        # Bootstrap only from the regular average, scaled by the lower temperature demand.
+        regular_target = self.controller.stop_target("auto")
+        rise = regular_target - start
+        ratio = min(1.0, max(0.0, (target - start) / rise)) if rise > 0 else 0.0
+        samples = model.runtime_average_samples
+        average = sum(samples) / len(samples) if samples else None
+        provisional = .6 * average * ratio if average is not None else 0.0
+        return {"mode": "sunrise_saving", "source": "scaled_regular_average" if samples else "configured_only",
+                "minimum": provisional, "average_floor": provisional, "measured_minimum": None,
+                "regular_average_minutes": average, "target_rise_ratio": ratio,
+                "sample_count": len(sunrise.runtime_samples) if sunrise is not None else 0}
+
+    # Preserve the applied shortfall reduction for diagnostics; related: curve_learning.py, storage.py, panel.js.
+    def _off_shortfall_evidence(self, model, cycle, target, outdoor, wall_now):
+        if self.sunrise_saving_active:
+            return 0.0, 0.0
+        # Use the same evidence cutoff with and without relief; related: curve_learning.py.
+        original = model.shortfall_minimum(
+            cycle.baseline, target, outdoor, wall_now, started_at=cycle.started_at, relax=False,
+        )
+        if not original:
+            return 0.0, 0.0
+        minimum = model.shortfall_minimum(cycle.baseline, target, outdoor, wall_now, started_at=cycle.started_at)
+        return minimum, max(0.0, original - minimum)
+
+    def _runtime_limit_evidence(self, limits, model_minutes, shortfall, *, bracket=None):
+        """Record which candidate determined the cutoff; related: curve_storage.py and panel.js."""
+        configured = self.controller.settings.minimum_on_time / 60
+        learned = limits["minimum"] if bracket is None or limits["mode"] == "sunrise_saving" else limits["average_floor"]
+        candidates = {"configured_minimum": configured, "learned_minimum": learned or 0,
+                      "shortfall": shortfall}
+        if bracket is not None:
+            candidates["long_term_bracket"] = bracket
+        binding = max(candidates, key=candidates.get)
+        minimum = candidates[binding]
+        if binding == "learned_minimum":
+            binding = ("average_floor" if learned == limits["average_floor"] else "measured_support")
+        return {**limits, "model_minutes": model_minutes, "configured_minimum": configured,
+                "shortfall_minimum": shortfall, "long_term_bracket_minimum": bracket,
+                "applied_minimum": minimum, "binding_minimum": binding,
+                "planned_by": binding if minimum > model_minutes else "model"}
+
+    def _apply_runtime_off(self, decision: Decision, now: float, minimum_on: bool, target: float,
+                           temperature: float, cycle: CurveCycle, model: CurveStandards) -> Decision | None:
+        # Reserve the runtime cutoff even while minimum ON prevents an early stop.
+        # Related: peak_prediction.py, storage.py, panel.js.
+        elapsed_minutes = max(0.0, (now - self.actuator.changed_at) / 60)
+        if self._runtime_off_started_at is not None and self._runtime_off_started_at != self.actuator.changed_at:
+            self._clear_runtime_off_schedule()
+        if (self._runtime_off_planned_at is not None
+                and self.runtime_off_plan["off_learning_source"] == "long_term"):
+            fallback = self._apply_long_term_runtime(decision, now, elapsed_minutes, minimum_on)
+            if fallback is not None:
+                return fallback
+            self._clear_runtime_off_schedule()
+        # Freeze available outdoor evidence with the plan; related: curve_learning.py and panel.js.
+        reserved = (self.runtime_off_plan["planned_minutes"]
+                    if self._runtime_off_started_at == self.actuator.changed_at
+                    and self.runtime_off_plan is not None else None)
+        outdoor = (self.runtime_off_plan.get("outdoor_temperature") if reserved is not None
+                   else self._optional_temperature(self.outdoor_sensor, now))
+        wall_now = time.time()
+        failure_minimum, relief = self._off_shortfall_evidence(
+            model, cycle, target, self.curve_tracker.heating_weather(wall_now), wall_now)
+        limits = self._off_runtime_limits(model, outdoor, cycle.baseline, target)
+        if relief:
+            limits["shortfall_relief_minutes"] = relief
+        limits["prediction_source"] = "regular_runtime"
+        if limits["source"] == "sunrise_saving":
+            sunrise_model = self.curve_store.sunrise_runtime_model
+            sunrise_points = sunrise_model._runtime_curve(outdoor)
+            if sunrise_points and 0 < target - cycle.baseline <= sunrise_points[-1][1]:
+                model = sunrise_model
+                limits["prediction_source"] = "sunrise_runtime"
+        runtime_points = model._runtime_curve(outdoor) if len(model.runtime_samples) >= MIN_RUNTIME_SAMPLES else []
+        required_minutes = model.required_heating_minutes(
+            cycle.baseline, target, outdoor, points=runtime_points,
+        )
+        predicted_peak = model.predicted_peak(
+            cycle.baseline, elapsed_minutes, outdoor, points=runtime_points,
+        )
+        if elapsed_minutes == 0 and runtime_points:
+            predicted_peak = cycle.baseline
+        # If a scheduled model loses support, return to thermostat control for this decision.
+        # Related: peak_prediction.py, test_runtime.py.
+        if self._runtime_off_planned_at is not None and (required_minutes is None or predicted_peak is None):
+            fallback = self._apply_long_term_runtime(decision, now, elapsed_minutes, minimum_on)
+            if fallback is None:
+                self._clear_runtime_off_schedule()
+            return fallback
+        if required_minutes is not None and predicted_peak is not None:
+            # The synthetic zero-minute anchor is display math, not observed shutdown support.
+            # Related: curve_learning.py runtime_control_minimum and _runtime_cutoff_decision.
+            samples = model.runtime_samples
+            measured_minimum = min(row[0] for row in samples)
+            # Keep the base allowance and earned correction separate from the average floor.
+            # Related: curve_learning.py, curve_storage.py and frontend/panel.js.
+            supported_minimum = limits["minimum"]
+            limits = self._runtime_limit_evidence(limits, required_minutes, failure_minimum)
+            minimum_minutes = limits["applied_minimum"]
+            required_minutes = max(required_minutes, minimum_minutes)
+            predicted_peak = max(temperature, predicted_peak)
+            learned_cycles = len(model.runtime_samples)
+            runtime_curve_range = ({
+                "minimum_heating_minutes": measured_minimum,
+                "maximum_heating_minutes": runtime_points[-1][0],
+                "minimum_peak_rise": runtime_points[0][1],
+                "maximum_peak_rise": runtime_points[-1][1],
+            } if runtime_points else None)
+            # Validate the reserved duration, so a late callback does not invalidate an otherwise supported stop.
+            # Related: _runtime_cutoff_decision and test_runtime.py.
+            has_reservation = reserved is not None
+            scheduled_minutes = reserved if has_reservation else required_minutes
+            elapsed_above_range = bool(runtime_points and elapsed_minutes > runtime_points[-1][0])
+            runtime_outside_support = supported_minimum is None or bool(runtime_points and (
+                (elapsed_above_range and not has_reservation)
+                or scheduled_minutes > runtime_points[-1][0]
+                or target - cycle.baseline < runtime_points[0][1]
+                or target - cycle.baseline > runtime_points[-1][1]
+            ))
+            self.off_prediction = {
+                "model": "curve", "off_model": "runtime", "predicted_peak": predicted_peak,
+                "peak_minutes": elapsed_minutes,
+                "required_heating_minutes": required_minutes,
+                "elapsed_heating_minutes": elapsed_minutes,
+                "rise_start_delay_minutes": response[1] if (response := model._runtime_response(outdoor)) else None,
+                "outdoor_bucket": heating_outdoor_bucket(outdoor),
+                "outdoor_conditioned": heating_outdoor_bucket(outdoor) is not None and bool(model.runtime_sample_weather),
+                "confidence": self._prediction_confidence("curve")[0],
+                "comparison_count": self._prediction_confidence("curve")[1],
+                "sample_coverage": min(1.0, learned_cycles / 5),
+                "runtime_curve_range": runtime_curve_range,
+                "runtime_extrapolated": runtime_outside_support or elapsed_above_range or elapsed_minutes < measured_minimum,
+                "runtime_control_minimum": supported_minimum,
+                "runtime_shutdown_limits": limits,
+                "shortfall_minimum": failure_minimum,
+                "memory_source": model.prediction_source, "current_weight": model.current_weight,
+                # Anchor display-only OFF forecasts to their own sample and evidence; related: frontend/panel.js.
+                "generated_at": time.time(), "temperature": temperature,
+                "accepted_cycles": learned_cycles,
+            }
+            if runtime_outside_support:
+                fallback = self._apply_long_term_runtime(decision, now, elapsed_minutes, minimum_on)
+                if fallback is not None:
+                    return fallback
+            return self._runtime_cutoff_decision(
+                decision, now, required_minutes, minimum_minutes, runtime_outside_support,
+                source="global", outdoor_temperature=outdoor,
+            )
+
+        fallback = self._apply_long_term_runtime(decision, now, elapsed_minutes, minimum_on)
+        return (decision if minimum_on else None) if fallback is None else fallback
+
+    # Use only an observed Long-term bracket and the existing single cutoff; related: curve_learning.py.
+    def _apply_long_term_runtime(self, decision: Decision, now: float,
+                                 elapsed_minutes: float, minimum_on: bool) -> Decision | None:
+        cycle = self.curve_tracker.cycle
+        temperature = self.controller.temperature
+        if (cycle is None or cycle.invalid_reason not in (None, "AWAY_CYCLE")
+                or cycle.baseline is None or temperature is None):
+            return None
+        model = self.curve_store.model
+        target = self._predictive_off_target()
+        wall_now = time.time()
+        rise = target - cycle.baseline
+        outdoor = self.curve_tracker.heating_weather(wall_now)
+        segment = model.long_term_runtime_segment(rise, outdoor, wall_now)
+        if segment is None:
+            return None
+        group, (left, before), (right, after) = segment
+        model_minutes = left + (right - left) * (rise - before) / (after - before)
+        failure_minimum, relief = self._off_shortfall_evidence(model, cycle, target, outdoor, wall_now)
+        limits = self._off_runtime_limits(model, outdoor, cycle.baseline, target)
+        if relief:
+            limits["shortfall_relief_minutes"] = relief
+        limits["prediction_source"] = "long_term_runtime"
+        limits = self._runtime_limit_evidence(limits, model_minutes, failure_minimum, bracket=left)
+        required = max(model_minutes, limits["applied_minimum"])
+        has_reservation = (self._runtime_off_started_at == self.actuator.changed_at
+                           and self._runtime_off_planned_at is not None)
+        scheduled = self.runtime_off_plan["planned_minutes"] if has_reservation else required
+        if not left <= scheduled <= right or required > right or (elapsed_minutes > right and not has_reservation):
+            return None
+        if has_reservation and scheduled < required:
+            return None
+        # Show a live OFF prediction only at a supported runtime; retain the reserved value for late callbacks.
+        estimate_minutes = scheduled if elapsed_minutes > right and has_reservation else elapsed_minutes
+        predicted_peak = None
+        if left <= estimate_minutes <= right:
+            predicted_peak = cycle.baseline + before + (after - before) * (estimate_minutes - left) / (right - left)
+            predicted_peak = max(temperature, predicted_peak)
+        self.off_prediction = {
+            "model": "curve", "off_model": "runtime", "off_learning_source": "long_term",
+            "predicted_peak": predicted_peak,
+            "required_heating_minutes": scheduled, "elapsed_heating_minutes": elapsed_minutes,
+            "runtime_control_minimum": limits["applied_minimum"], "shortfall_minimum": failure_minimum,
+            "runtime_shutdown_limits": limits,
+            "runtime_curve_range": {"minimum_heating_minutes": left, "maximum_heating_minutes": right},
+            "outdoor_bucket": heating_outdoor_bucket(outdoor),
+            "outdoor_conditioned": group != "GLOBAL", "generated_at": wall_now, "temperature": temperature,
+        }
+        return self._runtime_cutoff_decision(
+            decision, now, required, limits["applied_minimum"], False, source="long_term",
+        )
+
+    def _clear_runtime_off_schedule(self, *, completed: bool = False) -> None:
+        """Discard a pending runtime cutoff after an external control change."""
+        if self._runtime_off_planned_at is not None and not completed:
+            self.heating_prediction_info = {"model": None}
+        self._runtime_off_started_at = None
+        self._runtime_off_planned_at = None
+        self.runtime_off_plan = None
+        self._restored_runtime_off_plan = False
+
+    # Reserve one stop per run and let the next cycle's learning adjust future plans.
+    # Related: curve_learning.py, controller.py, frontend/panel.js.
+    def _runtime_cutoff_decision(
+        self, decision: Decision, now: float, required_minutes: float,
+        minimum_minutes: float, runtime_extrapolated: bool, *, source: str | None = None,
+        outdoor_temperature: float | None = None,
+    ) -> Decision:
+        """Stop at the reserved time while its learned support remains valid."""
+        if (self._runtime_off_started_at is not None
+                and self._runtime_off_started_at != self.actuator.changed_at):
+            self._clear_runtime_off_schedule()
+        if runtime_extrapolated or (self._runtime_off_planned_at is not None
+                and self._runtime_off_planned_at < self.actuator.changed_at + minimum_minutes * 60):
+            self._clear_runtime_off_schedule()
+            return decision
+
+        if self._runtime_off_planned_at is None:
+            self._runtime_off_started_at = self.actuator.changed_at
+            self._runtime_off_planned_at = self.actuator.changed_at + required_minutes * 60
+            self.runtime_off_plan = {
+                "model": "runtime", "planned_minutes": required_minutes,
+                "planned_off_at": time.time() + self._runtime_off_planned_at - now,
+                "off_learning_source": source,
+                "outdoor_temperature": outdoor_temperature,
+            }
+            if limits := (self.off_prediction or {}).get("runtime_shutdown_limits"):
+                self.runtime_off_plan["runtime_shutdown_limits"] = limits
+        if source is not None:
+            self.runtime_off_plan["off_learning_source"] = source
+        self.heating_prediction_info = dict(self.runtime_off_plan)
+        planned_off_at = self._runtime_off_planned_at
+        if now < planned_off_at:
+            return Decision(True, "HEATING", planned_off_at)
+        self._clear_runtime_off_schedule(completed=True)
+        return Decision(False, "PREDICTIVE_OFF")
+
+    def _predict_both_off(self, now: float, *, live_forecast: dict | None = None) -> dict:
+        """Capture the learned runtime-curve peak at confirmed OFF; related: storage.py."""
+        # Capture confidence alongside forecasts without changing their control contract.
+        # Related: diagnostics.py; reset even when the current ON trace is unusable.
+        self._off_prediction_confidences = {}
+        self._off_peak_deadlines = {}
+        self._off_peak_forecast = None
+        temperature = self.controller.temperature
+        if temperature is None:
+            return {}
+        predictions = {}
+        cycle = self.curve_tracker.cycle
+        # Freeze the model actually published for this stop, rather than replacing a runtime forecast.
+        # Related: curve_storage.py, panel.js, test_runtime.py.
+        live = (self.off_prediction or {}) if live_forecast is None else live_forecast
+        summed = live.get("peak_forecast")
+        if summed is not None:
+            self._off_peak_forecast = summed
+            predictions["curve"] = summed["predicted_peak"]
+            self._off_prediction_confidences["curve"] = self._prediction_confidence(self._feedback_model("curve", summed))[0]
+            delay = self.curve_store.model.peak_delay_minutes(cycle.curve_type)
+            if delay is not None:
+                self._off_peak_deadlines["curve"] = now+delay*60
+        # Only an actual reservation supplies a runtime comparison in AUTO; display estimates never delay ON.
+        # Related: runtime.py _wait_after_off and storage.py.
+        control = live.get("off_control")
+        if ("curve" not in predictions and live.get("model") == "curve"
+                and live.get("predicted_peak") is not None
+                and (control is None or control["action"] == "plan_off")):
+            predictions["curve"] = live["predicted_peak"]
+            self._off_prediction_confidences["curve"] = live.get("confidence")
+            delay = self.curve_store.model.peak_delay_minutes(cycle.curve_type) if self.curve_store and cycle else None
+            if delay is not None and control is None:
+                self._off_peak_deadlines["curve"] = now + delay * 60
+        if ("curve" not in predictions
+                and self.controller.mode != "auto"
+                and self.curve_store is not None and cycle is not None
+                and cycle.baseline is not None and cycle.invalid_reason in (None, "AWAY_CYCLE")):
+            duration = max(0.0, (time.time() - cycle.started_at) / 60)
+            peak = self.curve_store.model.predicted_peak(
+                cycle.baseline, duration, self.curve_tracker.heating_weather(time.time())
+            )
+            if peak is not None:
+                predictions["curve"] = max(temperature, peak + self.prediction_bias["curve"])
+                self._off_prediction_confidences["curve"] = self._prediction_confidence("curve")[0]
+                # Preserve learned peak timing for the existing predictive-start wait.
+                delay = self.curve_store.model.peak_delay_minutes(cycle.curve_type)
+                if delay is not None:
+                    self._off_peak_deadlines["curve"] = now + delay * 60
+
+        profile = self.observation.heating_profile(now, self.controller.settings.sensor_timeout)
+        if profile is not None:
+            existing = self.thermal_model.predict_off_response(
+                profile[0], self.observation.temperature_slope,
+                context=self.observation.off_context(now),
+                max_peak_wait_minutes=self.controller.settings.peak_observation_hours * 60,
+            )
+            if existing is not None:
+                predictions["existing"] = temperature + existing.rise + self.prediction_bias["existing"]
+                self._off_prediction_confidences["existing"] = self._prediction_confidence("existing")[0]
+                self._off_peak_deadlines["existing"] = now + existing.peak_minutes * 60
+        return predictions
+
+    def _wait_after_off(self, now: float, model: str) -> Decision | None:
+        """Reuse the OFF-baseline prediction without adding already observed rise twice."""
+        if self.observation.off_at is None:
+            return None
+        deadline = self._off_peak_deadlines.get(model)
+        peak = self._off_predictions.get(model)
+        # Release a forecast when measured cooling exceeds a plausible small initial dip.
+        # Related: history.py sustained Peak confirmation; sensor/actuator safety still takes precedence.
+        baseline, temperature = self.observation.off_temperature, self.controller.temperature
+        if baseline is not None and temperature is not None and temperature < baseline - 0.5:
+            return None
+        target = self.controller.stop_target("auto")
+        if deadline is not None and peak is not None and now < deadline and peak >= target:
+            return Decision(False, "PREDICTIVE_WAIT", deadline)
+        return None
