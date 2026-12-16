@@ -55,4 +55,4 @@ AUTO 중 `external_override`로 OFF에 들어갔다면, 센서가 정상이고 �
 
 예측 정지 후 최고온도가 목표를 초과했다면, 학습 JSON에서 해당 난방 회차의 `analysis.prediction_comparison`을 찾습니다. `off_control.runtime_shutdown_limits`에서 하한 적용 전 모델 가동시간(`model_minutes`), 적용 하한(`applied_minimum`), 계획시간을 결정한 항목(`planned_by`)을 확인할 수 있습니다. 정지 계획을 처음 예약할 때 사용한 값은 `off_control.reserved_runtime_shutdown_limits`에 기록됩니다. 같은 회차의 `actual_peak`와 `target_peak_temperature`를 비교하고, `heating_duration_minutes`로 실제 가동시간을 확인합니다. 이 진단 항목은 해당 예측 근거가 저장된 회차에 표시됩니다.
 
-백업·마이그레이션 방법은 [유지 관리](maintenance.md)를 참고하세요.
+백업 방법은 [유지 관리](maintenance.md)를 참고하세요.

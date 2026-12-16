@@ -43,16 +43,6 @@ JSON downloads are diagnostic exports. The panel currently has no import feature
 
 Expired details do not mean all learning has been reset. Export data before expiration when longer analysis is needed.
 
-## Learning history migration
-
-An administrator can select a room under **바닥난방 → Learning Analysis** and press **Migration**. Recovery rechecks retained timeouts using the connected indoor sensor's Recorder history **within the original observation interval**. A newly confirmed Peak contributes to runtime and residual heat prediction models when it meets the quality criteria.
-
-When sunrise saving is enabled, recovery also reviews retained sunrise exclusions for heating and cooling using the configured window. The panel shows recovery counts and reasons for skipped steps. The original verdict and recovery evidence are preserved, and repeat runs cannot count a recovered cycle twice.
-
-For rooms with one heater, migration also checks heating runs excluded with `HEATER_UNAVAILABLE`. Recorder must retain the actual heating start and stop events and indoor temperature history. If the heater went offline after stopping and returned in the same OFF state within the current learning grace period, migration rechecks the Peak and learning quality against the recorded temperatures. A zero grace period or insufficient history leaves the original verdict in place.
-
-The same button recovers outdoor temperatures from retained heating cycles and the outdoor sensor's Recorder history. It recovers the time-weighted ON-to-OFF outdoor mean for the runtime model and the temperature at confirmed OFF for the residual model. Run it when you want to recover missing outdoor values. Cycles with missing weather still contribute to the shared runtime model.
-
 ## Learning reset
 
 Consider a reset after a substantial sensor-location or heating-system change that makes the existing model unsuitable. Routine updates or temporary lack of prediction support do not by themselves require one.

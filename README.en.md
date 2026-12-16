@@ -46,8 +46,6 @@ Two consecutive missed temperature checks stop heating and exclude the active le
 
 See the [guide index](docs/README.en.md) for detailed instructions.
 
-Administrators can use **바닥난방 → Learning Analysis → Migration** to recheck past Peak timeouts, heater outages and sunrise-saving exclusions, and to recalculate outdoor temperature bands. See the [recovery requirements](docs/maintenance.en.md#learning-history-migration).
-
 | Guide | Contents |
 | --- | --- |
 | [Setup](docs/setup.en.md) | Control types, entity requirements, defaults and first-run checks |

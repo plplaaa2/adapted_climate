@@ -1159,7 +1159,7 @@ class HeatingRuntime:
             self.learning_store.schedule(self.thermal_model.snapshot())
 
     # Start the cap at confirmed ON and keep its clock through unknown reports; related: actuator.py.
-    # Keep evidence writes independent from actuation. Related: curve_storage.py, peak_migration.py.
+    # Keep evidence writes independent from actuation. Related: curve_storage.py, operation_history_storage.py.
     def _track_operation(self, operation):
         async def persist():
             try:
@@ -2896,66 +2896,6 @@ class HeatingRuntime:
             finally:
                 self._learning_reset_in_progress = False
                 self.evaluate()
-
-    # Run historical recovery on demand; related: curve_api.py, peak_migration.py, curve_storage.py.
-    async def async_migrate_learning(self) -> dict:
-        from .peak_migration import migrate_heater_outages, migrate_outdoor_weather, migrate_timeouts
-
-        if self._learning_reset_lock.locked():
-            return {"status": "busy"}
-        async with self._learning_reset_lock:
-            store = self.curve_store
-            if (not self.started or self._closed or self.controller.stopping
-                    or self._learning_reset_pending or not isinstance(store, CurveStore)):
-                return {"status": "unavailable"}
-
-            result = {"status": "complete"}
-            peak = {"status": "complete", "recovered": 0}
-            result["peak"] = peak
-            try:
-                peak["recovered"] = await migrate_timeouts(self.hass, store, self.sensor, report=peak)
-            except Exception:
-                peak["status"] = "failed"
-                _LOGGER.exception("Peak timeout migration failed")
-
-            # Recover a disjoint set of source rows under the same lock; related: peak_migration.py.
-            outage = {"status": "complete", "recovered": 0, "skipped": 0}
-            result["heater_outage"] = outage
-            try:
-                outage["recovered"] = await migrate_heater_outages(
-                    self.hass, store, self.sensor, self.heaters, self._heater_state,
-                    self.controller.settings.heater_unavailable_grace, self.peak_observation_seconds, outage,
-                )
-            except Exception:
-                outage["status"] = "failed"
-                _LOGGER.exception("Heater outage migration failed")
-
-            schedule = {
-                "start": self.sunrise_start.isoformat(),
-                "end": self.sunrise_end.isoformat(),
-                "time_zone": getattr(getattr(self.hass, "config", None), "time_zone", None) or "UTC",
-            }
-            for key, cooling in (("sunrise_heating", False), ("sunrise_cooling", True)):
-                if not self.sunrise_enabled or self.sunrise_start == self.sunrise_end:
-                    result[key] = {"status": "sunrise_disabled", "recovered": 0}
-                    continue
-                try:
-                    count = await store.migrate_sunrise_saving(self._sunrise_window, schedule, cooling=cooling)
-                    result[key] = {"status": "complete", "recovered": count}
-                    _LOGGER.info("Learning migration %s recovered %s cycles", key, count)
-                except Exception:
-                    result[key] = {"status": "failed", "recovered": 0}
-                    _LOGGER.exception("Learning migration %s failed", key)
-            try:
-                result["outdoor_weather"] = await migrate_outdoor_weather(
-                    self.hass, store, self.outdoor_sensor, self.controller.settings.sensor_timeout,
-                )
-            except Exception:
-                result["outdoor_weather"] = {"status": "failed", "recovered": 0}
-                _LOGGER.exception("Outdoor weather migration failed")
-            self._restore_control_feedback()
-            self._notify()
-            return result
 
     async def _finish_learning_reset(self) -> None:
         """Resume idempotently after an interrupted reset; related: storage.py."""

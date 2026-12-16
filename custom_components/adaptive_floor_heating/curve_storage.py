@@ -6,7 +6,6 @@ import asyncio
 from collections import deque
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from dataclasses import replace
 import logging
 import json
 from copy import deepcopy
@@ -50,12 +49,6 @@ _SUNRISE_RUNTIME_FILTER = """curve_type='SUNRISE_HEATING' AND off_at IS NOT NULL
          OR unixepoch(peak_at)<json_extract(analysis_json,'$.sunrise_peak_excess.sunrise_at'))"""
 
 
-def _heating_coverage_checks(analysis):
-    """Recover the original admission criteria without using current settings. Related: curve_learning.py."""
-    return tuple(check for check in analysis.get("checks", ())
-                 if check.get("code") in ("HEATING_RUNTIME_BELOW_MINIMUM", "INSUFFICIENT_ON_BUCKETS"))
-
-
 # Store bounded model summaries independently of cycle history; related: curve_learning.py.
 def _summary_payload(groups: dict[str, CurveMemory]) -> str:
     return json.dumps({group: memory.dump() for group, memory in groups.items() if memory.current},
@@ -91,21 +84,6 @@ def _safe_evidence(value):
     if isinstance(value, list):
         return [_safe_evidence(item) for item in value]
     return value
-
-
-# Accumulate only original forecast comparisons; related: peak_migration.py and runtime.py.
-def _comparison_errors(comparison: dict) -> list[tuple[str, float]]:
-    predicted = comparison.get("predictions", {}).get("curve")
-    actual = comparison.get("actual_peak")
-    if not all(type(value) in (int, float) and isfinite(value) for value in (predicted, actual)):
-        return []
-    model = comparison.get("off_model")
-    labels = ("curve", model) if model in OFF_MODELS else ("curve",)
-    errors = [(label, abs(predicted - actual)) for label in labels]
-    summary = comparison.get("hybrid_summary_peak")
-    if model == "hybrid" and type(summary) in (int, float) and isfinite(summary):
-        errors.extend((("hybrid_paired", abs(predicted - actual)), ("hybrid_summary", abs(summary - actual))))
-    return errors
 
 
 def _learning_state(memory, result: CurveResult) -> dict:
@@ -189,271 +167,6 @@ class CurveStore:
         conn.execute("PRAGMA foreign_keys=ON")
         conn.execute("PRAGMA busy_timeout=5000")
         return conn
-
-    # Reassess legacy saving exclusions once using the configured window; related: runtime.py, curve_learning.py.
-    async def migrate_sunrise_saving(self, window, schedule: dict, *, cooling: bool = False) -> int:
-        async with self.lock:
-            count = await asyncio.to_thread(self._migrate_sunrise_saving_sync, window, schedule, cooling)
-            if count:
-                await self._reload_locked()
-        return count
-
-    def _migrate_sunrise_saving_sync(self, window, schedule: dict, cooling: bool) -> int:
-        with closing(self._connect()) as conn, conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("BEGIN IMMEDIATE")
-            marker = "sunrise_cooling_migration_v1" if cooling else "sunrise_saving_migration_v1"
-            if conn.execute("SELECT 1 FROM schema_meta WHERE key=?", (marker,)).fetchone():
-                return 0
-            rows = conn.execute("""SELECT * FROM cycles WHERE accepted=0
-                AND quality_reason='SUNRISE_SAVING' AND end_reason=?
-                AND off_reason='PREDICTIVE_STOP' AND raw_pruned=0
-                AND curve_type IN (?,?) ORDER BY ended_at,rowid""",
-                ("TARGET_REACHED", "COOLING", "COOLING") if cooling else
-                ("PEAK_CONFIRMED", "WARM_HEATING", "PREDICTIVE_WARM_HEATING")).fetchall()
-            model = deepcopy(self.model)
-            count = 0
-            for source in rows:
-                result, evidence = self._legacy_sunrise_result(conn, source, window)
-                if result is None:
-                    continue
-                coverage = _heating_coverage_checks(evidence)
-                if any(not check["passed"] for check in coverage):
-                    continue
-                result = replace(result, heating_learning_checks=coverage)
-                checks = model.quality_details(result)
-                memory = model.memory[result.curve_type]
-                # Older observations must not rewind the freshness of already learned buckets.
-                learned_at = max([result.ended_at, *(layer[index].updated_at
-                    for layer in (memory.current, memory.long_term)
-                    for index in result.buckets.keys() & layer.keys())])
-                accepted, reason = model.apply(replace(result, ended_at=learned_at))
-                evidence["sunrise_saving_migration"] = {
-                    "version": 1, "schedule": schedule, "original": dict(source),
-                }
-                evidence.pop("sunrise_saving", None)
-                evidence.pop("sunrise_prediction", None)
-                evidence["checks"] = checks
-                evidence["learning"] = {
-                    "applied": accepted,
-                    "scope": "retained_cooling_observations" if cooling else "retained_heating_observations",
-                }
-                comparison = evidence.get("prediction_comparison")
-                errors = (_comparison_errors(comparison) if not cooling and isinstance(comparison, dict)
-                          and isinstance(comparison.get("off_at"), (int, float))
-                          and abs(comparison["off_at"] - result.off_at) <= 30
-                          and comparison.get("actual_peak") == result.peak_temperature
-                          and isinstance(comparison.get("predictions"), dict) else [])
-                if accepted and errors and comparison.get("off_model") in ("runtime", "hybrid"):
-                    evidence["control_feedback"] = 1
-                outcome, weight = heating_outcome(result)
-                key = (result.cycle_id, result.curve_type)
-                conn.execute("""UPDATE cycles SET accepted=?,quality_reason=?,analysis_json=?,
-                    heating_outcome=?,outcome_weight=? WHERE id=? AND curve_type=?""", (
-                    int(accepted), reason, json.dumps(_safe_evidence(evidence), allow_nan=False),
-                    outcome, weight, *key))
-                if accepted:
-                    conn.execute("UPDATE cycle_counts SET total=max(0,total-1) WHERE curve_type=? AND accepted=0",
-                                 (result.curve_type,))
-                    conn.execute("""INSERT INTO cycle_counts VALUES (?,1,1) ON CONFLICT(curve_type,accepted)
-                        DO UPDATE SET total=total+1""", (result.curve_type,))
-                    kind = result.curve_type
-                    residual = None
-                    if not cooling:
-                        mean, samples = model.residual[kind]
-                        residual = (mean, samples, model.peak_delay[kind][0])
-                    self._write_curve_standard(
-                        conn, result, {index: model.buckets[kind][index] for index in result.buckets},
-                        residual,
-                        json.dumps(model.memory[kind].dump(), allow_nan=False))
-                conn.executemany("""INSERT INTO prediction_accuracy VALUES (?,1,?) ON CONFLICT(model)
-                    DO UPDATE SET comparison_count=comparison_count+1,
-                    absolute_error_total=absolute_error_total+excluded.absolute_error_total""", errors)
-                count += 1
-            if count and not cooling:
-                self._rebuild_control_learning(conn)
-                self._runtime_average_state(conn)
-            conn.execute("INSERT INTO schema_meta VALUES (?,?)", (marker, json.dumps(schedule)))
-            return count
-
-    @staticmethod
-    def _legacy_sunrise_result(conn, source, window):
-        try:
-            started, off, peak, ended = (
-                datetime.fromisoformat(source[field]).timestamp()
-                for field in ("started_at", "off_at", "peak_at", "ended_at")
-            )
-            evidence = json.loads(source["analysis_json"])
-            observation_valid = any(check.get("code") == "OBSERVATION_VALID" and check.get("passed") is True
-                                    for check in evidence["checks"])
-            excess = evidence.get("sunrise_peak_excess")
-            measured = (source["start_temperature"], source["off_temperature"],
-                        source["peak_temperature"])
-            hold = None
-            if source["curve_type"] == "COOLING":
-                saved_hold = conn.execute("SELECT payload FROM heating_holds WHERE cycle_id=?",
-                                          (source["id"],)).fetchone()
-                if saved_hold is None:
-                    return None, None
-                hold = json.loads(saved_hold[0])
-                if (hold.get("completed") is not True or hold.get("exclusion_reason") is not None
-                        or hold.get("ended_at") != source["ended_at"]):
-                    return None, None
-            else:
-                measured += (source["residual_rise"],)
-            if (not evidence.get("sunrise_saving") or not observation_valid
-                    or not started < off <= peak <= ended or window(started)[0] or not window(off)[0]
-                    or not all(type(value) in (int, float) and isfinite(value) for value in measured)
-                    or (excess or {}).get("first_at") is not None):
-                return None, None
-        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
-            return None, None
-        buckets = dict(conn.execute("""SELECT bucket_index,delta_c FROM cycle_buckets
-            WHERE cycle_id=? AND curve_type=? ORDER BY bucket_index""", (source["id"], source["curve_type"])))
-        if (len(buckets) < 2 or len(buckets) != source["bucket_count"]
-                or any(type(index) is not int or index < 0 or type(delta) not in (int, float)
-                       for index, delta in buckets.items())):
-            return None, None
-        result = CurveResult(
-            source["id"], source["curve_type"], source["start_reason"], source["off_reason"],
-            source["end_reason"], source["mode"], started, off, peak, ended,
-            buckets, None if hold is not None else source["residual_rise"], None, source["preset"],
-            start_temperature=source["start_temperature"], off_temperature=source["off_temperature"],
-            peak_temperature=source["peak_temperature"], outdoor_temperature=source["outdoor_temperature"],
-            target_peak_temperature=source["target_peak_temperature"], sunrise_peak_excess=excess,
-            heating_hold=hold,
-        )
-        return result, evidence
-
-    # Select only unchanged timeout exclusions; related: peak_migration.py, runtime.py.
-    async def read_peak_timeouts(self) -> list[dict]:
-        return await self._read_peak_recovery_candidates("PEAK_TIMEOUT", "INCOMPLETE_PEAK")
-
-    async def read_heater_outages(self) -> list[dict]:
-        return await self._read_peak_recovery_candidates(None, "HEATER_UNAVAILABLE")
-
-    async def _read_peak_recovery_candidates(self, end_reason: str | None, quality_reason: str) -> list[dict]:
-        def read():
-            with closing(self._connect()) as conn:
-                conn.row_factory = sqlite3.Row
-                rows = conn.execute("""SELECT * FROM cycles WHERE accepted=0
-                    AND end_reason=COALESCE(?,end_reason) AND quality_reason=?
-                    AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
-                    AND preset='home' AND off_at IS NOT NULL ORDER BY ended_at,rowid""",
-                    (end_reason, quality_reason)).fetchall()
-                result = []
-                for source in rows:
-                    row = dict(source)
-                    try:
-                        row["analysis"] = json.loads(row["analysis_json"] or "{}")
-                    except (TypeError, ValueError):
-                        continue
-                    if isinstance(row["analysis"], dict):
-                        result.append(row)
-                return result
-        async with self.lock:
-            return await asyncio.to_thread(read)
-
-    # Replace an excluded cycle exactly once, preserving its original row and buckets as audit evidence.
-    # Related: peak_migration.py; rebuild chronological control models without rewinding Current curve memory.
-    async def recover_peak_timeout(self, original: dict, result: CurveResult, proof: dict, sensor: str) -> bool:
-        return await self._recover_peak(original, result, proof, sensor, "peak_timeout_migration",
-                                        "PEAK_TIMEOUT", "INCOMPLETE_PEAK")
-
-    async def recover_heater_outage(self, original: dict, result: CurveResult, proof: dict, sensor: str) -> bool:
-        return await self._recover_peak(original, result, proof, sensor, "heater_outage_migration",
-                                        original["end_reason"], "HEATER_UNAVAILABLE")
-
-    async def _recover_peak(self, original, result, proof, sensor, marker, end_reason, quality_reason):
-        if (result.cycle_id != original["id"] or result.curve_type != original["curve_type"]
-                or result.end_reason != "PEAK_CONFIRMED" or result.invalid_reason is not None
-                or result.peak_at is None or result.off_at is None):
-            return False
-        async with self.lock:
-            accepted, reason = self.model.assess(result)
-            checks = self.model.quality_details(result)
-            applied = await asyncio.to_thread(
-                self._recover_peak_sync, original, result, proof, sensor, accepted, reason, checks,
-                marker, end_reason, quality_reason,
-            )
-            if applied:
-                await self._reload_locked()
-        return applied
-
-    def _recover_peak_sync(self, original, result, proof, sensor, accepted, reason, checks,
-                           marker, end_reason, quality_reason):
-        with closing(self._connect()) as conn, conn:
-            conn.row_factory = sqlite3.Row
-            conn.execute("BEGIN IMMEDIATE")
-            source = conn.execute("SELECT * FROM cycles WHERE id=? AND curve_type=?",
-                                  (result.cycle_id, result.curve_type)).fetchone()
-            if (source is None or source["accepted"] or source["end_reason"] != end_reason
-                    or source["quality_reason"] != quality_reason
-                    or source["ended_at"] != original["ended_at"]
-                    or source["analysis_json"] != original.get("analysis_json")):
-                return False
-            evidence = json.loads(source["analysis_json"] or "{}")
-            coverage = _heating_coverage_checks(evidence)
-            if any(not check["passed"] for check in coverage):
-                return False
-            # A prior comparison cannot be silently replaced or double-counted.
-            if (evidence.get("peak_timeout_migration") or evidence.get("heater_outage_migration")
-                    or evidence.get("sunrise_saving_migration") or evidence.get("sunrise_saving")
-                    or (evidence.get("sunrise_peak_excess") or {}).get("first_at") is not None
-                    or (evidence.get("prediction_comparison") or {}).get("actual_peak") is not None):
-                return False
-            raw = [dict(row) for row in conn.execute(
-                "SELECT bucket_index,delta_c FROM cycle_buckets WHERE cycle_id=? AND curve_type=? ORDER BY bucket_index",
-                (result.cycle_id, result.curve_type))]
-            evidence[marker] = {
-                "version": 1, "source": "recorder_sensor_states", "sensor": sensor,
-                "migrated_at": _stamp(datetime.now(UTC).timestamp()),
-                "report_count": proof["report_count"], "original": dict(source), "original_buckets": raw,
-                "source_reports": proof["source_reports"], "temperature_unit": "°C",
-                "learning_scope": "runtime_and_hybrid", "curve_memory_replayed": False,
-            }
-            if marker == "heater_outage_migration":
-                evidence[marker]["heater_outage"] = proof["heater_outage"]
-            evidence["checks"] = [*checks, *coverage]
-            evidence["peak_confirmation"] = {
-                "minimum_drop_c": PEAK_CONFIRM_DROP, "minimum_extra_drop_c": PEAK_CONFIRM_EXTRA_DROP,
-                "minimum_reports": PEAK_CONFIRM_REPORTS, "observed_drop_c": result.peak_confirmation_drop,
-                "observed_extra_drop_c": result.peak_confirmation_extra_drop,
-                "observed_reports": result.peak_confirmation_reports,
-                "maximum_wait_minutes": (proof.get("replay_end", datetime.fromisoformat(source["ended_at"]).timestamp())
-                                         - result.off_at) / 60,
-            }
-            evidence["learning"] = {"applied": accepted, "scope": "runtime_and_hybrid"}
-            comparison = proof.get("comparison")
-            if comparison:
-                evidence["prediction_comparison"] = comparison
-                if accepted and comparison.get("off_model") in ("runtime", "hybrid"):
-                    evidence["control_feedback"] = 1
-            outcome, weight = heating_outcome(result)
-            conn.execute("""UPDATE cycles SET end_reason='PEAK_CONFIRMED',peak_at=?,ended_at=?,accepted=?,
-                quality_reason=?,peak_temperature=?,observed_peak_temperature=?,residual_rise=?,peak_delay_minutes=?,
-                heating_lag_minutes=COALESCE(heating_lag_minutes,?),bucket_count=?,analysis_json=?,
-                heating_outcome=?,outcome_weight=?,raw_pruned=0 WHERE id=? AND curve_type=?""", (
-                _stamp(result.peak_at), _stamp(result.ended_at), int(accepted), reason,
-                result.peak_temperature, result.peak_temperature, result.residual_rise,
-                (result.peak_at - result.off_at) / 60, self.model._runtime_lag(result), len(result.buckets),
-                json.dumps(_safe_evidence(evidence), allow_nan=False), outcome, weight,
-                result.cycle_id, result.curve_type))
-            conn.execute("DELETE FROM cycle_buckets WHERE cycle_id=? AND curve_type=?", (result.cycle_id, result.curve_type))
-            conn.executemany("INSERT INTO cycle_buckets VALUES (?,?,?,?)", [
-                (result.cycle_id, result.curve_type, index, value) for index, value in result.buckets.items()])
-            if accepted:
-                conn.execute("UPDATE cycle_counts SET total=max(0,total-1) WHERE curve_type=? AND accepted=0",
-                             (result.curve_type,))
-                conn.execute("""INSERT INTO cycle_counts VALUES (?,1,1) ON CONFLICT(curve_type,accepted)
-                    DO UPDATE SET total=total+1""", (result.curve_type,))
-            conn.executemany("""INSERT INTO prediction_accuracy VALUES (?,1,?) ON CONFLICT(model)
-                DO UPDATE SET comparison_count=comparison_count+1,
-                absolute_error_total=absolute_error_total+excluded.absolute_error_total""",
-                _comparison_errors(comparison or {}))
-            self._rebuild_control_learning(conn)
-            self._runtime_average_state(conn)
-            return True
 
     def _open_sync(self) -> tuple:
         with closing(self._connect()) as conn, conn:
@@ -846,43 +559,11 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                         off_at, ended, start, target, outdoor, error, bool(extended)))
             return runtime_samples, list(peak_samples), shortfalls, held_shortfalls, stop_targets
 
-    # Reclassify only retained cycles with Recorder evidence; related: peak_migration.py, runtime.py.
-    def _outdoor_migration_rows(self) -> list:
-        with closing(self._connect()) as conn:
-            return conn.execute("""SELECT id, curve_type, started_at, off_at FROM cycles
-                WHERE curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
-                AND off_at > started_at AND (outdoor_mean IS NULL OR outdoor_end IS NULL)
-                AND preset!='away' AND quality_reason IN (?,?,?) ORDER BY started_at""",
-                RUNTIME_SAMPLE_QUALITY).fetchall()
-
-    async def outdoor_migration_rows(self) -> list:
-        async with self.lock:
-            return await asyncio.to_thread(self._outdoor_migration_rows)
-
-    def _save_outdoor_migration(self, updates: list) -> int:
-        with closing(self._connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
-            count = conn.executemany("""UPDATE cycles
-                SET outdoor_mean=COALESCE(outdoor_mean,?), outdoor_end=COALESCE(outdoor_end,?)
-                WHERE id=? AND curve_type=? AND started_at=? AND off_at=?
-                AND ((outdoor_mean IS NULL AND ? IS NOT NULL) OR (outdoor_end IS NULL AND ? IS NOT NULL))""",
-                [(mean, end, *row, mean, end) for row, mean, end in updates]).rowcount
-            if count:
-                self._rebuild_control_learning(conn, preserve_global=True)
-            return count
-
-    async def save_outdoor_migration(self, updates: list) -> int:
-        async with self.lock:
-            count = await asyncio.to_thread(self._save_outdoor_migration, updates)
-            if count:
-                await self._reload_locked()
-            return count
-
     async def open(self) -> None:
         async with self.lock:
             await self._reload_locked()
 
-    # Refresh the model before releasing a committed migration; related: runtime.py and save().
+    # Refresh the model after database changes; related: runtime.py and save().
     async def _reload_locked(self) -> None:
         (rows, counts, features, profiles, memories, runtime_samples, peak_samples,
          shortfalls, held_shortfalls, stop_targets, outdoor_cooling, self.control_feedback,
@@ -998,7 +679,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             if not initialized:
                 conn.executemany("INSERT INTO common_on_buckets (bucket_index,seed_rise) VALUES (?,?)", seed)
                 conn.execute("INSERT INTO schema_meta VALUES ('common_on_initialized','1')")
-            # Include newly recovered eligible cycles without relearning previous IDs; related: peak_migration.py.
+            # Include eligible cycles without relearning previous IDs; related: curve_learning.py.
             cycles = conn.execute("""SELECT id,curve_type,started_at,off_at FROM cycles
                 WHERE accepted=1 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
                 AND off_at IS NOT NULL AND NOT EXISTS (

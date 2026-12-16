@@ -16,7 +16,7 @@ from .peak_prediction import heating_outdoor_bucket
 MAX_COOLING_SECONDS = 3 * 3600
 
 
-# Integrate a fully covered ON interval; related: runtime.py, peak_migration.py.
+# Integrate a fully covered ON interval; related: runtime.py, curve_learning.py.
 def heating_outdoor_mean(reports, start: float, end: float) -> float | None:
     covered = start
     weighted = 0.0
