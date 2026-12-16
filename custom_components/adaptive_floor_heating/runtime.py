@@ -29,6 +29,7 @@ from .curve_learning import (
 from .curve_storage import CYCLE_RETENTION_DAYS, FORECAST_HISTORY_BACKFILL, HEATER_HISTORY_BACKFILL, CurveStore
 from .history import ThermalObservation
 from .storage import RuntimeStore, ThermalLearningStore
+from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
 from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, heating_outdoor_bucket, weighted_residual
 
@@ -215,36 +216,24 @@ class HeatingRuntime:
     @property
     def startup_waiting(self) -> bool:
         """Return whether startup is still waiting for indoor sensor or heater entities."""
-        if not self.in_startup_settle:
-            return False
-        return not self._startup_sensor_ready or not self._startup_heater_ready
+        return startup_diagnostics.startup_waiting(
+            self.in_startup_settle, self._startup_sensor_ready, self._startup_heater_ready,
+        )
 
     @property
     def startup_waiting_entities(self) -> list[str]:
         """List entities still unavailable during the startup settle window."""
-        if not self.in_startup_settle:
-            return []
-        waiting: list[str] = []
-        if not self._startup_sensor_ready:
-            waiting.append(self.sensor)
-        if not self._startup_heater_ready:
-            waiting.extend(e for e in self.heaters if self._heater_states.get(e) is None)
-        return waiting
+        return startup_diagnostics.startup_waiting_entities(
+            self.in_startup_settle, self._startup_sensor_ready, self._startup_heater_ready,
+            self.sensor, self.heaters, self._heater_states,
+        )
 
     @property
     def startup_status(self) -> str | None:
         """Expose a concise startup grace diagnostic for climate attributes; related: climate.py."""
-        if not self.in_startup_settle:
-            return None
-        missing_sensor = not self._startup_sensor_ready
-        missing_heater = not self._startup_heater_ready
-        if missing_sensor and missing_heater:
-            return "waiting_for_sensor_and_heater"
-        if missing_sensor:
-            return "waiting_for_sensor"
-        if missing_heater:
-            return "waiting_for_heater"
-        return "settling"
+        return startup_diagnostics.startup_status(
+            self.in_startup_settle, self._startup_sensor_ready, self._startup_heater_ready,
+        )
 
     def _can_startup_hold(self, now: float, wall_now: float) -> bool:
         """Hold a confirmed resumed ON run during startup settle while the indoor sensor is late."""
