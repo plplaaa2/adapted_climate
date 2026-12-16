@@ -28,6 +28,7 @@ from .curve_learning import (
 )
 from .curve_storage import CYCLE_RETENTION_DAYS, FORECAST_HISTORY_BACKFILL, HEATER_HISTORY_BACKFILL, CurveStore
 from .history import ThermalObservation
+from . import operation_history_backfill
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
@@ -1164,52 +1165,14 @@ class HeatingRuntime:
         if isinstance(self.curve_store, CurveStore) and not self._learning_reset_pending:
             self._track_operation(self.curve_store.save_operation_history([(kind, stamp, deepcopy(payload))]))
 
-    # Migrate restored forecasts independently of Recorder availability. Related: curve_storage.py.
+    # Backfill historical observations without blocking actuation; related: operation_history_backfill.py.
     async def _backfill_forecast_history(self, store, last_off, last_cooling):
-        if await store.operation_backfilled(FORECAST_HISTORY_BACKFILL):
-            return
-        events = [
-            (kind, value[key], value)
-            for kind, value, key in (
-                ("off_prediction", last_off, "off_at"),
-                ("cooling_prediction", last_cooling, "generated_at"),
-            )
-            if value and value.get(key) is not None
-        ]
-        await store.save_operation_history(events, migration=FORECAST_HISTORY_BACKFILL)
+        await operation_history_backfill.backfill_forecast_history(store, last_off, last_cooling)
 
     async def _backfill_heater_history(self, store, until):
-        if await store.operation_backfilled(HEATER_HISTORY_BACKFILL):
-            return
-        try:
-            from homeassistant.components.recorder import get_instance, history
-            recorder = get_instance(self.hass)
-        except (ImportError, KeyError, RuntimeError):
-            return
-        end = datetime.fromtimestamp(until, UTC)
-        rows = await recorder.async_add_executor_job(partial(
-            history.get_significant_states, self.hass, end - timedelta(days=CYCLE_RETENTION_DAYS),
-            end, list(self.heaters), include_start_time_state=True,
-            significant_changes_only=False, minimal_response=False, no_attributes=False,
-        ))
-        edges = sorted(
-            ((row.last_updated.timestamp(), entity_id, self._heater_state(row))
-             for entity_id in self.heaters for row in rows.get(entity_id, ())
-             if row.last_updated.timestamp() < until),
-            key=lambda edge: edge[0],
+        await operation_history_backfill.backfill_heater_history(
+            self.hass, self.heaters, self._heater_state, store, until,
         )
-        members = dict.fromkeys(self.heaters)
-        events = []
-        previous = None
-        for stamp, entity_id, value in edges:
-            members[entity_id] = value
-            aggregate = next(iter(members.values()))
-            if any(member is not aggregate for member in members.values()):
-                aggregate = None
-            if aggregate is not previous:
-                events.append(("heater", stamp, {"on": aggregate}))
-                previous = aggregate
-        await store.save_operation_history(events, migration=HEATER_HISTORY_BACKFILL)
 
     def _record_confirmed_run(self, heater: bool | None, now: float) -> None:
         if heater is False:
