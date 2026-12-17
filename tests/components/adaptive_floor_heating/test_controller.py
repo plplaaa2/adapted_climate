@@ -62,6 +62,22 @@ class ControllerTests(unittest.TestCase):
         model.report_temperature(23.5, 6)
         self.assertFalse(model.decide(7, True, 1).heating)
 
+    def test_stop_threshold_policies_match_original_mode_formulas(self):
+        model = ThermostatController(Settings(minimum_on_time=0, minimum_off_time=0,
+                                              hot_tolerance=0.4, heat_hot_tolerance=0.2))
+        model.target, model.startup_off_seen = 23.0, True
+        for mode, tolerance in (("heat", .2), ("auto", .4)):
+            with self.subTest(mode=mode):
+                model.mode = mode
+                self.assertEqual(model.stop_tolerance(), tolerance)
+                self.assertEqual(model.stop_target(), 23.0 + tolerance)
+                self.assertEqual(model.stop_target("auto"), 23.0 + .4)
+                self.assertEqual(model.stop_target("auto", sunrise=True), 23.0)
+                model.report_temperature(model.stop_target() - .01, 1)
+                self.assertTrue(model.decide(1, True, 0).heating)
+                model.report_temperature(model.stop_target(), 2)
+                self.assertFalse(model.decide(2, True, 0).heating)
+
     def test_band_retains_observed_state(self):
         model = self.model(23.0)
         self.assertTrue(model.decide(600, True, 0).heating)
