@@ -4,7 +4,7 @@ from datetime import time
 import logging
 from math import isfinite
 from typing import Any
-from .peak_prediction import WEIGHTED_VERSION, valid_forecast
+from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, valid_forecast
 
 from .const import (
     DEFAULT_HOME_TEMPERATURE, DEFAULT_PREDICTION_MODE, DOMAIN, LATCHED_FAULTS,
@@ -306,7 +306,7 @@ def decode_state(
                                                  "hybrid_summary_peak", "off_learning_source", "sunrise_saving",
                                                  "off_control", "forecast_kind"})
                 or ("off_control" in comparison and not _valid_off_control(comparison["off_control"]))
-                or ("forecast_kind" in comparison and comparison["forecast_kind"] != WEIGHTED_VERSION)
+                or ("forecast_kind" in comparison and comparison["forecast_kind"] not in (WEIGHTED_VERSION, HYBRID_VERSION))
                 or ("off_model" in comparison and comparison["off_model"] not in OFF_MODELS)
                 or ("sunrise_saving" in comparison and type(comparison["sunrise_saving"]) is not bool)
                 or not isinstance(comparison["predictions"], dict)
