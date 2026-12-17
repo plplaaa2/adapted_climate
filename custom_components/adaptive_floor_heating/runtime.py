@@ -496,8 +496,7 @@ class HeatingRuntime:
         if self.climate_targets is not None and observed is not None and not resumed_on:
             self.actuator.request(False, retry=True)
         if self._pending_tracker_restore is not None:
-            if (self._ha_started and self._startup_sensor_ready and self._startup_heater_ready
-                    and self._pending_operating_state is None):
+            if self._tracker_restore_ready():
                 self._resolve_pending_tracker_restore(wall_now, observed, self.controller.temperature)
         else:
             initial_temperature = self.controller.temperature if self._startup_sensor_ready else None
@@ -613,6 +612,13 @@ class HeatingRuntime:
             if self.controller.mode != "off":
                 self.actuator.request(False, retry=True)
         return resumed_on
+
+    # Share normal restore readiness without changing forced restart-gap closure.
+    # Related: curve_learning.py, storage.py, test_restart_resume.py.
+    def _tracker_restore_ready(self) -> bool:
+        return (self._pending_tracker_restore is not None and self._ha_started
+                and self._startup_sensor_ready and self._startup_heater_ready
+                and self._pending_operating_state is None)
 
     def _resolve_pending_tracker_restore(
         self, wall_now: float, observed: bool | None, temperature: float | None, *,
@@ -1659,9 +1665,7 @@ class HeatingRuntime:
             task.add_done_callback(self._curve_tasks.discard)
         self._resolve_learning_outage(now, None)
         self._read_current_temperature(now)
-        if (self._ha_started and self._pending_tracker_restore is not None
-                and self._startup_sensor_ready and self._startup_heater_ready
-                and self._pending_operating_state is None):
+        if self._tracker_restore_ready():
             self._resolve_pending_tracker_restore(
                 time.time(), self.actuator.observed, self.controller.temperature,
             )
@@ -2601,9 +2605,7 @@ class HeatingRuntime:
             return
         # Apply the same checked snapshot to control and learning; related: controller.py.
         self.controller.report_temperature(temperature, now)
-        if (self._ha_started and self._pending_tracker_restore is not None
-                and self._startup_sensor_ready and self._startup_heater_ready
-                and self._pending_operating_state is None):
+        if self._tracker_restore_ready():
             self._resolve_pending_tracker_restore(wall_now, self.actuator.observed, temperature)
         optional_retry_only = in_settle and any_missing and was_sensor_ready and now < self._next_learning_sample
         if learn and not optional_retry_only:
@@ -2623,13 +2625,15 @@ class HeatingRuntime:
         elif learn and indoor_just_recovered:
             self._next_learning_sample = now + BUCKET_SECONDS
 
+    # Keep existing-model start and residual wait; OFF control belongs to the curve path.
+    # Related: off_response.py, curve_learning.py, tests/components/adaptive_floor_heating/test_runtime.py.
     def _apply_learned_prediction(self, decision: Decision, now: float) -> Decision:
-        """Apply learned early-start and curve-aware cutoff inside safety bounds."""
+        """Apply learned early-start and residual waiting inside safety bounds."""
         temperature = self.controller.temperature
         if temperature is None:
             return decision
 
-        # Aim residual cutoff/wait at the AUTO upper threshold; related: controller.py.
+        # Aim residual waiting at the AUTO upper threshold; related: controller.py.
         residual_target = self.controller.stop_target("auto")
         # A pending delayed response takes priority over predictive ON; related: off_response.py.
         if self.actuator.observed is False and decision.state in ("IDLE", "HEATING"):
@@ -2646,9 +2650,6 @@ class HeatingRuntime:
         if decision.state != "HEATING":
             return decision
         if self.actuator.observed is False:
-            learned_wait = self._wait_after_off(now, "existing")
-            if learned_wait is not None:
-                return learned_wait
             # Bound residual waiting to this observed coast; related: history.py.
             off_at = self.observation.off_at
             off_temperature = self.observation.off_temperature
@@ -2665,35 +2666,7 @@ class HeatingRuntime:
                 if predicted_peak >= residual_target:
                     return Decision(False, "PREDICTIVE_WAIT", off_at + peak_delay * 60)
             return decision
-        if (self.actuator.observed is not True
-                or now - self.actuator.changed_at < self.controller.settings.minimum_on_time):
-            return decision
-        # Predict OFF response from slope and learned equivalent time; related: off_response.py.
-        profile = self.observation.heating_profile(now, self.controller.settings.sensor_timeout)
-        if profile is None:
-            return decision
-        prediction = self.thermal_model.predict_off_response(
-            profile[0], self.observation.temperature_slope,
-            context=self.observation.off_context(now),
-            max_peak_wait_minutes=self.controller.settings.peak_observation_hours * 60,
-        )
-        if prediction is None:
-            return decision
-        predicted_peak = temperature + prediction.rise + self.prediction_bias["existing"]
-        self.off_prediction = {
-            "model": "existing", "predicted_peak": predicted_peak,
-            "peak_minutes": prediction.peak_minutes,
-            "confidence": self._prediction_confidence("existing")[0],
-            "comparison_count": self._prediction_confidence("existing")[1],
-            "model_confidence": prediction.confidence,
-            # Preserve the actual predictor's trajectory, never synthesize a display curve.
-            # Related: off_response.py and frontend/panel.js forecast display gating.
-            "trajectory": list(prediction.points), "generated_at": time.time(),
-            "temperature": temperature, "accepted_cycles": self.thermal_model.accepted_cycles,
-        }
-        if predicted_peak < residual_target:
-            return decision
-        return Decision(False, "PREDICTIVE_OFF")
+        return decision
 
     # Publish the actual ON evidence without changing the decision; related: curve_learning.py, climate.py, frontend/panel.js.
     def _predictive_start(self, decision: Decision, now: float) -> Decision:

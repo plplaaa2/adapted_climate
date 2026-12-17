@@ -2440,40 +2440,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.runtime.actuator.observed)
 
     async def test_auto_cutoff_uses_matching_curve_over_aggregate_fallback(self):
-        from custom_components.adaptive_floor_heating.history import CompletedCycle, TemperatureSample
-
         await self.runtime.async_start()
         self.write("sensor.room", "18")
         self.runtime.set_mode("auto")
         await self.settle()
-        self.write("sensor.room", "19.7")
-        now = self.hass.loop.time()
-        for _ in range(8):
-            self.runtime.thermal_model.add_cycle(CompletedCycle(
-                30, 1.2, 20, 0.5,
-                response_curve=((0, 0), (30, 0.1), (45, 0.3), (90, 0.8)),
-                coast_curve=((0, 0), (20, 1)), heating_duration_minutes=90,
-                slope_at_off=0.5,
-            ))
-        self.runtime.thermal_model.metrics["residual_rise"]["mean"] = 0.1
-        observation = self.runtime.observation
-        observation.heating_started = now - 5400
-        observation._on_start_temperature = 18.9
-        observation._on_samples = [
-            TemperatureSample(now - 5400, 18.9),
-            TemperatureSample(now - 2700, 19.325),
-            TemperatureSample(now, 19.7),
-        ]
-        observation.history.clear()
-        for elapsed in range(0, 2701, 300):
-            observation.history.add(now - 2700 + elapsed, 19.325 + elapsed / 2700 * .375)
-        self.runtime.actuator.changed_at = now - 5400
-        base = self.runtime.controller.decide(now, True, self.runtime.actuator.changed_at)
-        self.assertEqual(base.state, "HEATING")
-        self.assertEqual(self.runtime._apply_learned_prediction(base, now).state, "PREDICTIVE_OFF")
-        self.runtime.thermal_model.response_curves.clear()
-        self.runtime.thermal_model.off_response_profiles.clear()
-        self.assertEqual(self.runtime._apply_learned_prediction(base, now).state, "HEATING")
+        self.assertIs(self.runtime.actuator.observed, True)
+        with patch.object(self.runtime, "_apply_curve_prediction", return_value=None), \
+             patch.object(self.runtime, "_apply_learned_prediction") as legacy:
+            self.runtime.evaluate()
+            legacy.assert_not_called()
+        self.assertEqual(self.runtime.decision.state, "HEATING")
 
     async def test_auto_control_waits_for_residual_prediction_before_restart(self):
         from custom_components.adaptive_floor_heating.history import CompletedCycle
@@ -3734,8 +3710,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tracker.cycle.invalid_reason, "MANUAL_PRESET_CHANGE")
         self.assertIsNone(observation.off_at)
 
-    async def test_residual_target_tracks_auto_stop_offset_for_cutoff_and_wait(self):
-        # Check upper-target boundaries for both residual paths; related: runtime.py.
+    async def test_residual_target_tracks_auto_stop_offset_for_wait(self):
+        # Check upper-target boundaries for residual waiting; related: runtime.py.
         from custom_components.adaptive_floor_heating.controller import Decision
         from custom_components.adaptive_floor_heating.history import CompletedCycle
 
@@ -3757,18 +3733,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.runtime.observation.seed_heater(False)
                     self.runtime.observation.observe_heater(True, now - 1800, temperature)
                     self.runtime.observation.observe_heater(False, now - 1200, temperature)
-                    if on:
-                        self.seed_off_response(now, temperature)
-                    else:
+                    if not on:
                         # Reuse the condition-matched forecast captured at OFF, not an unrelated global mean.
                         self.runtime._off_predictions = {"existing": temperature + 1}
                         self.runtime._off_peak_deadlines = {"existing": now + 600}
                     result = self.runtime._apply_learned_prediction(
                         Decision(True, "HEATING"), now
                     )
-                    expected = "HEATING" if below else (
-                        "PREDICTIVE_OFF" if on else "PREDICTIVE_WAIT"
-                    )
+                    expected = "HEATING" if below or on else "PREDICTIVE_WAIT"
                     self.assertEqual(result.state, expected, (offset, on, below))
 
     async def test_heat_and_auto_are_distinct_control_modes(self):
