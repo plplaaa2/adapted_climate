@@ -1678,10 +1678,11 @@ class HeatingRuntime(PredictiveOffControl):
             else:
                 self.curve_fallback_reason = None
                 decision = curve_decision
-        # Apply the same start-bounded shortfall evidence to every predictive OFF path.
-        # Related: curve_learning.py, curve_storage.py.
+        # Honor the hybrid shortfall midpoint already checked by predictive control.
+        # Related: predictive_off_control.py, curve_learning.py, test_runtime.py.
         cycle = self.curve_tracker.cycle
         if (decision.state == "PREDICTIVE_OFF" and self.curve_store is not None and not self.sunrise_saving_active
+                and (self.hybrid_control_support or {}).get("action") != "early_off"
                 and cycle is not None and cycle.baseline is not None):
             minimum = self.curve_store.model.shortfall_minimum(
                 cycle.baseline, self._predictive_off_target(),

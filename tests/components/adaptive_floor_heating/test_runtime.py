@@ -2677,6 +2677,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible + 1).state, "PREDICTIVE_OFF")
             self.assertEqual(self.runtime.hybrid_control_support["action"], "early_off")
             self.assertEqual(self.runtime.runtime_off_plan["planned_minutes"], 42)
+            # Exercise the final decision and actuator command at the hybrid midpoint; related: runtime.py.
+            self.runtime.controller.mode = "auto"
+            with patch.object(self.hass.loop, "time", return_value=eligible - 1) as clock, \
+                    patch.object(self.runtime.controller, "decide", return_value=heating), \
+                    patch.object(self.runtime.actuator, "request") as request:
+                self.runtime.evaluate()
+                self.assertEqual(self.runtime.decision.state, "HEATING")
+                self.assertEqual(self.runtime.hybrid_control_support["reason"], "BELOW_MEASURED_RUNTIME")
+                request.assert_called_with(True, predictive_start=False)
+                clock.return_value = eligible + 1
+                self.runtime.evaluate()
+                self.assertEqual(self.runtime.decision.state, "PREDICTIVE_OFF")
+                self.assertEqual(self.runtime.hybrid_control_support["action"], "early_off")
+                request.assert_called_with(False, predictive_start=False)
             with patch.object(self.runtime, "_hybrid_peak", return_value=(None, 0)):
                 self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible + 1).state, "HEATING")
                 cutoff = self.runtime.actuator.changed_at + 42 * 60
