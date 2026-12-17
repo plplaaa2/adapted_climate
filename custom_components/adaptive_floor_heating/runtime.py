@@ -1596,8 +1596,8 @@ class HeatingRuntime(PredictiveOffControl):
         sunrise_daylight = sunrise_daylight and sunrise_ready
         if sunrise_active != self._sunrise_active or sunrise_daylight != self._sunrise_daylight:
             self._sunrise_active = sunrise_active
+            # Keep the same ON reservation across sunrise changes; related: predictive_off_control.py.
             self._sunrise_daylight = sunrise_daylight
-            self._clear_runtime_off_schedule()
         waiting_for_climate_off = (
             self.climate_targets is not None and not self.actuator.desired
             and self.actuator.observed is True
@@ -1648,16 +1648,22 @@ class HeatingRuntime(PredictiveOffControl):
             "heating" if self.actuator.observed is True else "blocked"}
         # The thermostat and safety decisions take priority over the runtime schedule.
         # Related: controller.py, _runtime_cutoff_decision.
-        if decision.state not in ("HEATING", "STARTUP_HOLD") or self.actuator.observed is not True:
+        # Preserve the deadline through temporary sensor loss; related: predictive_off_control.py.
+        if ((self.actuator.observed is False and not self._startup_held_on)
+                or self.controller.mode != "auto"):
             self._clear_runtime_off_schedule()
-        # Resume hybrid evaluation only after an extended plan has a valid live cycle.
+        # Resume ordinary and extended plans after live evidence returns.
         # Related: predictive_off_control.py, storage.py, test_restart_resume.py.
         restored_cycle = self.curve_tracker.cycle
         if (self._restored_runtime_off_plan and self.runtime_off_plan
-                and self.runtime_off_plan.get("extension_minutes", 0) > 0
+                and self.curve_store is not None and not self._curve_storage_failed
+                and self._runtime_off_started_at == self.actuator.changed_at
+                and self.actuator.observed is True and restored_cycle is not None
+                and restored_cycle.off_at is None and self.curve_store.model.peak_samples
+                and not self._learning_reset_pending
                 and self._ha_started and self._startup_sensor_ready and self._startup_heater_ready
                 and self.controller.mode == "auto" and decision.state == "HEATING"
-                and restored_cycle is not None and restored_cycle.baseline is not None
+                and restored_cycle.baseline is not None
                 and restored_cycle.invalid_reason in (None, "AWAY_CYCLE")):
             self._restored_runtime_off_plan = False
         if (self._restored_runtime_off_plan and self._runtime_off_planned_at is not None
@@ -1665,14 +1671,18 @@ class HeatingRuntime(PredictiveOffControl):
             # Preserve the committed cutoff after restart without rerunning forecast aggregation.
             # Related: storage.py, controller.py, test_restart_resume.py.
             if now >= self._runtime_off_planned_at:
-                self._clear_runtime_off_schedule(completed=True)
                 decision = Decision(False, "PREDICTIVE_OFF")
             else:
                 decision = Decision(True, decision.state, self._runtime_off_planned_at)
         elif self.controller.mode == "auto" and not self._learning_reset_pending and decision.state != "STARTUP_HOLD":
             curve_decision = self._safe_model_prediction("curve", decision, now)
             if curve_decision is None:
-                self._clear_runtime_off_schedule()
+                # Retain the committed stop when model evidence disappears; related: storage.py.
+                if (self.runtime_off_plan and self._runtime_off_started_at == self.actuator.changed_at
+                        and self.actuator.observed is True and decision.state == "HEATING"):
+                    deadline = self._runtime_off_planned_at
+                    decision = (Decision(True, "HEATING", deadline) if now < deadline
+                                else Decision(False, "PREDICTIVE_OFF"))
                 if self._curve_storage_failed:
                     self.curve_fallback_reason = "CURVE_STORAGE_ERROR"
                 elif (self.actuator.observed is True and decision.state == "HEATING"
@@ -1689,18 +1699,11 @@ class HeatingRuntime(PredictiveOffControl):
             else:
                 self.curve_fallback_reason = None
                 decision = curve_decision
-        # Honor the hybrid shortfall midpoint already checked by predictive control.
-        # Related: predictive_off_control.py, curve_learning.py, test_runtime.py.
+        # A retained deadline still drives control without an interpolated peak; related: predictive_off_control.py.
+        if self.runtime_off_plan and self.hybrid_control_support is None and self.actuator.observed is True:
+            self.hybrid_control_support = self._reservation_control(
+                self.runtime_off_plan, decision.state == "PREDICTIVE_OFF")
         cycle = self.curve_tracker.cycle
-        if (decision.state == "PREDICTIVE_OFF" and self.curve_store is not None and not self.sunrise_saving_active
-                and (self.hybrid_control_support or {}).get("action") != "early_off"
-                and cycle is not None and cycle.baseline is not None):
-            minimum = self.curve_store.model.shortfall_minimum(
-                cycle.baseline, self._predictive_off_target(),
-                self.curve_tracker.heating_weather(time.time()), time.time(), started_at=cycle.started_at)
-            if now - self.actuator.changed_at < minimum * 60:
-                self.curve_fallback_reason = "PREVIOUS_HEATING_SHORTFALL"
-                decision = Decision(True, "HEATING", self.actuator.changed_at + minimum * 60)
         if self._learning_reset_in_progress and decision.heating:
             decision = Decision(False, "IDLE")
         if waiting_for_climate_off and decision.heating:
@@ -1757,6 +1760,12 @@ class HeatingRuntime(PredictiveOffControl):
                 fault_stop or decision.state == "MAXIMUM_RUNTIME_LIMIT"
                 or self._runtime_limit_stop_pending or startup_forced_off
             )
+            # Report the final actuator gate; related: frontend/panel.js.
+            if self.hybrid_control_support:
+                if protective_stop or (not decision.heating and decision.state != "PREDICTIVE_OFF"):
+                    self.hybrid_control_support.update(action="override_off", reason=decision.state)
+                elif target_buffered or response_buffered:
+                    self.hybrid_control_support.update(action="buffered", reason=None)
             if (not target_buffered and not response_buffered) or protective_stop:
                 self.actuator.request(decision.heating, predictive_start=decision.state == "PREDICTIVE_ON")
         if self._timer is not None:

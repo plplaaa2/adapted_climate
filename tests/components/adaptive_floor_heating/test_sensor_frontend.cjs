@@ -165,8 +165,18 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await field("last-off-model").textContent(),"가동합산 모델");
   assert.equal(await field("last-off-decision").textContent(),"목표 23.5 °C · 예상 최고 23.9 °C · 초기 예약보다 1.5분 늦게 정지 요청");
   assert.equal(await field("comparison-count").textContent(),"4회");
+  // Verify initial and final deadlines independently; related: panel.js, runtime.py.
+  await page.evaluate(()=>{
+    const last=window.hass.states["climate.room"].attributes.last_off_prediction;
+    last.advance_minutes=1;
+    last.off_control={action:"early_off",forecast_available:true,comparable_cycles:4,original_planned_minutes:42,
+      planned_minutes:47,extension_minutes:5,extension_limit:8.4,extension_remaining:3.4};
+    window.panel.hass={...window.hass};
+  });
+  assert.match(await field("last-off-decision").textContent(),/초기 예약보다 4.0분 늦게.*최종 예약보다 1.0분 일찍.*잔여 3.40분/);
   await page.evaluate(()=>{
     const attrs=window.hass.states["climate.room"].attributes;
+    delete attrs.last_off_prediction.off_control;
     attrs.last_off_prediction.off_learning_source="long_term";
     attrs.start_prediction={status:"waiting",predicted_minimum:22.6,threshold:22.5,response_delay_minutes:15,
       cooling_delta:-.25,cooling_source:"outdoor",outdoor_group:"COLD",cooling_layers:["blended"]};

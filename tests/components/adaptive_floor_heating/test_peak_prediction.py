@@ -84,6 +84,11 @@ class HybridPeakTests(unittest.TestCase):
         self.assertEqual(cold["outdoor_status"], "learned")
         self.assertEqual(predict(rows, outdoor=-5.11)["outdoor_correction"], 0)
         self.assertEqual(warm["outdoor_status"], "learned")
+        # Separate selected rows from all outdoor records; related: peak_prediction.py, panel.js.
+        self.assertEqual((cold["outdoor_radius"], cold["outdoor_selected_samples"]), (1, 6))
+        self.assertEqual((warm["outdoor_radius"], warm["outdoor_selected_samples"], warm["outdoor_samples"]), (5, 3, 6))
+        self.assertTrue(valid_forecast(warm))
+        self.assertTrue(valid_forecast({k: v for k, v in warm.items() if k not in ("outdoor_radius", "outdoor_selected_samples")}))
         self.assertEqual(predict(rows, outdoor=5.01)["outdoor_status"], "untrained")
         self.assertLessEqual(abs(cold["outdoor_correction"]), .3)
         self.assertTrue(valid_forecast(predict(outdoor=-60, temperature=22, bias=.5)))
@@ -93,7 +98,12 @@ class HybridPeakTests(unittest.TestCase):
         value = predict(training(False))
         self.assertEqual(value['outdoor_status'], 'untrained')
         self.assertEqual(value['outdoor_correction'], 0)
-        self.assertIsNone(predict(training()[:2]))
+        evidence = {}
+        self.assertIsNone(predict(training()[:2], evidence=evidence))
+        self.assertEqual(evidence["reason"], "TOO_FEW_CYCLES")
+        rows = [sample(20, 20.2, 21, 60, 5, i) for i in (10, 20, 30)]
+        self.assertIsNone(predict(rows, evidence=evidence))
+        self.assertEqual(evidence["reason"], "NO_DURATION_BRACKET")
         self.assertIsNone(predict(minutes=10))
         self.assertIsNone(predict(temperature=float('nan')))
 

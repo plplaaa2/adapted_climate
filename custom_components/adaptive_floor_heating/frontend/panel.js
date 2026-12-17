@@ -11,16 +11,44 @@ function afhForecastModel(forecast) {
 function afhOffControlText(control, english) {
   if (!control || !Number.isInteger(control.comparable_cycles)) return [];
   const actions = english
-    ? {early_off:"Stopped before schedule",plan_off:"Stopped on schedule",keep_plan:"Scheduled stop retained",base_control:"Basic temperature control"}
-    : {early_off:"예정 시각보다 일찍 정지",plan_off:"기존 OFF 계획에 따라 정지",keep_plan:"기존 OFF 계획 유지",base_control:"기본 온도 제어"};
+    ? {extend_plan:"Schedule extended",buffered:"Command deferred",override_off:"Control override OFF",early_off:"Stopped before schedule",plan_off:"Stopped on schedule",keep_plan:"Scheduled stop retained",base_control:"Basic temperature control"}
+    : {extend_plan:"예약 연장",buffered:"명령 대기",override_off:"우선 제어로 정지",early_off:"예정 시각보다 일찍 정지",plan_off:"기존 OFF 계획에 따라 정지",keep_plan:"기존 OFF 계획 유지",base_control:"기본 온도 제어"};
   const reasons = english
-    ? {BELOW_MEASURED_RUNTIME:"Waiting for the measured runtime floor",NO_RUNTIME_PLAN:"No runtime plan",BELOW_TARGET:"Predicted peak below target"}
-    : {BELOW_MEASURED_RUNTIME:"실측 근거의 최소 가동시간 대기",NO_RUNTIME_PLAN:"가동시간 계획 없음",BELOW_TARGET:"예상 최고온도가 목표 미만"};
+    ? {EXTENSION_LIMIT:"Extension limit reached",MAXIMUM_RUNTIME_LIMIT:"Maximum runtime limit",BELOW_MEASURED_RUNTIME:"Waiting for the measured runtime floor",NO_RUNTIME_PLAN:"No runtime plan",BELOW_TARGET:"Predicted peak below target"}
+    : {EXTENSION_LIMIT:"누적 연장 한도 도달",MAXIMUM_RUNTIME_LIMIT:"최대 연속 가동시간 제한",BELOW_MEASURED_RUNTIME:"실측 근거의 최소 가동시간 대기",NO_RUNTIME_PLAN:"가동시간 계획 없음",BELOW_TARGET:"예상 최고온도가 목표 미만"};
   const count = control.comparable_cycles;
   const comparable = english ? `Comparable cycles: ${count}` : `유사 사례 ${count}회`;
-  const reason = control.forecast_available ? reasons[control.reason]
-    : english ? "Residual prediction withheld" : "잔열 예측 보류";
-  return [actions[control.action], comparable, reason].filter(Boolean);
+  // Explain missing interpolation from the actual forecast; related: peak_prediction.py.
+  const withheld = english
+    ? {INVALID_DURATION_OR_INPUT:"Duration or input unavailable",TOO_FEW_CYCLES:"Fewer than three cycles",NO_NEARBY_CYCLES:"No similar durations",NO_DURATION_BRACKET:"Cannot interpolate at this duration"}
+    : {INVALID_DURATION_OR_INPUT:"가동시간 또는 입력 조건 미충족",TOO_FEW_CYCLES:"완료 표본 3회 미만",NO_NEARBY_CYCLES:"유사 가동시간 표본 없음",NO_DURATION_BRACKET:"현재 가동시간에서 공통곡선 보간 불가"};
+  const reason = reasons[control.reason] || (!control.forecast_available && (withheld[control.reason] ||
+    (english ? "Residual prediction withheld" : "잔열 예측 보류")));
+  // Use the exact budget considered by control; related: predictive_off_control.py.
+  const parts = [actions[control.action], comparable, reason].filter(Boolean);
+  const countAccepted = control.reserved_runtime_shutdown_limits?.accepted_cycles;
+  if (Number.isFinite(control.extension_minutes) && Number.isFinite(control.extension_limit) && Number.isFinite(control.extension_remaining)) {
+    const countText = Number.isInteger(countAccepted) ? countAccepted : "—";
+    const budget = [control.extension_minutes, control.extension_limit, control.extension_remaining].map(n => n.toFixed(2));
+    parts.push(english ? `Accepted cycles ${countText} · extension ${budget[0]} / ${budget[1]} min · remaining ${budget[2]} min`
+      : `누적 학습 ${countText}회 · 연장 ${budget[0]} / 한도 ${budget[1]}분 · 잔여 ${budget[2]}분`);
+    if (Number.isFinite(control.peak_deficit)) parts.push((english ? "Peak deficit " : "예상 미달 ") + control.peak_deficit.toFixed(2) + "°C");
+    if (control.extension_minutes > 0) parts.push((english ? "Final plan " : "연장 후 예약 ") + control.planned_minutes.toFixed(2) + (english ? " min" : "분"));
+  }
+  return parts;
+}
+
+// Stored advance is relative to the final deadline; related: runtime.py, storage.py.
+function afhStopTiming(record, english) {
+  const used = record.off_control?.extension_minutes || 0;
+  const describe = (name, delta) => {
+    const amount = Math.abs(delta).toFixed(1);
+    if (!Number(amount)) return english ? `Stop requested on ${name} schedule` : `${name} 예약과 동일`;
+    return english ? `Stop requested ${amount} min ${delta > 0 ? "before" : "after"} ${name} schedule`
+      : `${name} 예약보다 ${amount}분 ${delta > 0 ? "일찍" : "늦게"} 정지 요청`;
+  };
+  const initial = describe(english ? "initial" : "초기", record.advance_minutes - used);
+  return used ? initial + " · " + describe(english ? "final" : "최종", record.advance_minutes) : initial;
 }
 // Show what set the reserved runtime; related: runtime.py and storage.py.
 function afhRuntimePlanEvidence(control, english) {
@@ -31,7 +59,7 @@ function afhRuntimePlanEvidence(control, english) {
     : {model:"모델 계산값 적용",shortfall:"목표 미달 보정 적용",configured_minimum:"설정 최소 가동시간 적용",average_floor:"평균 가동시간 하한 적용",measured_support:"실측 가동시간 하한 적용",long_term_bracket:"장기 학습 가동시간 하한 적용"};
   const reason = Object.hasOwn(reasons, limits.planned_by) ? reasons[limits.planned_by] : null;
   if (!reason) return null;
-  const model = limits.model_minutes.toFixed(1), planned = control.planned_minutes.toFixed(1);
+  const model = limits.model_minutes.toFixed(1), planned = (control.original_planned_minutes ?? control.planned_minutes).toFixed(1);
   const plan = english ? `Model estimate ${model} min → ${reason} → planned stop ${planned} min`
     : `모델 계산 ${model}분 → ${reason} → 정지 계획 ${planned}분`;
   if (!Number.isFinite(limits.shortfall_relief_minutes) || limits.shortfall_relief_minutes <= 0) return plan;
@@ -941,19 +969,15 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     put("last-off-model", AFH_OFF_MODEL_LABELS[afhForecastModel(last)] || "기록 없음");
     const lastDetails = last ? [`예상 최고 ${temperature(last.predictions.curve)}`] : [];
     if (numeric(last?.decision_target)) lastDetails.unshift(`목표 ${temperature(last.decision_target)}`);
-    if (numeric(last?.advance_minutes)) {
-      const difference = Math.abs(last.advance_minutes).toFixed(1);
-      lastDetails.push(Number(difference) === 0 ? "초기 예약과 동일" :
-        `초기 예약보다 ${difference}분 ${last.advance_minutes > 0 ? "일찍" : "늦게"} 정지 요청`);
-    }
     const lastControl = !unavailable ? off.off_control : null;
     const english = /^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
+    if (numeric(last?.advance_minutes)) lastDetails.push(afhStopTiming(last, english));
     if (lastControl) {
       const planEvidence = afhRuntimePlanEvidence(lastControl, english);
       if (planEvidence) {
         lastDetails.push(planEvidence);
       } else if (numeric(lastControl.planned_minutes)) {
-        const initial = lastControl.planned_minutes.toFixed(1);
+        const initial = (lastControl.original_planned_minutes ?? lastControl.planned_minutes).toFixed(1);
         lastDetails.push(english ? `Initial runtime: ${initial} min` : `초기 가동 계획 ${initial}분`);
       }
       lastDetails.push(...afhOffControlText(lastControl, english));
@@ -1047,13 +1071,19 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       note.textContent += " 전체 보정 ±0.5°C, 최종 잔열 0~5°C.";
       if (english) note.textContent = `Completed ${breakdown.sample_count} · Similar duration ${breakdown.nearby_samples} · Outdoor samples ${breakdown.outdoor_samples}. ` + ({missing:"Outdoor input missing: correction is zero.",untrained:"Insufficient outdoor evidence: correction is zero.",learned:"Outdoor correction supported by observations."}[breakdown.outdoor_status] || "") + (breakdown.calibration_samples < 4 ? " Insufficient heating response evidence: correction is zero." : "") + " Total correction ±0.5°C; final residual 0–5°C.";
       if (heating && attrs.learning_summary?.hybrid_comparison_count === 0) note.textContent += english ? " No confirmed hybrid comparison: error correction is zero." : " 확정된 hybrid 비교 없음: 오차 보정 0.";
+      // Show the selected weather band separately from all observations; related: peak_prediction.py.
+      if (numeric(breakdown.outdoor_selected_samples)) {
+        const radius = numeric(breakdown.outdoor_radius) ? ` ±${breakdown.outdoor_radius}°C` : "";
+        note.textContent += english ? ` Outdoor correction${radius} used ${breakdown.outdoor_selected_samples} samples.`
+          : ` 외기 보정${radius} 적용 표본 ${breakdown.outdoor_selected_samples}회.`;
+      }
       sumBox.append(list,note);
     }
     if (unavailable) explanation.textContent = "Climate 상태를 사용할 수 없어 현재 예측 판단을 표시할 수 없습니다.";
     else if (status === "fault") explanation.textContent = "센서 또는 제어 오류를 확인하세요.";
     else if (heating && fallback === "PREVIOUS_HEATING_SHORTFALL") explanation.textContent = "유사 조건의 이전 운전에서 목표에 미달해 예측 정지를 보류합니다.";
     else if (heating && status === "minimum_on") explanation.textContent = "최소 가동시간이 끝날 때까지 예측 정지를 보류합니다.";
-    else if (heating && fallback === "CURVE_STORAGE_ERROR") explanation.textContent = "학습 저장소를 사용할 수 없어 기본 온도 제어를 사용합니다.";
+    else if (heating && !numeric(initialMinutes) && fallback === "CURVE_STORAGE_ERROR") explanation.textContent = "학습 저장소를 사용할 수 없어 기본 온도 제어를 사용합니다.";
     else if (heating && attrs.hybrid_control_support?.forecast_available === false) explanation.textContent =
       numeric(initialMinutes) ? "잔열 예측 근거가 부족해 기존 OFF 계획을 유지합니다." : "잔열 예측 근거가 부족해 기본 온도 제어를 사용합니다.";
     else if (heating && (fallback === "INSUFFICIENT_OFF_MODEL_DATA" || fallback === "INSUFFICIENT_RUNTIME_SAMPLES")) explanation.textContent = "이번 회차의 OFF 모델에 필요한 학습 근거가 부족해 기본 온도 제어를 사용합니다.";
@@ -1385,7 +1415,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         if (planEvidence) {
           metadata.push([english ? "Runtime plan basis" : "정지 계획 근거", planEvidence]);
         } else if (numeric(control.planned_minutes)) {
-          const minutes = control.planned_minutes.toFixed(1);
+          const minutes = (control.original_planned_minutes ?? control.planned_minutes).toFixed(1);
           metadata.push(["초기 OFF 계획",english ? `${minutes} min` : `${minutes}분`]);
         }
         for (const [label,value] of metadata) {
@@ -2690,7 +2720,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const liveModel = AFH_OFF_MODEL_LABELS[attrs.active_off_model];
     // Plot the retained plan as a reference for the live decision; related: runtime.py, climate.py.
     const planned = heating && Number.isFinite(attrs.runtime_off_plan?.planned_off_at)
-      ? attrs.runtime_off_plan.planned_off_at * 1000 : null;
+      ? (attrs.runtime_off_plan.planned_off_at - (attrs.runtime_off_plan.extension_minutes || 0) * 60) * 1000 : null;
     const holdReason = heating ? ({BELOW_MEASURED_RUNTIME:"실측 최소 가동시간 대기",
       INSUFFICIENT_DURATION_SUPPORT:"가동시간 양쪽의 유사 회차 부족",
       INSUFFICIENT_HYBRID_EVIDENCE:"가동합산 예측 근거 부족"})[attrs.hybrid_control_support?.reason] : null;
@@ -2779,9 +2809,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if (holdReason) summary+=` · 가동합산 보류 (${holdReason})`;
       if (Number.isFinite(lastStop?.off_at) && Number.isFinite(lastStop.advance_minutes)
           && lastStop.off_at * 1000 >= this.historyStart && lastStop.off_at * 1000 <= this.historyEnd) {
-        const difference = Math.abs(lastStop.advance_minutes).toFixed(1);
-        summary += Number(difference) === 0 ? " · 마지막 정지 요청은 초기 예약과 동일" :
-          ` · 마지막 정지 요청은 초기 예약보다 ${difference}분 ${lastStop.advance_minutes > 0 ? "일찍" : "늦게"}`;
+        summary += " · 마지막 정지 요청은 " + afhStopTiming(lastStop, false);
       }
       if(Number.isFinite(comparison?.predictions?.curve) && Number.isFinite(comparison?.actual_peak)){
         const difference=(comparison.actual_peak-comparison.predictions.curve)*(unit==="°F"?1.8:1);

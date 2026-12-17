@@ -903,8 +903,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertAlmostEqual(after["hybrid_feedback"]["bias"], .02)
         self.runtime.curve_store = None
 
-    # Recalculate a runtime reservation when the local window changes; related: runtime.py.
-    async def test_sunrise_runtime_fallback_replans_against_lower_target(self):
+    # A model transition must not reset the extension budget; related: runtime.py.
+    async def test_sunrise_transition_preserves_initial_reservation(self):
         from datetime import time
         from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
 
@@ -930,7 +930,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.runtime.evaluate()
             self.assertEqual(self.runtime._predictive_off_target(), 20)
             self.assertEqual(self.runtime.active_off_model, "runtime")
-            self.assertLess(self.runtime._runtime_off_planned_at, initial)
+            self.assertEqual(self.runtime._runtime_off_planned_at, initial)
         self.runtime.curve_store = None
 
     # Verify legacy weather-free rows still reserve a cutoff without old error bias.
@@ -2680,7 +2680,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime._next_sensor_check = now + 300
         model.load_runtime_samples([(25, .7), (50, 2), (100, 3)])
         self.runtime.runtime_off_plan = {"model": "runtime", "planned_minutes": 50,
-            "planned_off_at": wall + 301, "off_learning_source": "global", "outdoor_temperature": None}
+            "planned_off_at": wall + 301, "off_learning_source": "global", "outdoor_temperature": None,
+            "runtime_shutdown_limits": {"accepted_cycles": 9}}
         with patch.object(self.runtime, "_hybrid_peak", return_value=({"predicted_peak": 22.5}, 4)), \
              patch("custom_components.adaptive_floor_heating.predictive_off_control.time.time", return_value=wall) as clock:
             self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now)
@@ -2694,6 +2695,83 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             clock.return_value = wall + 301
             self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now + 301)
             self.assertEqual(self.runtime.runtime_off_plan["extension_minutes"], 10)
+
+    # Verify final requests across restart and shifting weather; related: runtime.py, storage.py.
+    async def test_weather_shift_cannot_reopen_a_completed_extension(self):
+        import time
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+        from custom_components.adaptive_floor_heating.peak_prediction import sample
+        from custom_components.adaptive_floor_heating.storage import _valid_off_control
+
+        await self.start_heating()
+        r = self.runtime
+        now, wall = self.hass.loop.time(), time.time()
+        r.controller.mode = "auto"
+        r.controller.target = 23
+        r.controller.settings = Settings(hot_tolerance=.5, minimum_on_time=0, minimum_off_time=0)
+        r.actuator.changed_at = now - 36 * 60
+        model = CurveStandards()
+        model.peak_samples = [sample(21, 22.5, 22.8, d, 5, wall - 8000 - d)
+                              for d in (25, 26, 34, 35, 44, 45, 52, 54, 60, 65, 70)]
+        model.load_runtime_samples([(25, .7), (28, 1.2), (45, 1.6), (70, 2.1)])
+        model.shortfall_samples = [(37, 22.2, 23.5, None, wall-8000), (50, 22.2, 23.5, 6, wall-9000)]
+        r.curve_store = SimpleNamespace(model=model)
+        r.curve_tracker.cycle = CurveCycle("act", wall-2160, "THRESHOLD_START", "BALANCED",
+                                           "WARM_HEATING", 22.2, 22.5, wall, wall+300)
+        with (patch.object(r.actuator, "request") as request, patch.object(self.hass.loop, "time") as clock,
+              patch("time.time") as wallclock, patch.object(r.curve_tracker, "heating_weather") as weather):
+            for minute, expected in ((36, 42), (37, 47), (42, 50.4), (46, 50.4), (50.4, 50.4), (51, 50.4)):
+                clock.return_value = now + (minute-36)*60
+                wallclock.return_value = wall + (minute-36)*60
+                r._next_sensor_check = now + (((minute-36)//5)+1)*300
+                r._curve_cleanup_at = clock.return_value + 500
+                r.controller.report_temperature(22.5, clock.return_value)
+                weather.return_value = 4.9 if minute < 42 else 5.1
+                if minute == 37:
+                    r._restored_runtime_off_plan = True
+                r.evaluate()
+                control = r.hybrid_control_support
+                self.assertTrue(_valid_off_control(control))
+                self.assertAlmostEqual(control["planned_minutes"], expected)
+                self.assertAlmostEqual(control["original_planned_minutes"], 42)
+                self.assertEqual(request.call_args.args[0], minute < 50.4)
+                if minute >= 50.4:
+                    self.assertEqual(control["action"], "plan_off")
+                    self.assertEqual(control["reason"], "EXTENSION_LIMIT")
+        r._predictive_stop = r.off_prediction = r.curve_store = None
+
+    # A local curve shorter than the binding floor must fall back; related: predictive_off_control.py.
+    async def test_weather_curve_must_cover_average_floor(self):
+        import time
+        from custom_components.adaptive_floor_heating.controller import Decision
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+
+        await self.start_heating()
+        now, wall = self.hass.loop.time(), time.time()
+        r = self.runtime
+        r.controller.settings = Settings(minimum_on_time=0, minimum_off_time=0)
+        r.actuator.changed_at = now - 900
+        model = CurveStandards()
+        model.load_runtime_samples([(20, .6, 10, 5, wall-10000), (25, 1.1, 10, 5, wall-9000),
+                                    (30, 1.6, 10, 5, wall-8000), (55, 2.1, 10, 20, wall-7000)])
+        model.runtime_average_samples = [60]*10
+        model.runtime_accepted_cycles = 12
+        cycle = CurveCycle("act", wall-900, "THRESHOLD_START", "BALANCED", "WARM_HEATING",
+                           22.2, 22.5, wall, wall+300)
+        with patch.object(r, "_optional_temperature", return_value=5):
+            r._apply_runtime_off(Decision(True, "HEATING"), now, False, 23, 22.5, cycle, model)
+        self.assertFalse(r.off_prediction["outdoor_conditioned"])
+        self.assertAlmostEqual(r.runtime_off_plan["planned_minutes"], 36)
+
+    # Check percentage boundaries independently of the learning floor; related: predictive_off_control.py.
+    async def test_extension_deficit_steps(self):
+        for count, deficit, expected in ((None, .6, 10), (9, .01, 20), (10, .099, 10),
+                                         (10, .1, 11), (11, .3, 13), (12, .8, 15)):
+            plan = {"planned_minutes": 105, "original_planned_minutes": 100, "extension_minutes": 5,
+                    "runtime_shutdown_limits": {"accepted_cycles": count, "correction_reduction": .05}}
+            cap, remaining = self.runtime._extension_budget(plan, deficit)
+            self.assertAlmostEqual(cap, expected)
+            self.assertAlmostEqual(remaining, expected - 5)
 
     async def test_hybrid_can_advance_supported_plan_at_auto_peak_target(self):
         """Use the hybrid forecast for an earlier stop within the active reservation."""
@@ -3186,6 +3264,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         result = self.runtime._apply_curve_prediction(base, now)
         self.assertEqual(result.state, "PREDICTIVE_OFF")
         self.assertAlmostEqual(self.runtime.off_prediction["predicted_peak"], 20.04)
+        # Simulate the explicit target change handled by runtime.py.
+        self.runtime._clear_runtime_off_schedule()
         self.runtime.controller.target = 20.4
         planned = self.runtime._apply_curve_prediction(base, now)
         self.assertTrue(planned.heating)
@@ -3293,6 +3373,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 ("home", None),
                 ("away", "AWAY_CYCLE"),
             ):
+                self.runtime._clear_runtime_off_schedule()
                 self.runtime.curve_tracker.cycle.preset = preset
                 self.runtime.curve_tracker.cycle.invalid_reason = invalid_reason
                 self.runtime.controller.settings = replace(self.runtime.controller.settings, minimum_on_time=39*60)
@@ -3305,6 +3386,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(self.runtime.off_prediction["off_model"], "runtime")
                 fault = Decision(False, "FAULT")
                 self.assertEqual(self.runtime._apply_curve_prediction(fault, now), fault)
+            self.runtime._clear_runtime_off_schedule()
             self.runtime.controller.target = 24
             self.assertIsNone(self.runtime._apply_curve_prediction(base, now))
         self.runtime.curve_store = None
