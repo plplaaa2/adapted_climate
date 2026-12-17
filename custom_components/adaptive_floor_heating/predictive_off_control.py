@@ -16,7 +16,7 @@ class PredictiveOffControl:
     """Implement OFF planning against the owning runtime state; related: runtime.py."""
 
     # Apply the common duration curve and independent corrections; related: peak_prediction.py, runtime.py.
-    def _hybrid_peak(self, now: float) -> tuple[dict | None, int]:
+    def _hybrid_peak(self, now: float, *, evidence=None) -> tuple[dict | None, int]:
         """Estimate the hybrid peak from completed observations."""
         cycle = self.curve_tracker.cycle
         if self.curve_store is None or cycle is None or cycle.invalid_reason not in (None, "AWAY_CYCLE"):
@@ -29,7 +29,7 @@ class PredictiveOffControl:
                 minutes=max(0, (wall_now - cycle.started_at) / 60),
                 outdoor=self._optional_temperature(self.outdoor_sensor, now), now=wall_now,
                 bias=self.hybrid_feedback["bias"] if self.hybrid_feedback["errors"] else 0,
-                calibration=self._hybrid_calibration,
+                calibration=self._hybrid_calibration, evidence=evidence,
             )
             return result, result["nearby_samples"] if result else 0
         except Exception as err:
@@ -78,55 +78,42 @@ class PredictiveOffControl:
                     return Decision(True, "HEATING", self._runtime_off_planned_at)
                 if minimum_on:
                     return Decision(True, "WAIT_MIN_ON", self.actuator.changed_at + self.controller.settings.minimum_on_time)
-                self._clear_runtime_off_schedule(completed=True)
                 return Decision(False, "PREDICTIVE_OFF")
             return None
         target = self._predictive_off_target()
         if cycle.invalid_reason not in (None, "AWAY_CYCLE"):
             return None
-        # Extend only an existing reservation using the current hybrid evidence.
-        # Related: runtime.py, storage.py, peak_prediction.py, test_runtime.py.
-        forecast, comparable = self._hybrid_peak(now)
+        # Budget only the final peak deficit against the first reservation.
+        # Related: storage.py, runtime.py, frontend/panel.js.
+        evidence = {}
+        forecast, comparable = self._hybrid_peak(now, evidence=evidence)
         plan = self.runtime_off_plan
-        if (plan is not None and self._runtime_off_planned_at is not None
+        deficit = max(0.0, target - forecast["predicted_peak"]) if forecast else None
+        extra = 0.0
+        if (plan and self._runtime_off_planned_at is not None
                 and self._runtime_off_started_at == self.actuator.changed_at
-                and -2 <= self._runtime_off_planned_at - now <= 300
-                and forecast is not None and forecast["predicted_peak"] < target):
-            limits = plan.get("runtime_shutdown_limits") or {}
-            count = limits.get("accepted_cycles") or 0
-            correction = min(.05, max(0.0, limits.get("correction_reduction") or 0)) if count >= 10 else 0
-            original = plan.get("original_planned_minutes", plan["planned_minutes"])
-            cap = original * (.2 if count < 10 else .1 + correction)
-            used = plan.get("extension_minutes", 0.0)
+                and -2 <= self._runtime_off_planned_at - now <= 300 and deficit
+                and self._predictive_stop is None and self.actuator.pending is not False):
+            _, remaining = self._extension_budget(plan, deficit)
             check = round(time.time() + (self._next_sensor_check or now) - now)
-            remaining = max(0.0, cap - used)
-            maximum = self._maximum_on_deadline
-            if maximum is not None:
-                remaining = min(remaining, max(0.0, (maximum - self._runtime_off_planned_at) / 60))
-            if remaining > 0 and plan.get("extension_check") != check:
+            if remaining > 1e-8 and plan.get("extension_check") != check:
                 extra = min(5.0, remaining)
-                plan["original_planned_minutes"] = original
-                plan["extension_minutes"] = used + extra
+                plan.setdefault("original_planned_minutes", plan["planned_minutes"])
+                plan["extension_minutes"] = plan.get("extension_minutes", 0.0) + extra
                 plan["extension_check"] = check
                 plan["planned_minutes"] += extra
                 self._runtime_off_planned_at += extra * 60
                 plan["planned_off_at"] += extra * 60
-        original_plan = self.runtime_off_plan
         runtime_decision = self._apply_runtime_off(decision, now, minimum_on, target, temperature, cycle, model)
         plan = self.runtime_off_plan
-        if runtime_decision is not None and runtime_decision.state == "PREDICTIVE_OFF":
-            plan = original_plan or self.heating_prediction_info
 
         # Keep the runtime cutoff authoritative; related: peak_prediction.py, storage.py and frontend/panel.js.
         planned_minutes = plan.get("planned_minutes") if plan else None
         at_cutoff = runtime_decision is not None and runtime_decision.state == "PREDICTIVE_OFF"
-        control = {
-            "action": "plan_off" if at_cutoff else "keep_plan" if plan else "base_control",
-            "reason": None,
-            "comparable_cycles": comparable,
-            "planned_minutes": planned_minutes,
-            "forecast_available": forecast is not None,
-        }
+        control = self._reservation_control(plan, at_cutoff, deficit)
+        control.update(comparable_cycles=evidence.get("comparable_cycles", comparable), forecast_available=forecast is not None)
+        if extra:
+            control["action"] = "extend_plan"
         self.hybrid_control_support = control
         # Let residual forecasts recover half of the shortfall extension; related: curve_learning.py and test_runtime.py.
         live = self.off_prediction or {}
@@ -144,9 +131,11 @@ class PredictiveOffControl:
             live_learned = live_limits.get("minimum") if live_bracket is None else live_limits.get("average_floor")
             early_minimum = max(early_minimum, live_learned or 0, live_bracket or 0)
         if forecast is None:
-            control["reason"] = "INSUFFICIENT_HYBRID_EVIDENCE"
+            control["reason"] = evidence.get("reason") or "INSUFFICIENT_HYBRID_EVIDENCE"
         elif plan is None:
             control["reason"] = "NO_RUNTIME_PLAN"
+        elif extra:
+            control["reason"] = "BELOW_TARGET"
         elif not at_cutoff and (minimum_on or (now - self.actuator.changed_at) / 60 < early_minimum):
             control["reason"] = "BELOW_MEASURED_RUNTIME"
         elif not at_cutoff and forecast["predicted_peak"] < target:
@@ -165,14 +154,14 @@ class PredictiveOffControl:
             self.heating_prediction_info = {"model": "hybrid"}
             runtime_decision = Decision(False, "PREDICTIVE_OFF")
 
+        if plan and deficit and control["extension_remaining"] <= 1e-8 and not extra:
+            control["reason"] = ("MAXIMUM_RUNTIME_LIMIT" if control["extension_limit"] > control["extension_minutes"] + 1e-8
+                                 else "EXTENSION_LIMIT")
         if self.off_prediction is not None:
-            if plan and plan.get("extension_minutes"):
-                control["extension_minutes"] = plan["extension_minutes"]
-                control["original_planned_minutes"] = plan["original_planned_minutes"]
+            if at_cutoff:
+                self.off_prediction["advance_minutes"] = (self._runtime_off_planned_at - now) / 60
             if limits := self.off_prediction.get("runtime_shutdown_limits"):
                 control["runtime_shutdown_limits"] = limits
-            if plan and "runtime_shutdown_limits" in plan:
-                control["reserved_runtime_shutdown_limits"] = plan["runtime_shutdown_limits"]
             self.off_prediction["off_control"] = control
             if forecast is not None and control["action"] != "early_off":
                 self.off_prediction["residual_preview"] = forecast
@@ -200,8 +189,41 @@ class PredictiveOffControl:
                 "regular_average_minutes": average, "target_rise_ratio": ratio,
                 "sample_count": len(sunrise.runtime_samples) if sunrise is not None else 0}
 
+    # Use one diagnostic snapshot for live, restored and unsupported plans; related: runtime.py, storage.py.
+    def _reservation_control(self, plan, at_cutoff, deficit=None):
+        control = {"action": "plan_off" if at_cutoff else "keep_plan" if plan else "base_control",
+                   "reason": "INSUFFICIENT_HYBRID_EVIDENCE" if deficit is None else None,
+                   "comparable_cycles": 0, "planned_minutes": plan["planned_minutes"] if plan else None,
+                   "forecast_available": False}
+        if plan:
+            cap, remaining = self._extension_budget(plan, deficit)
+            control.update(extension_limit=cap, extension_remaining=remaining,
+                           original_planned_minutes=plan.get("original_planned_minutes", plan["planned_minutes"]),
+                           extension_minutes=plan.get("extension_minutes", 0.0))
+            if deficit is not None:
+                control["peak_deficit"] = deficit
+            if limits := plan.get("runtime_shutdown_limits"):
+                control["reserved_runtime_shutdown_limits"] = limits
+        return control
+
+    # Keep learning-floor corrections independent of extension policy; related: storage.py.
+    def _extension_budget(self, plan, deficit):
+        count = (plan.get("runtime_shutdown_limits") or {}).get("accepted_cycles")
+        rate = .10
+        if count is not None:
+            rate = .20 if count < 10 else .10 + .01 * min(5, int((deficit or 0) * 10 + 1e-8))
+        original = plan.get("original_planned_minutes", plan["planned_minutes"])
+        cap = original * rate
+        remaining = max(0.0, cap - plan.get("extension_minutes", 0.0))
+        if self._maximum_on_deadline is not None and self._runtime_off_planned_at is not None:
+            remaining = min(remaining, max(0.0, (self._maximum_on_deadline - self._runtime_off_planned_at) / 60))
+        return cap, remaining
+
     # Preserve the applied shortfall reduction for diagnostics; related: curve_learning.py, storage.py, panel.js.
     def _off_shortfall_evidence(self, model, cycle, target, outdoor, wall_now):
+        reserved = (self.runtime_off_plan or {}).get("runtime_shutdown_limits")
+        if reserved and self._runtime_off_started_at == self.actuator.changed_at:
+            return reserved.get("shortfall_minimum", 0), reserved.get("shortfall_relief_minutes", 0)
         if self.sunrise_saving_active:
             return 0.0, 0.0
         # Use the same evidence cutoff with and without relief; related: curve_learning.py.
@@ -274,7 +296,7 @@ class PredictiveOffControl:
             fallback = self._apply_long_term_runtime(decision, now, elapsed_minutes, minimum_on)
             if fallback is not None:
                 return fallback
-            self._clear_runtime_off_schedule()
+            return self._runtime_cutoff_decision(decision, now, self.runtime_off_plan["planned_minutes"], 0, False)
         # Freeze available outdoor evidence with the plan; related: curve_learning.py and panel.js.
         reserved = (self.runtime_off_plan["planned_minutes"]
                     if self._runtime_off_started_at == self.actuator.changed_at
@@ -300,7 +322,8 @@ class PredictiveOffControl:
         if conditioned and (len(runtime_points) < 2 or target - cycle.baseline > runtime_points[-1][1]
                             or elapsed_minutes > runtime_points[-1][0]
                             or (reserved is not None and reserved > runtime_points[-1][0])
-                            or (limits.get("control_minimum") or 0) > runtime_points[-1][0]):
+                            or max(limits.get("minimum") or 0, failure_minimum,
+                                   self.controller.settings.minimum_on_time / 60) > runtime_points[-1][0]):
             prediction_source = limits["prediction_source"]
             runtime_points = model._runtime_curve(None)
             conditioned = False
@@ -316,13 +339,9 @@ class PredictiveOffControl:
         )
         if elapsed_minutes == 0 and runtime_points:
             predicted_peak = cycle.baseline
-        # If a scheduled model loses support, return to thermostat control for this decision.
-        # Related: peak_prediction.py, test_runtime.py.
-        if self._runtime_off_planned_at is not None and (required_minutes is None or predicted_peak is None):
-            fallback = self._apply_long_term_runtime(decision, now, elapsed_minutes, minimum_on)
-            if fallback is None:
-                self._clear_runtime_off_schedule()
-            return fallback
+        # Missing live support cannot invalidate an existing cutoff; related: runtime.py.
+        if reserved is not None and (required_minutes is None or predicted_peak is None):
+            return self._runtime_cutoff_decision(decision, now, reserved, 0, False)
         if required_minutes is not None and predicted_peak is not None:
             # The synthetic zero-minute anchor is display math, not observed shutdown support.
             # Related: curve_learning.py runtime_control_minimum and _runtime_cutoff_decision.
@@ -375,11 +394,14 @@ class PredictiveOffControl:
                 "accepted_cycles": learned_cycles,
             }
             if runtime_outside_support:
+                if has_reservation:
+                    self.off_prediction["predicted_peak"] = None
+                    return self._runtime_cutoff_decision(decision, now, reserved, 0, False)
                 fallback = self._apply_long_term_runtime(decision, now, elapsed_minutes, minimum_on)
                 if fallback is not None:
                     return fallback
             return self._runtime_cutoff_decision(
-                decision, now, required_minutes, minimum_minutes, runtime_outside_support,
+                decision, now, required_minutes, 0 if has_reservation else minimum_minutes, runtime_outside_support,
                 source="global", outdoor_temperature=outdoor,
             )
 
@@ -459,7 +481,7 @@ class PredictiveOffControl:
                 and self._runtime_off_started_at != self.actuator.changed_at):
             self._clear_runtime_off_schedule()
         if runtime_extrapolated or (self._runtime_off_planned_at is not None
-                and self._runtime_off_planned_at < self.actuator.changed_at + minimum_minutes * 60):
+                and self._runtime_off_planned_at < self.actuator.changed_at + minimum_minutes * 60 - 1e-6):
             self._clear_runtime_off_schedule()
             return decision
 
@@ -480,7 +502,7 @@ class PredictiveOffControl:
         planned_off_at = self._runtime_off_planned_at
         if now < planned_off_at:
             return Decision(True, "HEATING", planned_off_at)
-        self._clear_runtime_off_schedule(completed=True)
+        # Keep the consumed budget until confirmed OFF; related: runtime.py.
         return Decision(False, "PREDICTIVE_OFF")
 
     def _predict_both_off(self, now: float, *, live_forecast: dict | None = None) -> dict:

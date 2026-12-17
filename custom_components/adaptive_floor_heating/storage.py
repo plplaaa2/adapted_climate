@@ -47,14 +47,15 @@ def _valid_runtime_limits(value) -> bool:
 def _valid_off_control(value) -> bool:
     required = {"action", "reason", "comparable_cycles", "planned_minutes", "forecast_available"}
     optional = {"runtime_shutdown_limits", "reserved_runtime_shutdown_limits"}
-    extension = {"extension_minutes", "original_planned_minutes"}
+    extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining", "peak_deficit"}
     return (isinstance(value, dict)
             and required <= set(value) <= required | optional | extension
             and all(type(value[key]) in (int, float) and isfinite(value[key]) and value[key] >= 0
                     for key in extension & value.keys())
             and all(_valid_runtime_limits(value[key]) for key in optional & value.keys())
-            and value["action"] in ("early_off", "plan_off", "keep_plan", "base_control")
-            and value["reason"] in (None, "BASE_CONTROL", "INSUFFICIENT_HYBRID_EVIDENCE",
+            and value["action"] in ("early_off", "plan_off", "extend_plan", "keep_plan", "base_control")
+            and value["reason"] in (None, "EXTENSION_LIMIT", "MAXIMUM_RUNTIME_LIMIT", "BASE_CONTROL", "INSUFFICIENT_HYBRID_EVIDENCE",
+                                    "INVALID_DURATION_OR_INPUT", "TOO_FEW_CYCLES", "NO_NEARBY_CYCLES", "NO_DURATION_BRACKET",
                                     "NO_RUNTIME_PLAN", "BELOW_MEASURED_RUNTIME", "BELOW_TARGET")
             and type(value["comparable_cycles"]) is int and 0 <= value["comparable_cycles"] <= 60
             and type(value["forecast_available"]) is bool
@@ -229,8 +230,8 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
         return None
     if original is not None or extension is not None or check is not None:
         count = (limits or {}).get("accepted_cycles") or 0
-        correction = min(.05, (limits or {}).get("correction_reduction") or 0) if count >= 10 else 0
-        cap = .2 if count < 10 else .1 + correction
+        # Accept prior plans and the maximum deficit allowance; related: predictive_off_control.py.
+        cap = .2 if count < 10 else .15
         if (type(original) not in (int, float) or not isfinite(original) or not 0 < original <= minutes
                 or type(extension) not in (int, float) or not isfinite(extension) or extension < 0
                 or extension > original * cap + 1e-6 or abs(original + extension - minutes) > 1e-6

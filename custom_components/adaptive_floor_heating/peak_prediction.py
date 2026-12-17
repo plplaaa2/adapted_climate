@@ -171,7 +171,7 @@ class ForecastCalibration:
 
 
 # Select the narrowest independently supported measured weather neighborhood; related: curve_learning.py.
-def outdoor_neighborhood(rows, outdoor, weather, comparable=lambda row: True, identity=None):
+def outdoor_neighborhood(rows, outdoor, weather, comparable=lambda row: True, identity=None, *, selection=None):
     if heating_outdoor_bucket(outdoor) is None:
         return None
     for radius, minimum in ((1, 5), (1.5, 5), (2.5, 5), (5, 3)):
@@ -179,14 +179,21 @@ def outdoor_neighborhood(rows, outdoor, weather, comparable=lambda row: True, id
         evidence = [row for row in local if comparable(row)]
         count = len({identity(row) for row in evidence}) if identity else len(evidence)
         if count >= minimum:
+            # Expose the actual neighborhood to diagnostics; related: frontend/panel.js.
+            if selection is not None:
+                selection.update(outdoor_radius=radius, outdoor_selected_samples=len(local))
             return local
     return None
 
 
 # Predict from measured duration and supported outdoor neighborhoods; related: curve_learning.py.
 def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
-             calibration: ForecastCalibration | None = None):
+             calibration: ForecastCalibration | None = None, evidence=None):
     """One final Peak for control and OFF comparison; train only on earlier completed normal cycles."""
+    # Distinguish missing samples from unavailable interpolation; related: predictive_off_control.py.
+    if evidence is None:
+        evidence = {}
+    evidence["reason"] = "INVALID_DURATION_OR_INPUT"
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v)
            for v in (start, temperature, minutes, now, bias)) or not 10 <= minutes <= 1440:
         return None
@@ -195,19 +202,24 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
     rows = [r for r in rows if r["completed"] < now][-60:]
     # Count each completed cycle once in the baseline and weather estimate; related: curve_storage.py.
     rows = list({row["completed"]: row for row in rows}.values())
+    evidence["reason"] = "TOO_FEW_CYCLES"
     if len(rows) < 3:
         return None
     nearby = sum(abs(r["minutes"]-minutes) <= max(10, minutes*.35) for r in rows)
+    evidence.update(reason="NO_NEARBY_CYCLES", comparable_cycles=nearby)
     if not nearby:
         return None
     base = _duration_base(rows, minutes, now)
     if base is None:
+        evidence["reason"] = "NO_DURATION_BRACKET"
         return None
+    evidence["reason"] = None
     # Estimate the band effect against the common duration baseline; related: curve_learning.py.
     group = heating_outdoor_bucket(outdoor)
+    selection = {}
     local = outdoor_neighborhood(rows, outdoor, lambda row: row["outdoor"],
                                  lambda row: abs(row["minutes"] - minutes) <= 20,
-                                 identity=lambda row: row["completed"])
+                                 identity=lambda row: row["completed"], selection=selection)
     local_base = _duration_base(local, minutes, now, outdoor) if local else None
     features = _features(rows, start, temperature, minutes, None, now)
     outdoor_count = sum(r["outdoor"] is not None for r in rows)
@@ -228,6 +240,7 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
             "predicted_peak": peak, "sample_count": len(rows), "nearby_samples": nearby,
             "outdoor_samples": outdoor_count, "calibration_samples": pair_count,
             "outdoor_status": outdoor_status,
+            **(selection if local_base is not None else {"outdoor_radius": None, "outdoor_selected_samples": 0}),
             "duration_extrapolated": not min(r["minutes"] for r in rows) <= minutes <= max(r["minutes"] for r in rows)}
 
 
@@ -288,7 +301,16 @@ def valid_forecast(value):
     numeric = ("temperature", "base_residual", "outdoor_correction", "reaction_correction",
                "error_correction", "limit_correction", "predicted_peak")
     counts = ("sample_count", "nearby_samples", "outdoor_samples", "calibration_samples")
-    return (set(value) == {"kind", *numeric, *counts, "outdoor_status", "duration_extrapolated"}
+    # Read old records without selection fields; related: storage.py.
+    selection = {"outdoor_radius", "outdoor_selected_samples"}
+    if selection.intersection(value):
+        radius = value.get("outdoor_radius")
+        selected = value.get("outdoor_selected_samples")
+        if (not selection.issubset(value) or type(selected) is not int or not 0 <= selected <= 60
+                or (radius is None and selected != 0)
+                or (radius is not None and (type(radius) not in (int, float) or radius not in (1, 1.5, 2.5, 5)))):
+            return False
+    return (set(value) - selection == {"kind", *numeric, *counts, "outdoor_status", "duration_extrapolated"}
             and all(not isinstance(value[k], bool) and isinstance(value[k], (int, float))
                     and isfinite(value[k]) and abs(value[k]) <= 100 for k in numeric)
             and all(type(value[k]) is int and 0 <= value[k] <= 60 for k in counts)
