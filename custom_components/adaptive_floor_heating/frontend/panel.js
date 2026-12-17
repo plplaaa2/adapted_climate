@@ -1050,7 +1050,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     else if (current?.runtime_extrapolated) explanation.textContent = activeReservation
       ? "현재 최고온도 표시값은 참고용입니다. 학습 범위 안에서 계산한 종료 예약은 유지합니다."
       : "실제 가동시간이나 목표 최고온도가 학습 범위를 벗어났습니다. 표시값은 참고용이며 기본 온도 제어를 사용합니다.";
-    else if (weighted && heating) explanation.textContent = "가동시간과 외기가 비슷한 사례의 잔열을 가중평균한 예측입니다.";
+    else if (weighted && heating) explanation.textContent = "가동시간이 비슷한 회차의 잔열을 가중평균합니다. 외기 근거가 부족하면 공통 이력을 사용합니다.";
     else if (currentBreakdown && heating) explanation.textContent = usedModel === "hybrid"
       ? "가동시간별 잔열 곡선에 외기·난방 반응·오차 보정을 더한 예측입니다."
       : "유사 가동시간의 잔열 가중평균에 외기·난방 반응·오차 보정을 더한 예측입니다.";

@@ -228,6 +228,19 @@ class PredictiveOffControl:
                 model = sunrise_model
                 limits["prediction_source"] = "sunrise_runtime"
         runtime_points = model._runtime_curve(outdoor) if len(model.runtime_samples) >= MIN_RUNTIME_SAMPLES else []
+        # Fall back to the common measured curve when the local curve cannot cover the request; related: curve_learning.py.
+        conditioned = model._runtime_outdoor_samples(outdoor) is not None
+        if conditioned and (len(runtime_points) < 2 or target - cycle.baseline > runtime_points[-1][1]
+                            or elapsed_minutes > runtime_points[-1][0]
+                            or (reserved is not None and reserved > runtime_points[-1][0])
+                            or (limits.get("control_minimum") or 0) > runtime_points[-1][0]):
+            prediction_source = limits["prediction_source"]
+            runtime_points = model._runtime_curve(None)
+            conditioned = False
+            limits = self._off_runtime_limits(model, None, cycle.baseline, target)
+            if relief:
+                limits["shortfall_relief_minutes"] = relief
+            limits["prediction_source"] = prediction_source
         required_minutes = model.required_heating_minutes(
             cycle.baseline, target, outdoor, points=runtime_points,
         )
@@ -278,9 +291,9 @@ class PredictiveOffControl:
                 "peak_minutes": elapsed_minutes,
                 "required_heating_minutes": required_minutes,
                 "elapsed_heating_minutes": elapsed_minutes,
-                "rise_start_delay_minutes": response[1] if (response := model._runtime_response(outdoor)) else None,
+                "rise_start_delay_minutes": response[1] if (response := model._runtime_response(outdoor if conditioned else None)) else None,
                 "outdoor_bucket": heating_outdoor_bucket(outdoor),
-                "outdoor_conditioned": heating_outdoor_bucket(outdoor) is not None and bool(model.runtime_sample_weather),
+                "outdoor_conditioned": conditioned,
                 "confidence": self._prediction_confidence("curve")[0],
                 "comparison_count": self._prediction_confidence("curve")[1],
                 "sample_coverage": min(1.0, learned_cycles / 5),

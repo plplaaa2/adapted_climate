@@ -104,10 +104,12 @@ def _weights(rows, minutes, now):
 
 
 # Interpolate observed five-minute duration groups without extrapolating; related: runtime.py.
-def _duration_base(rows, minutes, now):
+def _duration_base(rows, minutes, now, outdoor=None):
     buckets = {}
     for row in rows:
         weight = exp(-max(0, now-row["completed"]) / (30*86400)) * row.get("outcome_weight", 1.0)
+        if outdoor is not None:
+            weight *= exp(-.5 * ((row["outdoor"] - outdoor) / 5) ** 2)
         total, duration, rise = buckets.get(round(row["minutes"] / 5), (0.0, 0.0, 0.0))
         buckets[round(row["minutes"] / 5)] = (total+weight, duration+weight*row["minutes"],
                                               rise+weight*(row["peak"]-row["off"]))
@@ -168,6 +170,20 @@ class ForecastCalibration:
         return self._fitted[1]
 
 
+# Select the narrowest independently supported measured weather neighborhood; related: curve_learning.py.
+def outdoor_neighborhood(rows, outdoor, weather, comparable=lambda row: True, identity=None):
+    if heating_outdoor_bucket(outdoor) is None:
+        return None
+    for radius, minimum in ((1, 5), (1.5, 5), (2.5, 5), (5, 3)):
+        local = [row for row in rows if weather(row) is not None and abs(weather(row) - outdoor) <= radius]
+        evidence = [row for row in local if comparable(row)]
+        count = len({identity(row) for row in evidence}) if identity else len(evidence)
+        if count >= minimum:
+            return local
+    return None
+
+
+# Predict from measured duration and supported outdoor neighborhoods; related: curve_learning.py.
 def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
              calibration: ForecastCalibration | None = None):
     """One final Peak for control and OFF comparison; train only on earlier completed normal cycles."""
@@ -177,6 +193,8 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
     if outdoor is not None and (isinstance(outdoor, bool) or not isinstance(outdoor, (int, float)) or not isfinite(outdoor)):
         outdoor = None
     rows = [r for r in rows if r["completed"] < now][-60:]
+    # Count each completed cycle once in the baseline and weather estimate; related: curve_storage.py.
+    rows = list({row["completed"]: row for row in rows}.values())
     if len(rows) < 3:
         return None
     nearby = sum(abs(r["minutes"]-minutes) <= max(10, minutes*.35) for r in rows)
@@ -187,8 +205,10 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
         return None
     # Estimate the band effect against the common duration baseline; related: curve_learning.py.
     group = heating_outdoor_bucket(outdoor)
-    local = [row for row in rows if group is not None and heating_outdoor_bucket(row["outdoor"]) == group]
-    local_base = _duration_base(local, minutes, now) if len(local) >= 3 else None
+    local = outdoor_neighborhood(rows, outdoor, lambda row: row["outdoor"],
+                                 lambda row: abs(row["minutes"] - minutes) <= 20,
+                                 identity=lambda row: row["completed"])
+    local_base = _duration_base(local, minutes, now, outdoor) if local else None
     features = _features(rows, start, temperature, minutes, None, now)
     outdoor_count = sum(r["outdoor"] is not None for r in rows)
     _, reaction_beta, pair_count = (
@@ -214,22 +234,32 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
 # Estimate OFF-to-Peak rise from comparable completed cycles; related: runtime.py and storage.py.
 def weighted_residual(rows, *, temperature, minutes, outdoor, now):
     rows = [row for row in rows if row["completed"] < now][-60:]
+    # One completed cycle contributes once to both support and prediction; related: curve_storage.py.
+    rows = list({row["completed"]: row for row in rows}.values())
+    rows_all = rows
     if temperature is None or not isfinite(temperature) or not 10 <= minutes <= 1440:
         return None, 0
-    if heating_outdoor_bucket(outdoor) is None:
-        return None, 0
+    local = outdoor_neighborhood(rows, outdoor, lambda row: row["outdoor"],
+                                 lambda row: abs(row["minutes"] - minutes) <= 20,
+                                 identity=lambda row: row["completed"])
+    if local and min(row["minutes"] for row in local) <= minutes <= max(row["minutes"] for row in local):
+        rows = local
+    else:
+        local = None
     weights = []
     comparable = 0
     for row in rows:
         duration_gap = abs(row["minutes"] - minutes)
         weather = row["outdoor"]
-        outdoor_gap = abs(weather - outdoor) if weather is not None else None
-        if outdoor_gap is not None and duration_gap <= 20 and outdoor_gap <= 5:
+        outdoor_gap = abs(weather - outdoor) if local is not None else None
+        if duration_gap <= 20:
             comparable += 1
-        distance = (duration_gap / 20) ** 2 + ((outdoor_gap / 5) ** 2 if outdoor_gap is not None else 2)
+        distance = (duration_gap / 20) ** 2 + ((outdoor_gap / 5) ** 2 if outdoor_gap is not None else 0)
         weights.append(exp(-.5 * distance - (now - row["completed"]) / (30 * 86400))
                        * row.get("outcome_weight", 1.0))
     total = fsum(weights)
+    if local is not None and (comparable < 2 or total < 1):
+        return weighted_residual(rows_all, temperature=temperature, minutes=minutes, outdoor=None, now=now)
     if comparable < 2 or total < 1:
         return None, comparable
     if not min(row["minutes"] for row in rows) <= minutes <= max(row["minutes"] for row in rows):

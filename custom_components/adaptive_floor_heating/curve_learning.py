@@ -8,7 +8,7 @@ import time
 from .curve_memory import Bucket, CurveMemory, CURRENT_MAX_AGE, blended
 from .off_response import MAX_OFF_PROFILES, predict_off, valid_profile
 from .const import DEFAULT_PEAK_OBSERVATION_HOURS
-from .peak_prediction import HEATING_OUTDOOR_GROUPS, heating_outdoor_bucket
+from .peak_prediction import HEATING_OUTDOOR_GROUPS, heating_outdoor_bucket, outdoor_neighborhood
 from .curve_types import BUCKET_SECONDS, CURVE_TYPES, BelowTargetCooling, CurveCycle, CurveResult, StopTargetSample
 from .curve_tracker import MAX_COOLING_SECONDS, CurveTracker, heating_outdoor_mean
 from .solar_observation import (
@@ -180,9 +180,8 @@ class CurveStandards:
                 duration.long_term.setdefault(index, Bucket(current.mean)).promote(current, now)
 
     def _summary_segments(self, memories, durations, outdoor, now, *, require_long_term):
-        for group in (heating_outdoor_bucket(outdoor), "GLOBAL"):
-            if group is None:
-                continue
+        # Historic fixed-band summaries do not retain measured outdoor temperatures; related: curve_storage.py.
+        for group in ("GLOBAL",):
             memory = memories[group]
             duration = durations[group]
             points = []
@@ -245,9 +244,7 @@ class CurveStandards:
             minimum = self.runtime_control_minimum(None)
             if points and minimum is not None and minimum <= points[-1][0] and points[-1][1] > 0:
                 models.append("runtime")
-        if any(next(self._long_term_runtime_segments(outdoor, now), None) is not None
-               for outdoor in (None, *(float(group) for group in HEATING_OUTDOOR_GROUPS
-                                      if self.runtime_rise_memory[group].long_term))):
+        if next(self._long_term_runtime_segments(None, now), None) is not None:
             models.append("long_term_runtime")
         return models
 
@@ -338,18 +335,38 @@ class CurveStandards:
                 self.runtime_sample_weather[sample] = result.outdoor_mean
             self._prune_runtime_weights()
 
+    # Select independently supported measured weather before weighting outcomes; related: peak_prediction.py.
+    def _runtime_outdoor_samples(self, outdoor_temperature):
+        seen = set()
+        samples = []
+        for sample in self.runtime_samples:
+            if sample[3] is not None and sample[3] in seen:
+                continue
+            if sample[3] is not None:
+                seen.add(sample[3])
+            samples.append(sample)
+        return outdoor_neighborhood(samples, outdoor_temperature, self.runtime_sample_weather.get,
+                                    identity=lambda row: row[3])
+
     def _runtime_weights(self, outdoor_temperature: float | None = None, now: float | None = None) -> list[float]:
         """Favor recent completed cycles without discarding legacy timestamp-free samples."""
         now = time.time() if now is None else now
-        conditioned = heating_outdoor_bucket(outdoor_temperature) is not None and bool(self.runtime_sample_weather)
+        local = self._runtime_outdoor_samples(outdoor_temperature)
         weights = []
+        seen = set()
         for sample in self.runtime_samples:
             completed_at = sample[3]
+            if completed_at is not None and completed_at in seen:
+                weights.append(0.0)
+                continue
+            if completed_at is not None:
+                seen.add(completed_at)
             age_weight = 1.0 if completed_at is None else exp(-max(0.0, now - completed_at) / (30 * 86400))
             weather_weight = 1.0
-            if conditioned:
+            if local is not None:
                 weather = self.runtime_sample_weather.get(sample)
-                weather_weight = .25 if weather is None else .25 + .75 * exp(-.5 * ((weather - outdoor_temperature) / 5) ** 2)
+                weather_weight = (exp(-.5 * ((weather - outdoor_temperature) / 5) ** 2)
+                                  if sample in local else 0.0)
             weights.append(max(1e-6, age_weight) * self.runtime_outcome_weights.get(sample, 1.0) * weather_weight)
         return weights
 
@@ -358,11 +375,13 @@ class CurveStandards:
         if len(samples) < 3:
             return None
         weights = self._runtime_weights(outdoor_temperature)
+        if sum(weight > 0 for weight in weights) < 3:
+            return None
         total_weight = sum(weights)
         rate = sum((rise / max(1.0, minutes - (lag or 0))) * weight
                    for weight, (minutes, rise, lag, _) in zip(weights, samples)) / total_weight
         measured = [(sample[2], weight) for sample, weight in zip(samples, weights)
-                    if sample[2] is not None]
+                    if sample[2] is not None and weight > 0]
         lag = (sum(value * weight for value, weight in measured) / sum(weight for _, weight in measured)
                if len(measured) >= 3 else None)
         return (rate, lag) if isfinite(rate) and rate > 0 else None
@@ -371,8 +390,11 @@ class CurveStandards:
     def _runtime_curve(self, outdoor_temperature: float | None = None) -> list[tuple[float, float]]:
         """Build the measured heater-runtime to eventual-peak-rise curve with an anchored origin."""
         grouped: dict[int, list[tuple[float, float, float]]] = {}
-        for (minutes, rise, _lag, _), weight in zip(self.runtime_samples, self._runtime_weights(outdoor_temperature)):
-            if isfinite(minutes) and isfinite(rise) and minutes > 0 and rise > 0:
+        weights = self._runtime_weights(outdoor_temperature)
+        if sum(weight > 0 for weight in weights) < MIN_RUNTIME_SAMPLES:
+            return []
+        for (minutes, rise, _lag, _), weight in zip(self.runtime_samples, weights):
+            if weight > 0 and isfinite(minutes) and isfinite(rise) and minutes > 0 and rise > 0:
                 grouped.setdefault(round(minutes / 5), []).append((minutes, rise, weight))
         if not grouped:
             return []

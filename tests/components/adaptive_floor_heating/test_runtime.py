@@ -314,7 +314,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                  "points": [[0, 0], [10, -0.1], [30, 0], [100, 0.7]], "context": context},
                 )
                 for i in range(8):
-                    await store.save(replace(result, cycle_id=f"pulse-{i}", started_at=result.started_at+(i-4)*90))
+                    await store.save(replace(result, cycle_id=f"pulse-{i}", started_at=result.started_at+(i-4)*90,
+                                             peak_at=result.peak_at-i, ended_at=result.ended_at-i))
+                # Isolate the intended lack of residual evidence while retaining independent runtime cycles.
+                store.model.peak_samples.clear()
                 self.runtime.curve_store = store
                 self.runtime.controller.mode = "auto"
                 self.runtime.controller.target = 24.1
@@ -852,8 +855,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.write("sensor.outdoor", "5", {"unit_of_measurement": "°C", "device_class": "temperature"})
         self.runtime._sensor_samples["sensor.outdoor"] = self.states["sensor.outdoor"]
         model.load_runtime_samples([(20, .5), (25, .7), (45, 1.3)] * 4)
-        model.peak_samples = [sample(19, 19.8, 20.1, minutes, 5, wall-10000)
-            for minutes in (25, 26, 34, 35)]
+        model.peak_samples = [sample(19, 19.8, 20.1, minutes, 5, wall-10000-i)
+            for i, minutes in enumerate((25, 26, 34, 35))]
         self.runtime.curve_store = SimpleNamespace(model=model)
         self.runtime.controller.mode = "auto"
         self.runtime.actuator.changed_at = now - 1800
@@ -2640,7 +2643,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.outdoor_sensor = "sensor.outdoor"
         self.write("sensor.outdoor", "5", {"unit_of_measurement": "°C", "device_class": "temperature"})
         self.runtime._sensor_samples["sensor.outdoor"] = self.states["sensor.outdoor"]
-        model.peak_samples = [sample(21, 22.5, 23.5, minutes, 5, wall-3600) for minutes in (25, 26, 34, 35)]
+        model.peak_samples = [sample(21, 22.5, 23.5, minutes, 5, wall-3600-i)
+                              for i, minutes in enumerate((25, 26, 34, 35))]
         model.load_runtime_samples([(25, .7), (28, 1.2), (45, 1.6)])
         self.runtime.curve_store = SimpleNamespace(model=model)
         self.runtime.curve_tracker.cycle = CurveCycle(
@@ -3231,7 +3235,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.write("sensor.outdoor", "1", {"unit_of_measurement": "°C", "device_class": "temperature"})
         base = Decision(True, "HEATING")
         try:
-            for past_outdoor, comparable in ((8, False), (1, True)):
+            for past_outdoor, comparable in ((8, True), (1, True)):
                 with self.subTest(past_outdoor=past_outdoor):
                     self.runtime._clear_runtime_off_schedule()
                     model.peak_samples = [sample(22.5, 22.5, 23.5, minutes, past_outdoor, wall-86400-i)
