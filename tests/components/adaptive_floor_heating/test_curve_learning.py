@@ -298,6 +298,24 @@ class CurveLearningTests(unittest.TestCase):
         self.assertGreater(model.predicted_peak(18, 40, 5), global_peak)
         self.assertAlmostEqual(model.predicted_peak(18, 40, 4.99), model.predicted_peak(18, 40, 5.01), places=3)
 
+    # Check measured weather selection, duplicate cycles and legacy fallback; related: curve_learning.py.
+    def test_runtime_weather_support_and_duplicate_weights(self):
+        model = CurveStandards()
+        model.load_runtime_samples([
+            (20, .5, 0, 0, 100), (30, .8, 0, 0, 101), (40, 1.1, 0, 0, 102),
+            (50, 1.4, 0, 0, 103), (60, 1.7, 0, 0, 104),
+            (70, 4, 0, 20, 105), (80, 4, 0, None, 106),
+            (90, 5, 0, 0, 104), (25, .6), (35, .9),
+        ])
+        local = model._runtime_weights(0, now=200)
+        self.assertEqual(sum(weight > 0 for weight in local), 5)
+        self.assertEqual(local[7:], [0, 0, 0])
+        common = model._runtime_weights(None, now=200)
+        self.assertEqual(common[7], 0)
+        self.assertGreater(common[8], 0)
+        self.assertGreater(common[9], 0)
+        self.assertEqual(model._runtime_weights(40, now=200), common)
+
     def test_runtime_peak_curve_waits_for_three_complete_heating_cycles(self):
         model = CurveStandards()
         model.load_runtime_samples([(20, 0.8), (40, 1.6)])
