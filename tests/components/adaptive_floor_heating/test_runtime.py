@@ -895,8 +895,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.runtime._record_peak_comparison(20.2, off_at, off_at+600)
             after = self.runtime.snapshot()
             self.assertEqual(after["last_peak_comparison"].get("sunrise_saving", False), excluded)
-            for key in ("prediction_bias", "prediction_errors", "hybrid_feedback"):
+            for key in ("prediction_bias", "prediction_errors"):
                 self.assertEqual(after[key], before[key])
+            if excluded:
+                self.assertEqual(after["hybrid_feedback"], before["hybrid_feedback"])
+            else:
+                self.assertAlmostEqual(after["hybrid_feedback"]["bias"], .02)
         self.runtime.curve_store = None
 
     # Recalculate a runtime reservation when the local window changes; related: runtime.py.
@@ -2623,8 +2627,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await switch.async_turn_off()
         self.assertFalse(switch.is_on)
 
-    async def test_weighted_residual_can_advance_supported_plan_at_auto_peak_target(self):
-        """Use weighted residual only for an earlier stop within the active reservation."""
+    async def test_hybrid_can_advance_supported_plan_at_auto_peak_target(self):
+        """Use the hybrid forecast for an earlier stop within the active reservation."""
         import time
         from custom_components.adaptive_floor_heating.controller import Decision
         from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
@@ -2653,12 +2657,22 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         )
         with patch("custom_components.adaptive_floor_heating.runtime.time.time", return_value=wall):
             self.runtime.controller.temperature = 22.5
+            self.runtime.outdoor_sensor = None
+            uninstalled, _ = self.runtime._hybrid_peak(now)
+            self.assertEqual(uninstalled["outdoor_status"], "missing")
+            self.runtime.outdoor_sensor = "sensor.outdoor"
+            with patch.object(self.runtime, "_optional_temperature", return_value=None):
+                missing, _ = self.runtime._hybrid_peak(now)
+                self.assertEqual(missing["outdoor_status"], "missing")
+                self.assertEqual(missing["outdoor_correction"], 0)
+            restored_weather, _ = self.runtime._hybrid_peak(now)
+            self.assertEqual(restored_weather["outdoor_status"], "learned")
             decision = self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now)
             self.assertEqual(decision.state, "PREDICTIVE_OFF")
             self.assertEqual(self.runtime.off_prediction["off_model"], "hybrid")
             forecast = self.runtime.off_prediction["peak_forecast"]
             control = self.runtime.off_prediction["off_control"]
-            self.assertEqual(forecast["kind"], "weighted_residual_v1")
+            self.assertEqual(forecast["kind"], "hybrid_v1")
             self.assertEqual(control["action"], "early_off")
             self.assertGreater(self.runtime._runtime_off_planned_at, now)
             self.runtime.controller.temperature = 22.4
@@ -2697,22 +2711,35 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 request.assert_called_with(False, predictive_start=False)
             with patch.object(self.runtime, "_hybrid_peak", return_value=(None, 0)):
                 self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible + 1).state, "HEATING")
+                self.assertEqual(self.runtime.hybrid_control_support["action"], "keep_plan")
                 cutoff = self.runtime.actuator.changed_at + 42 * 60
                 self.assertEqual(self.runtime._apply_curve_prediction(heating, cutoff).state, "PREDICTIVE_OFF")
         self.runtime.last_off_prediction = {"off_at": wall, "predictions": {"curve": forecast["predicted_peak"]},
                                             "off_model": "hybrid", "peak_forecast": forecast,
                                             "off_control": control,
                                             "selected_model": "curve", "confidences": {"curve": None}}
-        self.runtime._record_peak_comparison(forecast["predicted_peak"]-.2, wall, None)
-        self.assertEqual(self.runtime.hybrid_feedback["bias"], 0)
+        self.runtime._record_peak_comparison(forecast["predicted_peak"]-.2, wall, wall + 600)
+        self.assertAlmostEqual(self.runtime.hybrid_feedback["bias"], -.04)
         self.assertEqual(self.runtime.additive_feedback["errors"], [])
         self.assertEqual(self.runtime.last_peak_comparison["off_model"], "hybrid")
-        self.assertEqual(self.runtime.last_peak_comparison["forecast_kind"], "weighted_residual_v1")
         restored = await self.runtime.store.load()
-        self.assertEqual(restored["hybrid_feedback"]["bias"], 0)
+        self.assertAlmostEqual(restored["hybrid_feedback"]["bias"], -.04)
         self.assertEqual(restored["last_off_prediction"]["off_model"], "hybrid")
         self.assertEqual(restored["last_off_prediction"]["peak_forecast"], forecast)
         self.assertEqual(restored["last_peak_comparison"]["off_control"], control)
+        self.runtime.curve_store = None
+
+    def test_control_feedback_replays_only_hybrid_forecasts(self):
+        self.runtime.curve_store = SimpleNamespace(control_feedback=[
+            {"off_model": "hybrid", "forecast_kind": "weighted_residual_v1", "errors": {"curve": 1}},
+            {"off_model": "hybrid", "errors": {"curve": 1}},
+            {"off_model": "hybrid", "forecast_kind": "hybrid_v1", "errors": {"curve": -.2}},
+            {"off_model": "runtime", "errors": {"curve": .3}},
+        ])
+        self.runtime._restore_control_feedback()
+        self.assertEqual(self.runtime.hybrid_feedback["errors"], [-.2])
+        self.assertAlmostEqual(self.runtime.hybrid_feedback["bias"], .04)
+        self.assertEqual(self.runtime.prediction_errors["curve"], [.3])
         self.runtime.curve_store = None
 
     # Snapshot before tasks run so later sensor reports cannot rewrite historical forecasts; related: curve_storage.py.

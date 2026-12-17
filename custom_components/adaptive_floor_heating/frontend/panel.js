@@ -1014,7 +1014,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const currentBreakdown = current?.peak_forecast ?? (!heating ? off.peak_forecast : null)
       ?? current?.residual_preview ?? (!heating ? off.residual_preview : null);
     const weighted = currentBreakdown?.kind === "weighted_residual_v1";
-    const previewOnly = weighted && !(current?.peak_forecast ?? (!heating ? off.peak_forecast : null));
+    const previewOnly = !(current?.peak_forecast ?? (!heating ? off.peak_forecast : null));
     const peakDetails = root.querySelector(".peak-details");
     peakDetails.hidden = !currentBreakdown;
     peakDetails.querySelector("summary").textContent = heating ? "난방 최고점 예측 계산 방식" : "마지막 정지 예측 계산 내역";
@@ -1033,10 +1033,16 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     } else if(currentBreakdown){
       const breakdown=currentBreakdown;
       const list=document.createElement("dl");
-      for(const [label,value,absolute] of [["기준 실내온도",breakdown.temperature,true],[usedModel === "hybrid" ? "가동시간별 잔열" : "기본 잔열",breakdown.base_residual,false],["외기 보정",breakdown.outdoor_correction,false],["난방 반응 보정",breakdown.reaction_correction,false],["최근 오차 보정",breakdown.error_correction,false],["보정 한도 조정",breakdown.limit_correction,false],["최종 예상 Peak",breakdown.predicted_peak,true]]){
+      const labels = english ? ["Indoor temperature", "Duration residual", "Outdoor correction (±0.3°C)", "Heating response correction (±0.3°C)", "Previous error correction (±0.5°C)", "Correction and residual limits", previewOnly ? "Reference predicted peak" : "Final predicted Peak"] : ["기준 실내온도", "가동시간별 잔열", "외기 보정 (±0.3°C)", "난방 반응 보정 (±0.3°C)", "최근 오차 보정 (±0.5°C)", "보정 및 잔열 한도 조정", previewOnly ? "참고용 예상 최고온도" : "최종 예상 Peak"];
+      if (breakdown.kind === "additive_v1") labels[1] = english ? "Base residual" : "기본 잔열";
+      for(const [label,value,absolute] of [[labels[0],breakdown.temperature,true],[labels[1],breakdown.base_residual,false],[labels[2],breakdown.outdoor_correction,false],[labels[3],breakdown.reaction_correction,false],[labels[4],breakdown.error_correction,false],[labels[5],breakdown.limit_correction,false],[labels[6],breakdown.predicted_peak,true]]){
         const term=document.createElement("dt"),amount=document.createElement("dd");term.textContent=label;amount.textContent=absolute?temperature(value):error(value);list.append(term,amount);
       }
       const note=document.createElement("p");note.textContent=`정상 완료 ${breakdown.sample_count}회 · 유사 가동시간 ${breakdown.nearby_samples}회 · 외기 근거 ${breakdown.outdoor_samples}회. `+({missing:"외기 입력 없음: 외기 보정 0.",untrained:"외기 학습 부족: 외기 보정 0.",extrapolated:"외기가 학습 범위 밖입니다. 외기 보정은 제한 적용되며 해당 기온의 정확도는 미검증입니다.",learned:"외기는 관측된 학습 범위 안입니다. 보정 효과는 완료 Peak로 검증합니다."}[breakdown.outdoor_status]||"");
+      note.textContent += breakdown.calibration_samples < 4 ? " 난방 반응 근거 부족: 반응 보정 0." : "";
+      note.textContent += " 전체 보정 ±0.5°C, 최종 잔열 0~5°C.";
+      if (english) note.textContent = `Completed ${breakdown.sample_count} · Similar duration ${breakdown.nearby_samples} · Outdoor samples ${breakdown.outdoor_samples}. ` + ({missing:"Outdoor input missing: correction is zero.",untrained:"Insufficient outdoor evidence: correction is zero.",learned:"Outdoor correction supported by observations."}[breakdown.outdoor_status] || "") + (breakdown.calibration_samples < 4 ? " Insufficient heating response evidence: correction is zero." : "") + " Total correction ±0.5°C; final residual 0–5°C.";
+      if (heating && attrs.learning_summary?.hybrid_comparison_count === 0) note.textContent += english ? " No confirmed hybrid comparison: error correction is zero." : " 확정된 hybrid 비교 없음: 오차 보정 0.";
       sumBox.append(list,note);
     }
     if (unavailable) explanation.textContent = "Climate 상태를 사용할 수 없어 현재 예측 판단을 표시할 수 없습니다.";

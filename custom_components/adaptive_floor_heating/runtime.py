@@ -33,7 +33,7 @@ from .predictive_off_control import PredictiveOffControl
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
-from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, heating_outdoor_bucket, weighted_residual
+from .peak_prediction import ForecastCalibration, HYBRID_VERSION, WEIGHTED_VERSION, heating_outdoor_bucket
 
 _LOGGER = logging.getLogger(__name__)
 MIN_PREDICTIVE_ACTIVATION_SAMPLES = 10
@@ -144,6 +144,7 @@ class HeatingRuntime(PredictiveOffControl):
         # Keep the new predictor's validation separate from legacy errors; related: storage.py, peak_prediction.py.
         self.additive_feedback = {"bias": 0.0, "errors": []}
         self.hybrid_feedback = {"bias": 0.0, "errors": []}
+        self._hybrid_calibration = ForecastCalibration()
         self._off_peak_forecast = None
         # Retain confirmed OFF diagnostics after control forecasts expire; related: sensor.py, storage.py.
         self._off_prediction_confidences: dict = {}
@@ -1887,6 +1888,8 @@ class HeatingRuntime(PredictiveOffControl):
             if model == "curve" and matches_saved and off_prediction.get("off_learning_source") == "long_term":
                 continue
             if model == "curve" and matches_saved and off_prediction.get("peak_forecast") is not None:
+                if peak_at is None:
+                    continue
                 feedback = (self.hybrid_feedback if self._feedback_model(model, off_prediction["peak_forecast"]) == "hybrid"
                             else self.additive_feedback)
                 feedback["errors"] = (feedback["errors"]+[error])[-20:]
@@ -1912,8 +1915,8 @@ class HeatingRuntime(PredictiveOffControl):
             self.last_peak_comparison["sunrise_saving"] = True
         if matches_saved and "off_control" in off_prediction:
             self.last_peak_comparison["off_control"] = dict(off_prediction["off_control"])
-        if matches_saved and off_prediction.get("peak_forecast", {}).get("kind") == WEIGHTED_VERSION:
-            self.last_peak_comparison["forecast_kind"] = WEIGHTED_VERSION
+        if matches_saved and off_prediction.get("peak_forecast", {}).get("kind") in (WEIGHTED_VERSION, HYBRID_VERSION):
+            self.last_peak_comparison["forecast_kind"] = off_prediction["peak_forecast"]["kind"]
         if matches_saved and off_prediction.get("off_model") in OFF_MODELS and "curve" in predictions:
             self.last_peak_comparison["off_model"] = off_prediction["off_model"]
             if off_prediction.get("off_learning_source") == "long_term":
@@ -1964,8 +1967,10 @@ class HeatingRuntime(PredictiveOffControl):
                 continue
             if comparison.get("forecast_kind") == WEIGHTED_VERSION:
                 continue
-            if comparison.get("off_model") == "hybrid":
+            if comparison.get("off_model") == "hybrid" and comparison.get("forecast_kind") == HYBRID_VERSION:
                 feedback = self.hybrid_feedback
+            elif comparison.get("off_model") == "hybrid":
+                continue
             else:
                 feedback = {"bias": self.prediction_bias["curve"], "errors": self.prediction_errors["curve"]}
             feedback["errors"] = (feedback["errors"] + [error])[-20:]

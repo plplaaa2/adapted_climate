@@ -7,7 +7,7 @@ import time
 
 from .controller import Decision
 from .curve_learning import MIN_RUNTIME_SAMPLES, CurveCycle, CurveStandards
-from .peak_prediction import heating_outdoor_bucket, weighted_residual
+from .peak_prediction import forecast, heating_outdoor_bucket
 
 _LOGGER = logging.getLogger(f"{__package__}.runtime")
 
@@ -15,18 +15,23 @@ _LOGGER = logging.getLogger(f"{__package__}.runtime")
 class PredictiveOffControl:
     """Implement OFF planning against the owning runtime state; related: runtime.py."""
 
+    # Apply the common duration curve and independent corrections; related: peak_prediction.py, runtime.py.
     def _hybrid_peak(self, now: float) -> tuple[dict | None, int]:
-        """Estimate weighted residual heat from completed observations; related: peak_prediction.py."""
+        """Estimate the hybrid peak from completed observations."""
         cycle = self.curve_tracker.cycle
         if self.curve_store is None or cycle is None or cycle.invalid_reason not in (None, "AWAY_CYCLE"):
             return None, 0
         wall_now = time.time()
         try:
-            return weighted_residual(
+            result = forecast(
                 self.curve_store.model.peak_samples, temperature=self.controller.temperature,
+                start=cycle.baseline,
                 minutes=max(0, (wall_now - cycle.started_at) / 60),
                 outdoor=self._optional_temperature(self.outdoor_sensor, now), now=wall_now,
+                bias=self.hybrid_feedback["bias"] if self.hybrid_feedback["errors"] else 0,
+                calibration=self._hybrid_calibration,
             )
+            return result, result["nearby_samples"] if result else 0
         except Exception as err:
             _LOGGER.warning("Residual forecast unavailable (%s); retaining the base OFF decision", type(err).__name__)
             return None, 0
@@ -121,7 +126,7 @@ class PredictiveOffControl:
             control["reason"] = "BELOW_TARGET"
         elif not at_cutoff:
             control["action"] = "early_off"
-            confidence, count = self._prediction_confidence("weighted_residual")
+            confidence, count = self._prediction_confidence("hybrid")
             self.off_prediction = {
                 **(self.off_prediction or {}), "model": "curve", "off_model": "hybrid",
                 "predicted_peak": forecast["predicted_peak"], "confidence": confidence,
