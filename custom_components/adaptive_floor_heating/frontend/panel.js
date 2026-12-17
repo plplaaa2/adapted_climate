@@ -934,7 +934,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     put("mode", unavailable || onEnabled === undefined ? "확인 불가" : onEnabled ? "켜짐" : "꺼짐");
     put("start-evidence", afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit));
     // Show the retained runtime plan alongside the active decision model; related: climate.py, runtime.py.
-    const initialMinutes = attrs.runtime_off_plan?.planned_minutes;
+    const initialMinutes = attrs.runtime_off_plan?.original_planned_minutes ?? attrs.runtime_off_plan?.planned_minutes;
     const activeLabel = AFH_OFF_MODEL_LABELS[activeModel] || "해당 없음";
     put("active-off-model", activeModel && numeric(initialMinutes)
       ? `${activeLabel} · 초기 가동 계획 ${initialMinutes.toFixed(1)}분` : activeLabel);
@@ -996,6 +996,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const range = current?.runtime_curve_range;
     const runtimeRows = current ? [
       ["현재까지 가동시간", numeric(current.elapsed_heating_minutes) ? `${current.elapsed_heating_minutes.toFixed(0)}분` : "정보 없음"],
+      // Distinguish the fixed original reservation from hybrid extensions; related: predictive_off_control.py, storage.py.
+      ...(numeric(activeReservation?.extension_minutes) ? [[english ? "Forecast shortfall extension" : "예측 미달 연장", english
+        ? `${activeReservation.extension_minutes.toFixed(2)} min · initial plan ${activeReservation.original_planned_minutes.toFixed(1)} min`
+        : `${activeReservation.extension_minutes.toFixed(2)}분 · 최초 예약 ${activeReservation.original_planned_minutes.toFixed(1)}분`]] : []),
       ["학습된 온도 상승 지연", numeric(current.rise_start_delay_minutes) ? `${current.rise_start_delay_minutes.toFixed(0)}분` : "정보 없음"],
       ["외기 조건", current.outdoor_bucket ? `${outdoorLabels[current.outdoor_bucket] || current.outdoor_bucket} · ${current.outdoor_conditioned ? (current.off_control && source !== "long_term" ? "외기 유사도 가중" : "구간 학습 적용") : "전체 학습 사용"}` : "외기 정보 없음"],
       ["학습 가동시간 범위", numeric(range?.minimum_heating_minutes) && numeric(range?.maximum_heating_minutes) ? `${range.minimum_heating_minutes.toFixed(0)}~${range.maximum_heating_minutes.toFixed(0)}분` : "정보 없음"],

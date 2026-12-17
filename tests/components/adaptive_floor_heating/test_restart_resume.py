@@ -683,7 +683,7 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.calls, [])
         await restarted._close()
 
-        # 2. Active ON timers (confirmed_on_since, maximum_on_deadline, runtime_off_plan, predictive_stop) round-trip.
+        # Preserve an extended reservation through restart; related: predictive_off_control.py, storage.py.
         self.write("switch.heater", "on", sample=False)
         self.write("sensor.room", "19.0", sample=False)
         plan_start = wall_now - 600.0
@@ -701,6 +701,9 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
                 "runtime_off_plan": {
                     "model": "runtime",
                     "planned_minutes": 30.0,
+                    "original_planned_minutes": 27.0,
+                    "extension_minutes": 3.0,
+                    "extension_check": wall_now - 10,
                     "planned_off_at": plan_end,
                     "off_learning_source": "global",
                     "outdoor_temperature": 5.0,
@@ -719,6 +722,9 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(on_resumed._runtime_off_started_at, on_resumed.actuator.changed_at)
         self.assertAlmostEqual(on_resumed._runtime_off_planned_at - now, 1200.0, delta=5.0)
         self.assertEqual(on_resumed.runtime_off_plan["planned_minutes"], 30.0)
+        self.assertEqual(on_resumed.runtime_off_plan["original_planned_minutes"], 27.0)
+        self.assertEqual(on_resumed.runtime_off_plan["extension_minutes"], 3.0)
+        self.assertEqual(on_resumed.runtime_off_plan["extension_check"], wall_now - 10)
         self.assertTrue(on_resumed.controller.startup_off_seen)
         # Advancing to planned_off_at triggers PREDICTIVE_OFF and stops heating.
         cutoff_mono = on_resumed._runtime_off_planned_at + 1.0

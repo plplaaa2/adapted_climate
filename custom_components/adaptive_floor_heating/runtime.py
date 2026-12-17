@@ -1650,6 +1650,16 @@ class HeatingRuntime(PredictiveOffControl):
         # Related: controller.py, _runtime_cutoff_decision.
         if decision.state not in ("HEATING", "STARTUP_HOLD") or self.actuator.observed is not True:
             self._clear_runtime_off_schedule()
+        # Resume hybrid evaluation only after an extended plan has a valid live cycle.
+        # Related: predictive_off_control.py, storage.py, test_restart_resume.py.
+        restored_cycle = self.curve_tracker.cycle
+        if (self._restored_runtime_off_plan and self.runtime_off_plan
+                and self.runtime_off_plan.get("extension_minutes", 0) > 0
+                and self._ha_started and self._startup_sensor_ready and self._startup_heater_ready
+                and self.controller.mode == "auto" and decision.state == "HEATING"
+                and restored_cycle is not None and restored_cycle.baseline is not None
+                and restored_cycle.invalid_reason in (None, "AWAY_CYCLE")):
+            self._restored_runtime_off_plan = False
         if (self._restored_runtime_off_plan and self._runtime_off_planned_at is not None
                 and self.actuator.observed is True and decision.state in ("HEATING", "STARTUP_HOLD")):
             # Preserve the committed cutoff after restart without rerunning forecast aggregation.
