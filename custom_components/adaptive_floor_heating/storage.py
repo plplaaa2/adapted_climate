@@ -47,8 +47,11 @@ def _valid_runtime_limits(value) -> bool:
 def _valid_off_control(value) -> bool:
     required = {"action", "reason", "comparable_cycles", "planned_minutes", "forecast_available"}
     optional = {"runtime_shutdown_limits", "reserved_runtime_shutdown_limits"}
+    extension = {"extension_minutes", "original_planned_minutes"}
     return (isinstance(value, dict)
-            and required <= set(value) <= required | optional
+            and required <= set(value) <= required | optional | extension
+            and all(type(value[key]) in (int, float) and isfinite(value[key]) and value[key] >= 0
+                    for key in extension & value.keys())
             and all(_valid_runtime_limits(value[key]) for key in optional & value.keys())
             and value["action"] in ("early_off", "plan_off", "keep_plan", "base_control")
             and value["reason"] in (None, "BASE_CONTROL", "INSUFFICIENT_HYBRID_EVIDENCE",
@@ -201,8 +204,10 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     """Validate persisted runtime cutoff plan without risking thermostat intent; related: runtime.py."""
     if not isinstance(data, dict):
         return None
+    # Preserve bounded extension evidence across restarts; related: predictive_off_control.py, runtime.py.
     allowed = {"model", "planned_minutes", "planned_off_at", "off_learning_source",
-               "outdoor_temperature", "runtime_shutdown_limits"}
+               "outdoor_temperature", "runtime_shutdown_limits", "original_planned_minutes",
+               "extension_minutes", "extension_check"}
     if not set(data).issubset(allowed):
         return None
     if data.get("model") != "runtime":
@@ -212,6 +217,9 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     source = data.get("off_learning_source")
     outdoor = data.get("outdoor_temperature")
     limits = data.get("runtime_shutdown_limits")
+    original = data.get("original_planned_minutes")
+    extension = data.get("extension_minutes")
+    check = data.get("extension_check")
     if (type(minutes) not in (int, float) or not isfinite(minutes) or not 0 < minutes <= 720
             or not _valid_wall_time(planned_off_at)
             or source not in (None, "global", "long_term")
@@ -219,6 +227,15 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
                                          or not isfinite(outdoor) or not -80 <= outdoor <= 80))
             or (limits is not None and not _valid_runtime_limits(limits))):
         return None
+    if original is not None or extension is not None or check is not None:
+        count = (limits or {}).get("accepted_cycles") or 0
+        correction = min(.05, (limits or {}).get("correction_reduction") or 0) if count >= 10 else 0
+        cap = .2 if count < 10 else .1 + correction
+        if (type(original) not in (int, float) or not isfinite(original) or not 0 < original <= minutes
+                or type(extension) not in (int, float) or not isfinite(extension) or extension < 0
+                or extension > original * cap + 1e-6 or abs(original + extension - minutes) > 1e-6
+                or (check is not None and not _valid_wall_time(check))):
+            return None
     restored = {
         "model": "runtime",
         "planned_minutes": float(minutes),
@@ -228,6 +245,9 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     }
     if limits is not None:
         restored["runtime_shutdown_limits"] = dict(limits)
+    if original is not None:
+        restored.update(original_planned_minutes=float(original), extension_minutes=float(extension),
+                        extension_check=check)
     return restored
 
 
