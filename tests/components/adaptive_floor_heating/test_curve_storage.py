@@ -18,6 +18,33 @@ from custom_components.adaptive_floor_heating.curve_storage import (
 
 
 class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
+    # Curve-only target error survives reopening, including legacy missing targets.
+    # Related: curve_learning.py, curve_storage.py.
+    async def test_runtime_curve_target_weights_survive_reopen(self):
+        start = datetime.now(UTC).timestamp() - 20000
+        for index, target in enumerate((21.0, 21.5, 22.5, None)):
+            at = start + index * 3000
+            result = CurveResult(
+                f"weight-{index}", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+                "PEAK_CONFIRMED", "AUTO", at, at + 1200, at + 1800, at + 2400,
+                {0: .1, 1: .1}, .2, None, start_temperature=20,
+                off_temperature=20.8, peak_temperature=21, target_peak_temperature=target,
+            )
+            await self.store.save(result)
+        model = self.store.model
+        original = model._runtime_weights(now=start + 20000, curve=True)
+        ordinary = model._runtime_weights(now=start + 20000)
+        self.assertAlmostEqual(original[0] / ordinary[0], 1)
+        self.assertAlmostEqual(model.runtime_curve_weights[model.runtime_samples[1]], .5)
+        self.assertAlmostEqual(model.runtime_curve_weights[model.runtime_samples[2]], .1)
+        self.assertNotIn(model.runtime_samples[3], model.runtime_curve_weights)
+        await self.store.open()
+        restored = self.store.model
+        for before, after in zip(original, restored._runtime_weights(now=start + 20000, curve=True)):
+            self.assertAlmostEqual(before, after)
+        for before, after in zip(ordinary, restored._runtime_weights(now=start + 20000)):
+            self.assertAlmostEqual(before, after)
+
     # Keep previously recovered records and markers on reopen; related: curve_storage.py.
     async def test_previously_migrated_learning_is_preserved(self):
         result = CurveResult(
