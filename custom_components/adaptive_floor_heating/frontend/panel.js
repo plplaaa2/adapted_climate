@@ -934,7 +934,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     put("mode", unavailable || onEnabled === undefined ? "확인 불가" : onEnabled ? "켜짐" : "꺼짐");
     put("start-evidence", afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit));
     // Show the retained runtime plan alongside the active decision model; related: climate.py, runtime.py.
-    const initialMinutes = attrs.runtime_off_plan?.planned_minutes;
+    const initialMinutes = attrs.runtime_off_plan?.original_planned_minutes ?? attrs.runtime_off_plan?.planned_minutes;
     const activeLabel = AFH_OFF_MODEL_LABELS[activeModel] || "해당 없음";
     put("active-off-model", activeModel && numeric(initialMinutes)
       ? `${activeLabel} · 초기 가동 계획 ${initialMinutes.toFixed(1)}분` : activeLabel);
@@ -996,6 +996,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const range = current?.runtime_curve_range;
     const runtimeRows = current ? [
       ["현재까지 가동시간", numeric(current.elapsed_heating_minutes) ? `${current.elapsed_heating_minutes.toFixed(0)}분` : "정보 없음"],
+      // Distinguish the fixed original reservation from hybrid extensions; related: predictive_off_control.py, storage.py.
+      ...(numeric(activeReservation?.extension_minutes) ? [[english ? "Forecast shortfall extension" : "예측 미달 연장", english
+        ? `${activeReservation.extension_minutes.toFixed(2)} min · initial plan ${activeReservation.original_planned_minutes.toFixed(1)} min`
+        : `${activeReservation.extension_minutes.toFixed(2)}분 · 최초 예약 ${activeReservation.original_planned_minutes.toFixed(1)}분`]] : []),
       ["학습된 온도 상승 지연", numeric(current.rise_start_delay_minutes) ? `${current.rise_start_delay_minutes.toFixed(0)}분` : "정보 없음"],
       ["외기 조건", current.outdoor_bucket ? `${outdoorLabels[current.outdoor_bucket] || current.outdoor_bucket} · ${current.outdoor_conditioned ? (current.off_control && source !== "long_term" ? "외기 유사도 가중" : "구간 학습 적용") : "전체 학습 사용"}` : "외기 정보 없음"],
       ["학습 가동시간 범위", numeric(range?.minimum_heating_minutes) && numeric(range?.maximum_heating_minutes) ? `${range.minimum_heating_minutes.toFixed(0)}~${range.maximum_heating_minutes.toFixed(0)}분` : "정보 없음"],
@@ -1014,7 +1018,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const currentBreakdown = current?.peak_forecast ?? (!heating ? off.peak_forecast : null)
       ?? current?.residual_preview ?? (!heating ? off.residual_preview : null);
     const weighted = currentBreakdown?.kind === "weighted_residual_v1";
-    const previewOnly = weighted && !(current?.peak_forecast ?? (!heating ? off.peak_forecast : null));
+    const previewOnly = !(current?.peak_forecast ?? (!heating ? off.peak_forecast : null));
     const peakDetails = root.querySelector(".peak-details");
     peakDetails.hidden = !currentBreakdown;
     peakDetails.querySelector("summary").textContent = heating ? "난방 최고점 예측 계산 방식" : "마지막 정지 예측 계산 내역";
@@ -1033,10 +1037,16 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     } else if(currentBreakdown){
       const breakdown=currentBreakdown;
       const list=document.createElement("dl");
-      for(const [label,value,absolute] of [["기준 실내온도",breakdown.temperature,true],[usedModel === "hybrid" ? "가동시간별 잔열" : "기본 잔열",breakdown.base_residual,false],["외기 보정",breakdown.outdoor_correction,false],["난방 반응 보정",breakdown.reaction_correction,false],["최근 오차 보정",breakdown.error_correction,false],["보정 한도 조정",breakdown.limit_correction,false],["최종 예상 Peak",breakdown.predicted_peak,true]]){
+      const labels = english ? ["Indoor temperature", "Duration residual", "Outdoor correction (±0.3°C)", "Heating response correction (±0.3°C)", "Previous error correction (±0.5°C)", "Correction and residual limits", previewOnly ? "Reference predicted peak" : "Final predicted Peak"] : ["기준 실내온도", "가동시간별 잔열", "외기 보정 (±0.3°C)", "난방 반응 보정 (±0.3°C)", "최근 오차 보정 (±0.5°C)", "보정 및 잔열 한도 조정", previewOnly ? "참고용 예상 최고온도" : "최종 예상 Peak"];
+      if (breakdown.kind === "additive_v1") labels[1] = english ? "Base residual" : "기본 잔열";
+      for(const [label,value,absolute] of [[labels[0],breakdown.temperature,true],[labels[1],breakdown.base_residual,false],[labels[2],breakdown.outdoor_correction,false],[labels[3],breakdown.reaction_correction,false],[labels[4],breakdown.error_correction,false],[labels[5],breakdown.limit_correction,false],[labels[6],breakdown.predicted_peak,true]]){
         const term=document.createElement("dt"),amount=document.createElement("dd");term.textContent=label;amount.textContent=absolute?temperature(value):error(value);list.append(term,amount);
       }
       const note=document.createElement("p");note.textContent=`정상 완료 ${breakdown.sample_count}회 · 유사 가동시간 ${breakdown.nearby_samples}회 · 외기 근거 ${breakdown.outdoor_samples}회. `+({missing:"외기 입력 없음: 외기 보정 0.",untrained:"외기 학습 부족: 외기 보정 0.",extrapolated:"외기가 학습 범위 밖입니다. 외기 보정은 제한 적용되며 해당 기온의 정확도는 미검증입니다.",learned:"외기는 관측된 학습 범위 안입니다. 보정 효과는 완료 Peak로 검증합니다."}[breakdown.outdoor_status]||"");
+      note.textContent += breakdown.calibration_samples < 4 ? " 난방 반응 근거 부족: 반응 보정 0." : "";
+      note.textContent += " 전체 보정 ±0.5°C, 최종 잔열 0~5°C.";
+      if (english) note.textContent = `Completed ${breakdown.sample_count} · Similar duration ${breakdown.nearby_samples} · Outdoor samples ${breakdown.outdoor_samples}. ` + ({missing:"Outdoor input missing: correction is zero.",untrained:"Insufficient outdoor evidence: correction is zero.",learned:"Outdoor correction supported by observations."}[breakdown.outdoor_status] || "") + (breakdown.calibration_samples < 4 ? " Insufficient heating response evidence: correction is zero." : "") + " Total correction ±0.5°C; final residual 0–5°C.";
+      if (heating && attrs.learning_summary?.hybrid_comparison_count === 0) note.textContent += english ? " No confirmed hybrid comparison: error correction is zero." : " 확정된 hybrid 비교 없음: 오차 보정 0.";
       sumBox.append(list,note);
     }
     if (unavailable) explanation.textContent = "Climate 상태를 사용할 수 없어 현재 예측 판단을 표시할 수 없습니다.";
@@ -1050,7 +1060,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     else if (current?.runtime_extrapolated) explanation.textContent = activeReservation
       ? "현재 최고온도 표시값은 참고용입니다. 학습 범위 안에서 계산한 종료 예약은 유지합니다."
       : "실제 가동시간이나 목표 최고온도가 학습 범위를 벗어났습니다. 표시값은 참고용이며 기본 온도 제어를 사용합니다.";
-    else if (weighted && heating) explanation.textContent = "가동시간과 외기가 비슷한 사례의 잔열을 가중평균한 예측입니다.";
+    else if (weighted && heating) explanation.textContent = "가동시간이 비슷한 회차의 잔열을 가중평균합니다. 외기 근거가 부족하면 공통 이력을 사용합니다.";
     else if (currentBreakdown && heating) explanation.textContent = usedModel === "hybrid"
       ? "가동시간별 잔열 곡선에 외기·난방 반응·오차 보정을 더한 예측입니다."
       : "유사 가동시간의 잔열 가중평균에 외기·난방 반응·오차 보정을 더한 예측입니다.";

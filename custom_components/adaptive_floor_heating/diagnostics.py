@@ -23,10 +23,12 @@ def learning_summary(runtime) -> dict | None:
             "cooling_segments": accepted.get("COOLING", 0),
             "excluded_heating_records": sum(rejected.get(kind, 0) for kind in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING")),
             "base_samples": len(rows), "base_minimum": 3,
-            "outdoor_samples": len(outdoor), "outdoor_minimum": 4,
+            "outdoor_samples": len(outdoor), "outdoor_minimum": 3,
+            "outdoor_narrow_minimum": 5,
             "outdoor_range": [min(outdoor), max(outdoor)] if outdoor else None,
             "reaction_samples": len(rows), "reaction_minimum": 4,
             "comparison_count": len(errors),
+            "hybrid_comparison_count": len(getattr(runtime, "hybrid_feedback", {}).get("errors", [])),
             "mean_absolute_error": sum(abs(error) for error in errors)/len(errors) if errors else None,
             "last_normal_learning_at": max((row["completed"] for row in rows), default=None),
             "last_quality_reason": getattr(model, "last_reason", None)}

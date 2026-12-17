@@ -53,6 +53,29 @@ class CurveLearningTests(unittest.TestCase):
         model.runtime_average_samples = [100] * 10
         self.assertEqual(model.runtime_shutdown_limits(None, 20, 21)["minimum"], 60)
 
+    # Curve target errors must not change shutdown relief or its average floor.
+    # Related: curve_learning.py runtime_shutdown_limits and curve_storage.py.
+    def test_shutdown_limits_preserve_original_weights_for_target_errors(self):
+        legacy = CurveStandards()
+        weighted = CurveStandards()
+        rows = [(40, .5, None, 5, None, .5), (42, 1.2, None, 5, None, 1),
+                (60, 1.5, None, 5, None, .7), (80, 2.5, None, 5, None, 1)]
+        legacy.load_runtime_samples(rows)
+        # Target errors of +0.2, -0.2, +0.9 and -1.1 C.
+        weighted.load_runtime_samples([row + (weight,) for row, weight in zip(rows, (.8, .8, .1, .1))])
+        self.assertNotEqual(legacy._runtime_curve(), weighted._runtime_curve())
+        for model in (legacy, weighted):
+            model.runtime_accepted_cycles = 10
+            model.runtime_average_samples = [50] * 10
+        expected = legacy.runtime_shutdown_limits(5, 20, 21, .1)
+        self.assertGreater(expected['correction_reduction'], 0)
+        self.assertEqual(weighted.runtime_shutdown_limits(5, 20, 21, .1), expected)
+        for model in (legacy, weighted):
+            model.runtime_average_samples = [100] * 10
+        self.assertEqual(weighted.runtime_shutdown_limits(5, 20, 21, .1),
+                         legacy.runtime_shutdown_limits(5, 20, 21, .1))
+        self.assertEqual(weighted.runtime_shutdown_limits(5, 20, 21, .1)['minimum'], 60)
+
     # A new 0.1 C confirmation dip must not arm the older 0.2 C rebound exclusion; related: history.py.
     def test_small_peak_dips_do_not_prematurely_cancel_on_rebound(self):
         tracker = CurveTracker()
@@ -297,6 +320,24 @@ class CurveLearningTests(unittest.TestCase):
         self.assertLess(model.predicted_peak(18, 40, -6), global_peak)
         self.assertGreater(model.predicted_peak(18, 40, 5), global_peak)
         self.assertAlmostEqual(model.predicted_peak(18, 40, 4.99), model.predicted_peak(18, 40, 5.01), places=3)
+
+    # Check measured weather selection, duplicate cycles and legacy fallback; related: curve_learning.py.
+    def test_runtime_weather_support_and_duplicate_weights(self):
+        model = CurveStandards()
+        model.load_runtime_samples([
+            (20, .5, 0, 0, 100), (30, .8, 0, 0, 101), (40, 1.1, 0, 0, 102),
+            (50, 1.4, 0, 0, 103), (60, 1.7, 0, 0, 104),
+            (70, 4, 0, 20, 105), (80, 4, 0, None, 106),
+            (90, 5, 0, 0, 104), (25, .6), (35, .9),
+        ])
+        local = model._runtime_weights(0, now=200)
+        self.assertEqual(sum(weight > 0 for weight in local), 5)
+        self.assertEqual(local[7:], [0, 0, 0])
+        common = model._runtime_weights(None, now=200)
+        self.assertEqual(common[7], 0)
+        self.assertGreater(common[8], 0)
+        self.assertGreater(common[9], 0)
+        self.assertEqual(model._runtime_weights(40, now=200), common)
 
     def test_runtime_peak_curve_waits_for_three_complete_heating_cycles(self):
         model = CurveStandards()

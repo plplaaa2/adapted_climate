@@ -20,6 +20,29 @@ def predict(rows=None, **changes):
 
 
 class HybridPeakTests(unittest.TestCase):
+    # Check radius thresholds, missing readings and common fallback; related: peak_prediction.py.
+    def test_weather_neighborhood_thresholds_and_fallback(self):
+        select = peak_prediction.outdoor_neighborhood
+        for radius in (1, 1.5, 2.5):
+            rows = [radius] * 5 + [5.01, None]
+            self.assertEqual(select(rows, 0, lambda row: row), [radius] * 5)
+        self.assertEqual(select([5, 5, 5, 5.01, None], 0, lambda row: row), [5, 5, 5])
+        self.assertIsNone(select([5, 5, None], 0, lambda row: row))
+        self.assertIsNone(select([0] * 5, None, lambda row: row))
+
+    # Preserve common residual evidence when weather is missing or too distant; related: predictive_off_control.py.
+    def test_weighted_residual_falls_back_and_rejects_duplicate_cycles(self):
+        rows = [sample(20, 20.2, 21, minutes, 20, 100 + i)
+                for i, minutes in enumerate((55, 60, 65))]
+        predict_residual = peak_prediction.weighted_residual
+        common, count = predict_residual(rows, temperature=20.2, minutes=60, outdoor=None, now=1000)
+        distant, _ = predict_residual(rows, temperature=20.2, minutes=60, outdoor=0, now=1000)
+        self.assertEqual(common, distant)
+        self.assertEqual(count, 3)
+        duplicate, count = predict_residual([rows[0]] * 5, temperature=20.2, minutes=55, outdoor=20, now=1000)
+        self.assertIsNone(duplicate)
+        self.assertEqual(count, 1)
+
     def test_calibration_reuses_unchanged_samples_and_matches_uncached_fit(self):
         rows = [sample(22, 22.1 + (i % 5) * .03, 22.8 + (i % 7) * .05,
                        25 + (i % 20) * 2, -5 + i % 16, 100 + i) for i in range(60)]
@@ -35,8 +58,8 @@ class HybridPeakTests(unittest.TestCase):
             self.assertEqual(fit.call_count, 2)
 
     def test_hybrid_interpolates_duration_specific_rise_and_refuses_short_extrapolation(self):
-        rows = [sample(22, 22, 22 + rise, minutes, None, 100)
-                for minutes, rise in ((20, .6), (30, .8), (40, 1.6))]
+        rows = [sample(22, 22, 22 + rise, minutes, None, 100 + i)
+                for i, (minutes, rise) in enumerate(((20, .6), (30, .8), (40, 1.6)))]
         hybrid = predict(rows, start=22, temperature=22, minutes=25)
         self.assertEqual(hybrid["kind"], "hybrid_v1")
         self.assertAlmostEqual(hybrid["base_residual"], .7)
@@ -52,16 +75,16 @@ class HybridPeakTests(unittest.TestCase):
         self.assertEqual(predict(rows+[sample(20, 20.2, 24, 60, -30, 2000)]), value)
         self.assertGreaterEqual(value['predicted_peak'], value['temperature'])
 
-    def test_weather_uses_five_degree_bands_and_falls_back_outside_learned_bands(self):
-        rows = [sample(20, 20.2, peak, minutes, outdoor, 100 + i)
+    # Verify adaptive boundaries and fallback to shared evidence; related: peak_prediction.py.
+    def test_weather_uses_nearest_supported_neighborhood(self):
+        rows = [sample(20, 20.2, peak, minutes, outdoor, 100 + i * 2 + j)
                 for i, minutes in enumerate((55, 60, 65))
-                for peak, outdoor in ((20.8, -0.1), (21.6, 0))]
+                for j, (peak, outdoor) in enumerate(((20.8, -0.1), (21.6, 0)))]
         cold, warm = predict(rows, outdoor=-0.01), predict(rows, outdoor=4.99)
-        self.assertLess(cold["outdoor_correction"], 0)
-        self.assertGreater(warm["outdoor_correction"], 0)
         self.assertEqual(cold["outdoor_status"], "learned")
-        self.assertEqual(predict(rows, outdoor=-5.01)["outdoor_correction"], 0)
-        self.assertEqual(predict(rows, outdoor=5)["outdoor_status"], "untrained")
+        self.assertEqual(predict(rows, outdoor=-5.11)["outdoor_correction"], 0)
+        self.assertEqual(warm["outdoor_status"], "learned")
+        self.assertEqual(predict(rows, outdoor=5.01)["outdoor_status"], "untrained")
         self.assertLessEqual(abs(cold["outdoor_correction"]), .3)
         self.assertTrue(valid_forecast(predict(outdoor=-60, temperature=22, bias=.5)))
 

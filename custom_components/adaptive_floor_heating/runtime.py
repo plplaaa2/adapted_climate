@@ -33,7 +33,7 @@ from .predictive_off_control import PredictiveOffControl
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
-from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, heating_outdoor_bucket, weighted_residual
+from .peak_prediction import ForecastCalibration, HYBRID_VERSION, WEIGHTED_VERSION, heating_outdoor_bucket
 
 _LOGGER = logging.getLogger(__name__)
 MIN_PREDICTIVE_ACTIVATION_SAMPLES = 10
@@ -144,6 +144,7 @@ class HeatingRuntime(PredictiveOffControl):
         # Keep the new predictor's validation separate from legacy errors; related: storage.py, peak_prediction.py.
         self.additive_feedback = {"bias": 0.0, "errors": []}
         self.hybrid_feedback = {"bias": 0.0, "errors": []}
+        self._hybrid_calibration = ForecastCalibration()
         self._off_peak_forecast = None
         # Retain confirmed OFF diagnostics after control forecasts expire; related: sensor.py, storage.py.
         self._off_prediction_confidences: dict = {}
@@ -1649,6 +1650,16 @@ class HeatingRuntime(PredictiveOffControl):
         # Related: controller.py, _runtime_cutoff_decision.
         if decision.state not in ("HEATING", "STARTUP_HOLD") or self.actuator.observed is not True:
             self._clear_runtime_off_schedule()
+        # Resume hybrid evaluation only after an extended plan has a valid live cycle.
+        # Related: predictive_off_control.py, storage.py, test_restart_resume.py.
+        restored_cycle = self.curve_tracker.cycle
+        if (self._restored_runtime_off_plan and self.runtime_off_plan
+                and self.runtime_off_plan.get("extension_minutes", 0) > 0
+                and self._ha_started and self._startup_sensor_ready and self._startup_heater_ready
+                and self.controller.mode == "auto" and decision.state == "HEATING"
+                and restored_cycle is not None and restored_cycle.baseline is not None
+                and restored_cycle.invalid_reason in (None, "AWAY_CYCLE")):
+            self._restored_runtime_off_plan = False
         if (self._restored_runtime_off_plan and self._runtime_off_planned_at is not None
                 and self.actuator.observed is True and decision.state in ("HEATING", "STARTUP_HOLD")):
             # Preserve the committed cutoff after restart without rerunning forecast aggregation.
@@ -1678,10 +1689,11 @@ class HeatingRuntime(PredictiveOffControl):
             else:
                 self.curve_fallback_reason = None
                 decision = curve_decision
-        # Apply the same start-bounded shortfall evidence to every predictive OFF path.
-        # Related: curve_learning.py, curve_storage.py.
+        # Honor the hybrid shortfall midpoint already checked by predictive control.
+        # Related: predictive_off_control.py, curve_learning.py, test_runtime.py.
         cycle = self.curve_tracker.cycle
         if (decision.state == "PREDICTIVE_OFF" and self.curve_store is not None and not self.sunrise_saving_active
+                and (self.hybrid_control_support or {}).get("action") != "early_off"
                 and cycle is not None and cycle.baseline is not None):
             minimum = self.curve_store.model.shortfall_minimum(
                 cycle.baseline, self._predictive_off_target(),
@@ -1886,6 +1898,8 @@ class HeatingRuntime(PredictiveOffControl):
             if model == "curve" and matches_saved and off_prediction.get("off_learning_source") == "long_term":
                 continue
             if model == "curve" and matches_saved and off_prediction.get("peak_forecast") is not None:
+                if peak_at is None:
+                    continue
                 feedback = (self.hybrid_feedback if self._feedback_model(model, off_prediction["peak_forecast"]) == "hybrid"
                             else self.additive_feedback)
                 feedback["errors"] = (feedback["errors"]+[error])[-20:]
@@ -1911,8 +1925,8 @@ class HeatingRuntime(PredictiveOffControl):
             self.last_peak_comparison["sunrise_saving"] = True
         if matches_saved and "off_control" in off_prediction:
             self.last_peak_comparison["off_control"] = dict(off_prediction["off_control"])
-        if matches_saved and off_prediction.get("peak_forecast", {}).get("kind") == WEIGHTED_VERSION:
-            self.last_peak_comparison["forecast_kind"] = WEIGHTED_VERSION
+        if matches_saved and off_prediction.get("peak_forecast", {}).get("kind") in (WEIGHTED_VERSION, HYBRID_VERSION):
+            self.last_peak_comparison["forecast_kind"] = off_prediction["peak_forecast"]["kind"]
         if matches_saved and off_prediction.get("off_model") in OFF_MODELS and "curve" in predictions:
             self.last_peak_comparison["off_model"] = off_prediction["off_model"]
             if off_prediction.get("off_learning_source") == "long_term":
@@ -1963,8 +1977,10 @@ class HeatingRuntime(PredictiveOffControl):
                 continue
             if comparison.get("forecast_kind") == WEIGHTED_VERSION:
                 continue
-            if comparison.get("off_model") == "hybrid":
+            if comparison.get("off_model") == "hybrid" and comparison.get("forecast_kind") == HYBRID_VERSION:
                 feedback = self.hybrid_feedback
+            elif comparison.get("off_model") == "hybrid":
+                continue
             else:
                 feedback = {"bias": self.prediction_bias["curve"], "errors": self.prediction_errors["curve"]}
             feedback["errors"] = (feedback["errors"] + [error])[-20:]
