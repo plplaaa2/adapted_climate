@@ -390,49 +390,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.write("sensor.room", "18", {"device_class": "temperature", "unit_of_measurement": "°C"})
         self.runtime = self.make_runtime()
 
-    # Verify manual dispatch and per-entry exclusion; related: runtime.py, peak_migration.py.
-    async def test_learning_migration_runs_only_on_request(self):
-        from custom_components.adaptive_floor_heating.curve_storage import CurveStore
-
-        store = object.__new__(CurveStore)
-        store.open = AsyncMock()
-        store.cleanup = AsyncMock()
-        store.control_feedback = []
-        store.migrate_sunrise_saving = AsyncMock(side_effect=[2, 1])
-        self.runtime.curve_store = store
-        with patch("custom_components.adaptive_floor_heating.peak_migration.migrate_timeouts",
-                   new_callable=AsyncMock, return_value=3) as peak, patch(
-                       "custom_components.adaptive_floor_heating.peak_migration.migrate_heater_outages",
-                       new_callable=AsyncMock, side_effect=[4, OSError("Recorder unavailable")],
-                   ) as outage, patch(
-                       "custom_components.adaptive_floor_heating.peak_migration.migrate_outdoor_weather",
-                       new_callable=AsyncMock, side_effect=[{"status": "complete", "recovered": 1},
-                                                           OSError("Recorder unavailable")],
-                   ) as outdoor:
-            await self.runtime.async_start()
-            peak.assert_not_awaited()
-            outage.assert_not_awaited()
-            store.migrate_sunrise_saving.assert_not_awaited()
-            async with self.runtime._learning_reset_lock:
-                self.assertEqual(await self.runtime.async_migrate_learning(), {"status": "busy"})
-            result = await self.runtime.async_migrate_learning()
-            self.assertEqual(result["heater_outage"]["recovered"], 4)
-            self.assertEqual(result["outdoor_weather"], {"status": "complete", "recovered": 1})
-            self.assertEqual(result["sunrise_heating"]["status"], "sunrise_disabled")
-            self.assertEqual(result["sunrise_cooling"]["status"], "sunrise_disabled")
-            store.migrate_sunrise_saving.assert_not_awaited()
-            self.runtime.sunrise_enabled = True
-            self.runtime.sunrise_end = self.runtime.sunrise_start.replace(hour=7)
-            result = await self.runtime.async_migrate_learning()
-            self.assertEqual(result["peak"]["recovered"], 3)
-            self.assertEqual(result["heater_outage"]["status"], "failed")
-            self.assertEqual(result["outdoor_weather"], {"status": "failed", "recovered": 0})
-            self.assertEqual(outdoor.await_count, 2)
-            self.assertEqual(result["sunrise_heating"]["recovered"], 2)
-            self.assertEqual(result["sunrise_cooling"]["recovered"], 1)
-            self.assertEqual([call.kwargs["cooling"] for call in store.migrate_sunrise_saving.await_args_list],
-                             [False, True])
-
     async def test_prediction_confidence_uses_confirmed_peak_errors_not_runtime_sample_count(self):
         confidence, count = self.runtime._prediction_confidence("curve")
         self.assertIsNone(confidence)
@@ -488,6 +445,23 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(any(entity.is_on for entity in entities))
         for entity in entities:
             await entity.async_will_remove_from_hass()
+
+    async def test_off_deadline_combines_existing_waits_and_run_duration(self):
+        self.runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800))
+        self.runtime.actuator.changed_at = 1000.0
+        for explicit, reload_wait in ((None, 0.0), (2500.0, 0.0), (4000.0, 3500.0), (2000.0, 5000.0)):
+            with self.subTest(explicit=explicit, reload_wait=reload_wait):
+                self.runtime._minimum_off_until = explicit
+                self.runtime._reload_off_until = reload_wait
+                self.assertEqual(self.runtime._minimum_off_deadline(),
+                                 max(2800.0, explicit or 2800.0, reload_wait))
+        self.assertEqual(self.runtime._minimum_off_duration(300), 1800)
+        self.assertEqual(self.runtime._minimum_off_duration(1200), 2400)
+        self.runtime._minimum_off_until = 4000.0
+        self.runtime._set_minimum_off_deadline(3000.0, extend=True)
+        self.assertEqual(self.runtime._minimum_off_until, 4000.0)
+        self.runtime._set_minimum_off_deadline(3000.0)
+        self.assertEqual(self.runtime._minimum_off_until, 3000.0)
 
     async def test_climate_maximum_runtime_preempts_response_stability(self):
         self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
@@ -2423,40 +2397,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.runtime.actuator.observed)
 
     async def test_auto_cutoff_uses_matching_curve_over_aggregate_fallback(self):
-        from custom_components.adaptive_floor_heating.history import CompletedCycle, TemperatureSample
-
         await self.runtime.async_start()
         self.write("sensor.room", "18")
         self.runtime.set_mode("auto")
         await self.settle()
-        self.write("sensor.room", "19.7")
-        now = self.hass.loop.time()
-        for _ in range(8):
-            self.runtime.thermal_model.add_cycle(CompletedCycle(
-                30, 1.2, 20, 0.5,
-                response_curve=((0, 0), (30, 0.1), (45, 0.3), (90, 0.8)),
-                coast_curve=((0, 0), (20, 1)), heating_duration_minutes=90,
-                slope_at_off=0.5,
-            ))
-        self.runtime.thermal_model.metrics["residual_rise"]["mean"] = 0.1
-        observation = self.runtime.observation
-        observation.heating_started = now - 5400
-        observation._on_start_temperature = 18.9
-        observation._on_samples = [
-            TemperatureSample(now - 5400, 18.9),
-            TemperatureSample(now - 2700, 19.325),
-            TemperatureSample(now, 19.7),
-        ]
-        observation.history.clear()
-        for elapsed in range(0, 2701, 300):
-            observation.history.add(now - 2700 + elapsed, 19.325 + elapsed / 2700 * .375)
-        self.runtime.actuator.changed_at = now - 5400
-        base = self.runtime.controller.decide(now, True, self.runtime.actuator.changed_at)
-        self.assertEqual(base.state, "HEATING")
-        self.assertEqual(self.runtime._apply_learned_prediction(base, now).state, "PREDICTIVE_OFF")
-        self.runtime.thermal_model.response_curves.clear()
-        self.runtime.thermal_model.off_response_profiles.clear()
-        self.assertEqual(self.runtime._apply_learned_prediction(base, now).state, "HEATING")
+        self.assertIs(self.runtime.actuator.observed, True)
+        with patch.object(self.runtime, "_apply_curve_prediction", return_value=None), \
+             patch.object(self.runtime, "_apply_learned_prediction") as legacy:
+            self.runtime.evaluate()
+            legacy.assert_not_called()
+        self.assertEqual(self.runtime.decision.state, "HEATING")
 
     async def test_auto_control_waits_for_residual_prediction_before_restart(self):
         from custom_components.adaptive_floor_heating.history import CompletedCycle
@@ -3717,8 +3667,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tracker.cycle.invalid_reason, "MANUAL_PRESET_CHANGE")
         self.assertIsNone(observation.off_at)
 
-    async def test_residual_target_tracks_auto_stop_offset_for_cutoff_and_wait(self):
-        # Check upper-target boundaries for both residual paths; related: runtime.py.
+    async def test_residual_target_tracks_auto_stop_offset_for_wait(self):
+        # Check upper-target boundaries for residual waiting; related: runtime.py.
         from custom_components.adaptive_floor_heating.controller import Decision
         from custom_components.adaptive_floor_heating.history import CompletedCycle
 
@@ -3740,18 +3690,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     self.runtime.observation.seed_heater(False)
                     self.runtime.observation.observe_heater(True, now - 1800, temperature)
                     self.runtime.observation.observe_heater(False, now - 1200, temperature)
-                    if on:
-                        self.seed_off_response(now, temperature)
-                    else:
+                    if not on:
                         # Reuse the condition-matched forecast captured at OFF, not an unrelated global mean.
                         self.runtime._off_predictions = {"existing": temperature + 1}
                         self.runtime._off_peak_deadlines = {"existing": now + 600}
                     result = self.runtime._apply_learned_prediction(
                         Decision(True, "HEATING"), now
                     )
-                    expected = "HEATING" if below else (
-                        "PREDICTIVE_OFF" if on else "PREDICTIVE_WAIT"
-                    )
+                    expected = "HEATING" if below or on else "PREDICTIVE_WAIT"
                     self.assertEqual(result.state, expected, (offset, on, below))
 
     async def test_heat_and_auto_are_distinct_control_modes(self):

@@ -239,6 +239,22 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(runtime.actuator.observed)
         self.assertNotEqual(runtime.decision.state, "HEATING")
 
+    async def test_tracker_restore_requires_each_startup_prerequisite(self):
+        runtime = self.make_runtime()
+        runtime._pending_tracker_restore = (1.0, {}, set())
+        runtime._ha_started = runtime._startup_sensor_ready = runtime._startup_heater_ready = True
+        runtime._pending_operating_state = None
+        self.assertTrue(runtime._tracker_restore_ready())
+        for attribute, missing in (("_pending_tracker_restore", None), ("_ha_started", False),
+                                   ("_startup_sensor_ready", False), ("_startup_heater_ready", False),
+                                   ("_pending_operating_state", {})):
+            with self.subTest(attribute=attribute):
+                original = getattr(runtime, attribute)
+                setattr(runtime, attribute, missing)
+                self.assertFalse(runtime._tracker_restore_ready())
+                setattr(runtime, attribute, original)
+        self.assertTrue(runtime._tracker_restore_ready())
+
     async def test_climate_off_time_restored_only_for_confirmed_saved_off(self):
         runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800))
         runtime.climate_targets = (18, 30)

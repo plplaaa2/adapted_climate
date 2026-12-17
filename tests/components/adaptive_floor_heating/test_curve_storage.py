@@ -18,6 +18,32 @@ from custom_components.adaptive_floor_heating.curve_storage import (
 
 
 class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
+    # Keep previously recovered records and markers on reopen; related: curve_storage.py.
+    async def test_previously_migrated_learning_is_preserved(self):
+        result = CurveResult(
+            "recovered", "WARM_HEATING", "THRESHOLD_START", "TARGET_REACHED",
+            "PEAK_CONFIRMED", "AUTO", 100, 1900, 2200, 2500,
+            {0: .1, 1: .1}, .2, None, start_temperature=20,
+            off_temperature=20.2, peak_temperature=20.4,
+        )
+        self.assertTrue((await self.store.save(result))[0])
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            payload, = conn.execute("SELECT analysis_json FROM cycles WHERE id=?", ("recovered",)).fetchone()
+            analysis = json.loads(payload)
+            analysis["peak_timeout_migration"] = {"original": {"quality_reason": "INCOMPLETE_PEAK"}}
+            payload = json.dumps(analysis)
+            conn.execute("UPDATE cycles SET analysis_json=? WHERE id=?", (payload, "recovered"))
+            conn.execute("INSERT INTO schema_meta VALUES (?,?)", ("sunrise_saving_migration_v1", "done"))
+
+        await self.store.open()
+        rows = (await self.store.read_cycles())["cycles"]
+        self.assertEqual(rows[0]["analysis"]["peak_timeout_migration"], analysis["peak_timeout_migration"])
+        self.assertTrue(rows[0]["accepted"])
+        self.assertEqual(len(self.store.model.runtime_samples), 1)
+        with closing(sqlite3.connect(self.store.path)) as conn:
+            self.assertEqual(conn.execute("SELECT analysis_json FROM cycles WHERE id=?", ("recovered",)).fetchone()[0], payload)
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key=?", ("sunrise_saving_migration_v1",)).fetchone()[0], "done")
+
     async def test_sunrise_runtime_retains_confirmed_shortfall_and_excludes_daylight_peak(self):
         start = datetime.now(UTC).timestamp() - 7200
         saving = CurveResult(
@@ -40,83 +66,6 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.store.open()
         self.assertEqual(self.store.sunrise_runtime_model.runtime_samples, [])
         self.assertEqual(self.store.sunrise_runtime_model.runtime_average_samples, [])
-
-    # Verify migration boundaries, durable learning and repeatability; related: curve_storage.py, runtime.py.
-    async def test_migrate_legacy_sunrise_saving(self):
-        base = datetime.now(UTC).replace(hour=5, minute=0, second=0, microsecond=0).timestamp() - 86400
-        saving = CurveResult(
-            "recover", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
-            "PEAK_CONFIRMED", "BALANCED", base - 1800, base, base + 900, base + 1200,
-            {0: .1, 1: .1}, .4, None, start_temperature=20, off_temperature=20.2,
-            peak_temperature=20.6, target_peak_temperature=20.5, sunrise_saving=True,
-        )
-        comparison = {"off_at": base, "actual_peak": 20.6, "off_model": "hybrid",
-                      "predictions": {"curve": 20.5}, "errors": {"curve": -.1}}
-        cases = (
-            saving,
-            replace(saving, cycle_id="inside", started_at=base, off_at=base + 600),
-            replace(saving, cycle_id="off-at-end", off_at=base + 3600,
-                    peak_at=base + 3900, ended_at=base + 4200),
-            replace(saving, cycle_id="incomplete", peak_at=None, peak_temperature=None,
-                    end_reason="PEAK_TIMEOUT", invalid_reason="INCOMPLETE_PEAK"),
-            replace(saving, cycle_id="invalid", invalid_reason="SENSOR_UNAVAILABLE"),
-            replace(saving, cycle_id="away", preset="away"),
-            replace(saving, cycle_id="expired"),
-            replace(saving, curve_type="COOLING", end_reason="SUNRISE_COOLING_TARGET", residual_rise=None),
-        )
-        for result in cases:
-            self.assertEqual(await self.store.save(result, comparison if result is saving else None),
-                             (False, "SUNRISE_SAVING"))
-        with closing(sqlite3.connect(self.store.path)) as conn, conn:
-            conn.execute("UPDATE cycles SET raw_pruned=1 WHERE id='expired'")
-            conn.execute("DELETE FROM cycle_buckets WHERE cycle_id='expired'")
-
-        def window(at):
-            return base <= at < base + 3600, None
-
-        schedule = {"start": "05:00:00", "end": "06:00:00", "time_zone": "UTC"}
-        self.assertEqual(await self.store.migrate_sunrise_saving(window, schedule), 2)
-        self.assertEqual(await self.store.migrate_sunrise_saving(window, schedule), 0)
-        await self.store.open()
-        self.assertEqual(await self.store.migrate_sunrise_saving(window, schedule), 0)
-        records = await self.store.read_cycles()
-        rows = {(row["id"], row["curve_type"]): row for row in records["cycles"]}
-        recovered = rows["recover", "WARM_HEATING"]
-        self.assertTrue(recovered["accepted"])
-        self.assertEqual(recovered["quality_reason"], "ACCEPTED")
-        proof = recovered["analysis"]["sunrise_saving_migration"]
-        self.assertEqual(proof["schedule"], schedule)
-        self.assertEqual(proof["original"]["quality_reason"], "SUNRISE_SAVING")
-        self.assertEqual(rows["away", "WARM_HEATING"]["quality_reason"], "AWAY_CYCLE")
-        for result in cases:
-            if result.cycle_id not in ("recover", "away") or result.curve_type == "COOLING":
-                self.assertEqual(rows[result.cycle_id, result.curve_type]["quality_reason"], "SUNRISE_SAVING")
-        self.assertEqual(self.store.model.buckets["WARM_HEATING"], {0: (.1, 1), 1: (.1, 1)})
-        self.assertEqual(self.store.model.runtime_average_samples, [30])
-        self.assertEqual(len(self.store.model.peak_samples), 1)
-        self.assertEqual(self.store.control_feedback, [comparison])
-        self.assertEqual(records["accuracy"]["count"], 1)
-
-        hold = {"started_at": saving.started_at, "off_at": saving.off_at, "peak_at": saving.peak_at,
-                "ended_at": saving.ended_at, "completed": True, "exclusion_reason": None}
-        completed = replace(saving, cycle_id="completed-cooling", curve_type="COOLING",
-                            end_reason="TARGET_REACHED", buckets={0: -.1, 1: -.2},
-                            residual_rise=None, heating_hold=hold)
-        no_hold = replace(completed, cycle_id="missing-hold", heating_hold=None)
-        await self.store.save(completed)
-        await self.store.save(no_hold)
-        self.assertEqual(await self.store.migrate_sunrise_saving(window, schedule, cooling=True), 1)
-        await self.store.open()
-        self.assertEqual(await self.store.migrate_sunrise_saving(window, schedule, cooling=True), 0)
-        cooling = {row["id"]: row for row in (await self.store.read_cycles())["cycles"]
-                   if row["curve_type"] == "COOLING"}
-        self.assertTrue(cooling["completed-cooling"]["accepted"])
-        self.assertEqual(cooling["completed-cooling"]["analysis"]["sunrise_saving_migration"]
-                         ["original"]["quality_reason"], "SUNRISE_SAVING")
-        self.assertEqual(cooling["missing-hold"]["quality_reason"], "SUNRISE_SAVING")
-        self.assertEqual(cooling["recover"]["quality_reason"], "SUNRISE_SAVING")
-        self.assertEqual(self.store.model.buckets["COOLING"], {0: (-.1, 1), 1: (-.2, 1)})
-        self.assertEqual(self.store.model.runtime_average_samples, [30])
 
     # The window contains ten admitted records, not ten attempts; related: curve_storage.py.
     async def test_runtime_average_window_keeps_latest_ten_eligible_cycles(self):
@@ -579,15 +528,10 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         await reopened.open()
         self.assertAlmostEqual(reopened.model.peak_samples[0]['minutes'], 30, places=5)
         self.assertIsNone(reopened.model.peak_samples[0]["outdoor"])
-        rows = await reopened.outdoor_migration_rows()
-        self.assertEqual(await reopened.save_outdoor_migration([(rows[0], -4, -10)]), 1)
-        self.assertEqual(await reopened.save_outdoor_migration([(rows[0], -4, -10)]), 0)
-        await reopened.open()
-        self.assertEqual(await reopened.outdoor_migration_rows(), [])
-        self.assertEqual(reopened.model.peak_samples[0]["outdoor"], -10)
-        self.assertEqual(reopened.model.runtime_sample_weather, {reopened.model.runtime_samples[0]: -4})
         cycle = (await reopened.read_cycles())["cycles"][0]
-        self.assertEqual((cycle["outdoor_temperature"], cycle["outdoor_mean"], cycle["outdoor_end"]), (-10, -4, -10))
+        self.assertEqual(cycle["outdoor_temperature"], -10)
+        self.assertIsNone(cycle["outdoor_mean"])
+        self.assertIsNone(cycle["outdoor_end"])
 
     # Schema 3 memory and schema 4 delayed profiles must coexist; related: curve_memory.py.
     async def test_delayed_profiles_survive_schema_three_migration_and_raw_cleanup(self):
