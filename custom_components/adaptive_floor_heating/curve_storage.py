@@ -439,7 +439,9 @@ class CurveStore:
     # Related: curve_learning.py SUNRISE_HEATING and runtime.py predictive OFF.
     def _sunrise_runtime(self, conn):
         rows = conn.execute("""SELECT heating_duration_minutes, peak_temperature-start_temperature,
-                   heating_lag_minutes, outdoor_mean, CAST(strftime('%s',ended_at) AS REAL), outcome_weight
+                   heating_lag_minutes, outdoor_mean, CAST(strftime('%s',ended_at) AS REAL), outcome_weight,
+                   CASE WHEN target_peak_temperature IS NOT NULL AND peak_temperature IS NOT NULL
+                        THEN max(0.1, 1.0-abs(target_peak_temperature-peak_temperature)) END
             FROM cycles WHERE accepted=1 AND preset!='away' AND control_learning_hold IS NULL
             AND heating_duration_minutes>0 AND """
             + _SUNRISE_RUNTIME_FILTER + " ORDER BY ended_at,rowid").fetchall()
@@ -461,10 +463,14 @@ class CurveStore:
 
     @staticmethod
     def _control_samples(conn):
+            # Reconstruct the curve-only target error weight without changing stored outcomes.
+            # Related: curve_learning.py runtime sample loading.
             runtime_samples = conn.execute(
                 """SELECT COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440),
                           peak_temperature-start_temperature, heating_lag_minutes,
-                          outdoor_mean, CAST(strftime('%s', ended_at) AS REAL), outcome_weight
+                          outdoor_mean, CAST(strftime('%s', ended_at) AS REAL), outcome_weight,
+                          CASE WHEN target_peak_temperature IS NOT NULL AND peak_temperature IS NOT NULL
+                               THEN max(0.1, 1.0-abs(target_peak_temperature-peak_temperature)) END
                    FROM cycles
                    WHERE curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING') AND preset!='away'
                      AND off_at IS NOT NULL AND start_temperature IS NOT NULL

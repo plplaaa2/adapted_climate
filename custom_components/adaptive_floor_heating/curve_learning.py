@@ -128,6 +128,7 @@ class CurveStandards:
         # (heater minutes, eventual Peak rise, response lag, completion wall time)
         self.runtime_samples: list[tuple[float, float, float | None, float | None]] = []
         self.runtime_outcome_weights: dict[tuple, float] = {}
+        self.runtime_curve_weights: dict[tuple, float] = {}
         # Keep average admission independent of prediction samples; related: curve_storage.py, runtime.py.
         self.runtime_average_samples: list[float] = []
         self.runtime_accepted_cycles = 0
@@ -261,16 +262,18 @@ class CurveStandards:
         """Restore Peak samples, accepting legacy rows without a completion timestamp."""
         restored = []
         self.runtime_outcome_weights.clear()
+        self.runtime_curve_weights.clear()
         self.runtime_sample_weather.clear()
         for sample in samples:
-            if len(sample) not in (2, 3, 4, 5, 6):
+            if len(sample) not in (2, 3, 4, 5, 6, 7):
                 continue
             minutes, rise = sample[:2]
             lag = sample[2] if len(sample) >= 3 and sample[2] != 0 else None
             # Four-field rows are legacy (minutes, rise, lag, completed_at).
             outdoor = sample[3] if len(sample) >= 5 else None
             completed_at = sample[4] if len(sample) >= 5 else (sample[3] if len(sample) == 4 else None)
-            outcome_weight = sample[5] if len(sample) == 6 else None
+            outcome_weight = sample[5] if len(sample) >= 6 else None
+            curve_weight = sample[6] if len(sample) == 7 else None
             try:
                 completed_at = None if completed_at is None else float(completed_at)
                 outdoor = None if outdoor is None else float(outdoor)
@@ -284,6 +287,8 @@ class CurveStandards:
                 restored.append(row)
                 if type(outcome_weight) in (float, int) and 0.1 <= outcome_weight <= 1:
                     self.runtime_outcome_weights[row] = outcome_weight
+                if type(curve_weight) in (float, int) and 0.1 <= curve_weight <= 1:
+                    self.runtime_curve_weights[row] = curve_weight
                 if heating_outdoor_bucket(outdoor) is not None:
                     self.runtime_sample_weather[row] = outdoor
         self.runtime_samples = restored[-200:]
@@ -293,6 +298,7 @@ class CurveStandards:
         """Retain weights only for live samples; related: curve_storage.py."""
         live = set(self.runtime_samples)
         self.runtime_outcome_weights = {row: weight for row, weight in self.runtime_outcome_weights.items() if row in live}
+        self.runtime_curve_weights = {row: weight for row, weight in self.runtime_curve_weights.items() if row in live}
         self.runtime_sample_weather = {row: value for row, value in self.runtime_sample_weather.items() if row in live}
 
     @staticmethod
@@ -331,6 +337,10 @@ class CurveStandards:
             _, outcome_weight = heating_outcome(result)
             if outcome_weight is not None:
                 self.runtime_outcome_weights[sample] = outcome_weight
+            # Weight only the runtime-to-peak curve by target error; related: curve_storage.py.
+            target = result.target_peak_temperature
+            if target is not None and isfinite(target):
+                self.runtime_curve_weights[sample] = max(0.1, 1.0 - abs(target - result.peak_temperature))
             if heating_outdoor_bucket(result.outdoor_mean) is not None:
                 self.runtime_sample_weather[sample] = result.outdoor_mean
             self._prune_runtime_weights()
@@ -348,7 +358,8 @@ class CurveStandards:
         return outdoor_neighborhood(samples, outdoor_temperature, self.runtime_sample_weather.get,
                                     identity=lambda row: row[3])
 
-    def _runtime_weights(self, outdoor_temperature: float | None = None, now: float | None = None) -> list[float]:
+    def _runtime_weights(self, outdoor_temperature: float | None = None, now: float | None = None,
+                         curve: bool = False) -> list[float]:
         """Favor recent completed cycles without discarding legacy timestamp-free samples."""
         now = time.time() if now is None else now
         local = self._runtime_outdoor_samples(outdoor_temperature)
@@ -367,7 +378,10 @@ class CurveStandards:
                 weather = self.runtime_sample_weather.get(sample)
                 weather_weight = (exp(-.5 * ((weather - outdoor_temperature) / 5) ** 2)
                                   if sample in local else 0.0)
-            weights.append(max(1e-6, age_weight) * self.runtime_outcome_weights.get(sample, 1.0) * weather_weight)
+            outcome = self.runtime_outcome_weights.get(sample, 1.0)
+            if curve:
+                outcome = self.runtime_curve_weights.get(sample, outcome)
+            weights.append(max(1e-6, age_weight) * outcome * weather_weight)
         return weights
 
     def _runtime_response(self, outdoor_temperature: float | None = None) -> tuple[float, float | None] | None:
@@ -387,10 +401,11 @@ class CurveStandards:
         return (rate, lag) if isfinite(rate) and rate > 0 else None
 
     # Use measured duration-to-peak outcomes; related: curve_storage.py, runtime.py.
-    def _runtime_curve(self, outdoor_temperature: float | None = None) -> list[tuple[float, float]]:
+    def _runtime_curve(self, outdoor_temperature: float | None = None, *,
+                       curve_weights: bool = True) -> list[tuple[float, float]]:
         """Build the measured heater-runtime to eventual-peak-rise curve with an anchored origin."""
         grouped: dict[int, list[tuple[float, float, float]]] = {}
-        weights = self._runtime_weights(outdoor_temperature)
+        weights = self._runtime_weights(outdoor_temperature, curve=curve_weights)
         if sum(weight > 0 for weight in weights) < MIN_RUNTIME_SAMPLES:
             return []
         for (minutes, rise, _lag, _), weight in zip(self.runtime_samples, weights):
@@ -442,9 +457,11 @@ class CurveStandards:
         base = .2 if count < 10 else .1
         # Weather and forecast bias share a separate five-percent budget. Only an actual
         # reduction in calculated demand unlocks it; missing evidence grants no bonus.
-        global_required = (self.required_heating_minutes(start, target)
+        # Keep minimum-runtime relief on the original outcome weights; related: runtime.py.
+        global_required = (self.required_heating_minutes(start, target, points=self._runtime_curve(curve_weights=False))
                            if average is not None and count >= 10 else None)
-        conditioned = (self.required_heating_minutes(start, target - bias, outdoor)
+        conditioned = (self.required_heating_minutes(start, target - bias, outdoor,
+                       points=self._runtime_curve(outdoor, curve_weights=False))
                        if global_required is not None else None)
         correction = (min(.05, max(0.0, (global_required - conditioned) / measured))
                       if measured and global_required is not None and conditioned is not None else 0.0)
