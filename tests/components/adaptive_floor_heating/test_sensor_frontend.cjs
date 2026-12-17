@@ -186,8 +186,19 @@ const assert=require("node:assert/strict"),path=require("node:path");
   const start = field("start-evidence");
   assert.match(await start.textContent(),/예상 최저 22\.60 °C · 시작 기준 22\.50 °C · 반응 지연 15분 · 외기별 냉각 \(추움\) · 장기\+최근 학습/);
   assert.equal(await panel.locator("#dashboard .start-prediction-info").textContent(),await start.textContent());
+  // Check that the panel distinguishes the ON basis from the peak graph. Related: panel.js.
   await page.evaluate(()=>{
     const attrs=window.hass.states["climate.room"].attributes;
+    Object.assign(attrs.start_prediction,{cooling_basis:"below_target",delay_source:"minimum",outdoor_radius:1.5,minimum_samples:5,cooling_layers:["below_target"]});
+    attrs.start_learning={comparisons:2,mae:.15,last:{actual_minimum:22.5,request:{predicted_minimum:22.4}}};
+    window.panel.hass={...window.hass};
+  });
+  assert.match(await start.textContent(),/최저점 도달 기준.*목표 이하 냉각.*±1.5 °C.*최소 5회.*22.40 °C → 22.50 °C.*0.15 °C/);
+  await page.evaluate(()=>{
+    const attrs=window.hass.states["climate.room"].attributes;
+    delete attrs.start_learning;
+    delete attrs.start_prediction.cooling_basis;
+    delete attrs.start_prediction.delay_source;
     Object.assign(attrs.start_prediction,{status:"no_cooling",cooling_delta:.1,cooling_source:"global",cooling_layers:["current","long_term"]});
     window.hass.config.unit_system.temperature="°F";
     window.panel.hass={...window.hass};

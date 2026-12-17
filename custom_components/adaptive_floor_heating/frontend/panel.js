@@ -67,7 +67,7 @@ function afhRuntimePlanEvidence(control, english) {
   return plan + (english ? ` · Shortfall floor eased by ${relief} min` : ` · 미달 보정 하한 ${relief}분 완화`);
 }
 // Format the same live ON evidence on both tabs; related: runtime.py, climate.py.
-function afhStartPredictionText(start, unit) {
+function afhStartPredictionText(start, unit, learning, english) {
   if (!start) return "확인 불가";
   const status = {
     disabled:"꺼짐", inactive:"AUTO 운전 대기", heating:"난방 중", blocked:"가동 조건 충족 대기",
@@ -89,13 +89,34 @@ function afhStartPredictionText(start, unit) {
   if (Number.isFinite(start.response_delay_minutes)) parts.push(`반응 지연 ${Number(start.response_delay_minutes.toFixed(1))}분`);
   const groups = {WARM:"온화", NORMAL:"보통", COLD:"추움", VERY_COLD:"매우 추움"};
   const group = groups[start.outdoor_group];
-  if (start.cooling_source === "outdoor") parts.push(`외기별 냉각 (${group || "현재 구간"})`);
-  if (start.cooling_source === "global") parts.push(group ? `공통 냉각 (외기 ${group} 구간 근거 부족)` : "공통 냉각");
+  // Show the selected cooling basis and widest interval radius. Related: start_learning.py.
+  if (start.delay_source === "minimum") parts.push(english ? "Time to minimum" : "최저점 도달 기준");
+  if (start.cooling_basis === "below_target" || (start.cooling_basis === "peak" && start.cooling_source === "outdoor" && Number.isFinite(start.outdoor_radius))) {
+    parts.push(start.cooling_basis === "below_target" ? (english ? "Below-target cooling" : "목표 이하 냉각")
+      : (english ? "Cooling from peak" : "최고점 기준 냉각"));
+    const radius = Number.isFinite(start.outdoor_radius) ? (start.outdoor_radius * factor).toFixed(1) : null;
+    parts.push(radius ? (english ? `Outdoor up to ±${radius} ${unit}` : `외기 최대 ±${radius} ${unit}`)
+      : (english ? "Common curve" : "공통 냉각"));
+    if (Number.isInteger(start.minimum_samples)) parts.push(english ? `At least ${start.minimum_samples} cycles per interval` : `구간별 최소 ${start.minimum_samples}회`);
+  } else {
+    if (start.cooling_source === "outdoor") parts.push(`외기별 냉각 (${group || "현재 구간"})`);
+    if (start.cooling_source === "global") parts.push(group ? `공통 냉각 (외기 ${group} 구간 근거 부족)` : "공통 냉각");
+  }
   if (start.cooling_source === "slope") parts.push("최근 온도 변화율");
   const layers = {blended:"장기+최근 학습", long_term:"장기 학습", current:"최근 학습", legacy:"기존 평균"};
   const used = Array.isArray(start.cooling_layers) ? start.cooling_layers.map(layer => layers[layer]).filter(Boolean) : [];
   if (used.length) parts.push(`${used.join(" / ")}${used.length > 1 ? " (5분 구간별)" : ""}`);
   if (Number.isFinite(start.cooling_delta) && start.cooling_delta < 0) parts.push(`예상 하락 ${(-start.cooling_delta * factor).toFixed(2)} ${unit}`);
+  // Report paired ON observations without applying feedback. Related: climate.py, curve_storage.py.
+  const last = learning?.last;
+  if (Number.isFinite(last?.request?.predicted_minimum) && Number.isFinite(last.actual_minimum)) {
+    const pair = `${temperature(last.request.predicted_minimum)} → ${temperature(last.actual_minimum)}`;
+    parts.push(english ? `Last predicted → observed minimum ${pair}` : `직전 예상 → 실제 최저 ${pair}`);
+    if (Number.isFinite(learning.mae)) {
+      const error = (learning.mae * factor).toFixed(2);
+      parts.push(english ? `MAE ${error} ${unit} over ${learning.comparisons} starts` : `평균 절대오차 ${error} ${unit} (${learning.comparisons}회)`);
+    }
+  }
   return parts.join(" · ");
 }
 
@@ -960,7 +981,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const onEnabled = typeof attrs.prediction_on === "boolean" ? attrs.prediction_on
       : ({on:true,off:false})[this.selector("prediction_mode")?.state.state];
     put("mode", unavailable || onEnabled === undefined ? "확인 불가" : onEnabled ? "켜짐" : "꺼짐");
-    put("start-evidence", afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit));
+    put("start-evidence", afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit, attrs.start_learning, /^en/i.test(this._hass?.language || this._hass?.locale?.language || "")));
     // Show the retained runtime plan alongside the active decision model; related: climate.py, runtime.py.
     const initialMinutes = attrs.runtime_off_plan?.original_planned_minutes ?? attrs.runtime_off_plan?.planned_minutes;
     const activeLabel = AFH_OFF_MODEL_LABELS[activeModel] || "해당 없음";
@@ -2997,7 +3018,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       // Omit the redundant disabled label below settings; related: climate.py start_prediction.
       const startInfo = controls.querySelector(".start-prediction-info");
       startInfo.hidden = !unavailable && attrs.start_prediction?.status === "disabled";
-      startInfo.textContent = startInfo.hidden ? "" : afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit);
+      startInfo.textContent = startInfo.hidden ? "" : afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit, attrs.start_learning, /^en/i.test(this._hass?.language || this._hass?.locale?.language || ""));
       controls.querySelector(".command-message").textContent = this.commandBusy ? "요청 처리 중…" : this.commandMessage;
     });
   }

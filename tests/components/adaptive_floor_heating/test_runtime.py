@@ -2997,7 +2997,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.async_start()
         self.runtime.actuator._timeout = 0.5
         self.confirm_commands = False
-        with patch.object(self.runtime, "_safe_model_prediction", return_value=Decision(True, "PREDICTIVE_ON")):
+        # The initial request survives re-evaluation before confirmation. Related: runtime.py.
+        def predictive(*args):
+            self.runtime.start_prediction = {"predicted_minimum": 22.35, "status": "start"}
+            return Decision(True, "PREDICTIVE_ON")
+        with patch.object(self.runtime, "_safe_model_prediction", side_effect=predictive):
             self.runtime.set_mode("auto")
             self.runtime.evaluate()
             await self.settle()
@@ -3009,6 +3013,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.curve_tracker.cycle.start_reason, "PREDICTIVE_START")
         self.assertEqual(self.runtime.curve_tracker.cycle.curve_type, "PREDICTIVE_WARM_HEATING")
         self.assertFalse(self.runtime.actuator.predictive_start_requested)
+        self.assertEqual(self.runtime.curve_tracker.cycle.start_request["predicted_minimum"], 22.35)
         self.confirm_commands = True
 
     # Verify preset transitions through actual command confirmation, not just a model return value.
@@ -3057,6 +3062,36 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_home_preset_above_start_threshold_can_use_predictive_on(self):
         await self._check_home_start_classification(22.6, True)
+
+    # Full below-target coverage wins over the old peak path. Related: start_learning.py.
+    async def test_predictive_start_below_target_delay_and_fallback(self):
+        import time
+        from custom_components.adaptive_floor_heating.controller import Decision
+        from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
+        from custom_components.adaptive_floor_heating.curve_types import BelowTargetCooling
+
+        await self.runtime.async_start()
+        r = self.runtime
+        now, wall = self.hass.loop.time(), time.time()
+        model = CurveStandards()
+        model.load_runtime_samples([(30, .4, 60)] * 10)
+        r.curve_store = SimpleNamespace(model=model, start_records=[(wall-i, {"delay_minutes": 10}) for i in range(3)],
+                                        below_bins={i: [(-.1, None)]*3 for i in (0, 1)})
+        r.controller.target, r.controller.temperature = 23, 22.65
+        r.actuator.changed_at = now - 3600
+        r.prediction_mode = "balanced"
+        r.curve_tracker._below_target_cooling = BelowTargetCooling("cycle", wall, 22.5, 22.65)
+        with patch("time.time", return_value=wall):
+            base = Decision(False, "IDLE")
+            self.assertEqual(r._apply_curve_prediction(base, now).state, "PREDICTIVE_ON")
+            self.assertEqual(r.start_prediction["cooling_basis"], "below_target")
+            self.assertAlmostEqual(r.start_prediction["predicted_minimum"], 22.45)
+            self.assertEqual(model.response_delay_minutes("PREDICTIVE_WARM_HEATING"), 60)
+            r.curve_store.start_records.pop()
+            r._apply_curve_prediction(base, now)
+            self.assertEqual(r.start_prediction["delay_source"], "legacy")
+            self.assertEqual(r.start_prediction["below_fallback"], "incomplete_coverage")
+        r.curve_store = None
 
     async def test_curve_predictive_on_uses_cooling_coverage_and_policy(self):
         import time
@@ -3603,6 +3638,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.runtime.start_prediction["cooling_source"], "outdoor")
             self.assertEqual(self.runtime.start_prediction["cooling_layers"], ["blended"])
             self.assertEqual(self.runtime.start_prediction["status"], "no_cooling")
+            # Measured neighborhoods supersede fixed groups and require complete coverage.
+            # Related: curve_storage.py, start_learning.py.
+            self.runtime.curve_store.peak_bins = {i: [(-.02, -1.5)]*5 for i in range(6)}
+            result = self.runtime._apply_curve_prediction(Decision(False, "IDLE"), now)
+            self.assertEqual(result.state, "IDLE")
+            self.assertEqual(self.runtime.start_prediction["outdoor_radius"], 1)
+            self.runtime.curve_store.peak_bins[1] = [(-.02, 3.1)]*5
+            result = self.runtime._apply_curve_prediction(Decision(False, "IDLE"), now)
+            self.assertEqual(result.state, "PREDICTIVE_ON")
+            self.assertEqual(self.runtime.start_prediction["cooling_source"], "global")
         self.runtime.curve_store = None
 
     async def test_occupancy_and_peak_comparison_survive_restart(self):
