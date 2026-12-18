@@ -47,7 +47,9 @@ def _valid_runtime_limits(value) -> bool:
 def _valid_off_control(value) -> bool:
     required = {"action", "reason", "comparable_cycles", "planned_minutes", "forecast_available"}
     optional = {"runtime_shutdown_limits", "reserved_runtime_shutdown_limits"}
-    extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining", "peak_deficit"}
+    # Optional for older stop records. Related: predictive_off_control.py.
+    extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining",
+                 "peak_deficit", "early_minimum_minutes"}
     return (isinstance(value, dict)
             and required <= set(value) <= required | optional | extension
             and all(type(value[key]) in (int, float) and isfinite(value[key]) and value[key] >= 0

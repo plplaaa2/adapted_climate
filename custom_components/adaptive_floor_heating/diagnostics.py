@@ -62,7 +62,10 @@ def prediction_status(runtime) -> str:
     now = runtime.hass.loop.time()
     if now - runtime.actuator.changed_at < runtime.controller.settings.minimum_on_time:
         return "minimum_on"
-    if runtime.off_prediction is not None:
+    # A retained deadline may have no usable peak estimate. Related: predictive_off_control.py.
+    forecast = runtime.off_prediction or {}
+    if (forecast.get("predicted_peak") is not None
+            or (forecast.get("residual_preview") or {}).get("predicted_peak") is not None):
         return "ready"
     return "insufficient_evidence"
 

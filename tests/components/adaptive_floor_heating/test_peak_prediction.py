@@ -30,18 +30,18 @@ class HybridPeakTests(unittest.TestCase):
         self.assertIsNone(select([5, 5, None], 0, lambda row: row))
         self.assertIsNone(select([0] * 5, None, lambda row: row))
 
-    # Preserve common residual evidence when weather is missing or too distant; related: predictive_off_control.py.
-    def test_weighted_residual_falls_back_and_rejects_duplicate_cycles(self):
+    # Live residuals use the shared curve. Legacy records still decode. Related: peak_prediction.py.
+    def test_common_weather_fallback_and_legacy_weighted_record(self):
         rows = [sample(20, 20.2, 21, minutes, 20, 100 + i)
                 for i, minutes in enumerate((55, 60, 65))]
-        predict_residual = peak_prediction.weighted_residual
-        common, count = predict_residual(rows, temperature=20.2, minutes=60, outdoor=None, now=1000)
-        distant, _ = predict_residual(rows, temperature=20.2, minutes=60, outdoor=0, now=1000)
-        self.assertEqual(common, distant)
-        self.assertEqual(count, 3)
-        duplicate, count = predict_residual([rows[0]] * 5, temperature=20.2, minutes=55, outdoor=20, now=1000)
-        self.assertIsNone(duplicate)
-        self.assertEqual(count, 1)
+        common, distant = predict(rows, outdoor=None), predict(rows, outdoor=0)
+        self.assertAlmostEqual(common["predicted_peak"], distant["predicted_peak"])
+        self.assertEqual(common["nearby_samples"], 3)
+        self.assertIsNone(predict([rows[0]] * 5, minutes=55, outdoor=20))
+        saved = dict(kind="weighted_residual_v1", temperature=20.2, base_residual=.8,
+                     predicted_peak=21, sample_count=3, nearby_samples=3, weight_sum=2)
+        self.assertTrue(valid_forecast(saved))
+        self.assertFalse(valid_forecast(dict(saved, predicted_peak=22)))
 
     def test_calibration_reuses_unchanged_samples_and_matches_uncached_fit(self):
         rows = [sample(22, 22.1 + (i % 5) * .03, 22.8 + (i % 7) * .05,

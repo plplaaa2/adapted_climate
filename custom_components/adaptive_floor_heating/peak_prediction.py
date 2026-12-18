@@ -1,6 +1,6 @@
 """Duration-based residual Peak forecasts; related: curve_storage.py, runtime.py, storage.py, panel.js."""
 
-from math import exp, floor, fsum, isfinite
+from math import exp, floor, isfinite
 from statistics import median
 
 LEGACY_VERSION = "additive_v1"
@@ -65,18 +65,6 @@ def long_term_control_supported(row, rows, bin_minutes, *, weather_field=None):
             return False
         peers = [peer for peer in peers if heating_outdoor_bucket(peer[weather_field]) == group]
     return corroborated_control_sample(row, peers, bin_minutes=bin_minutes)
-
-
-# Require independent observations on both sides of an early cutoff; related: runtime.py.
-def duration_support(rows, minutes, now):
-    window = max(10, minutes * .35)
-    nearby = [row for row in rows if row["completed"] < now][-60:]
-    shorter = [row for row in nearby if 0 < minutes - row["minutes"] <= window]
-    longer = [row for row in nearby if 0 < row["minutes"] - minutes <= window]
-    left = max((round(row["minutes"] / 5) for row in shorter), default=None)
-    right = min((round(row["minutes"] / 5) for row in longer), default=None)
-    return (sum(round(row["minutes"] / 5) == left for row in shorter),
-            sum(round(row["minutes"] / 5) == right for row in longer))
 
 
 # Carry goal outcome weight through additive sample restore; related: curve_learning.py, curve_storage.py.
@@ -243,45 +231,7 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now,
             "duration_extrapolated": not min(r["minutes"] for r in rows) <= minutes <= max(r["minutes"] for r in rows)}
 
 
-# Estimate OFF-to-Peak rise from comparable completed cycles; related: runtime.py and storage.py.
-def weighted_residual(rows, *, temperature, minutes, outdoor, now):
-    rows = [row for row in rows if row["completed"] < now][-60:]
-    # One completed cycle contributes once to both support and prediction; related: curve_storage.py.
-    rows = list({row["completed"]: row for row in rows}.values())
-    rows_all = rows
-    if temperature is None or not isfinite(temperature) or not 10 <= minutes <= 1440:
-        return None, 0
-    local = outdoor_neighborhood(rows, outdoor, lambda row: row["outdoor"],
-                                 lambda row: abs(row["minutes"] - minutes) <= 20,
-                                 identity=lambda row: row["completed"])
-    if local and min(row["minutes"] for row in local) <= minutes <= max(row["minutes"] for row in local):
-        rows = local
-    else:
-        local = None
-    weights = []
-    comparable = 0
-    for row in rows:
-        duration_gap = abs(row["minutes"] - minutes)
-        weather = row["outdoor"]
-        outdoor_gap = abs(weather - outdoor) if local is not None else None
-        if duration_gap <= 20:
-            comparable += 1
-        distance = (duration_gap / 20) ** 2 + ((outdoor_gap / 5) ** 2 if outdoor_gap is not None else 0)
-        weights.append(exp(-.5 * distance - (now - row["completed"]) / (30 * 86400))
-                       * row.get("outcome_weight", 1.0))
-    total = fsum(weights)
-    if local is not None and (comparable < 2 or total < 1):
-        return weighted_residual(rows_all, temperature=temperature, minutes=minutes, outdoor=None, now=now)
-    if comparable < 2 or total < 1:
-        return None, comparable
-    if not min(row["minutes"] for row in rows) <= minutes <= max(row["minutes"] for row in rows):
-        return None, comparable
-    rise = fsum(weight * (row["peak"] - row["off"]) for row, weight in zip(rows, weights)) / total
-    return {"kind": WEIGHTED_VERSION, "temperature": temperature, "base_residual": rise,
-            "predicted_peak": temperature + rise, "sample_count": len(rows),
-            "nearby_samples": comparable, "weight_sum": total}, comparable
-
-
+# Keep historical weighted and additive snapshots readable. Related: storage.py and frontend/panel.js.
 def valid_forecast(value):
     """Validate optional durable breakdown without discarding older diagnostics; related: storage.py."""
     if not isinstance(value, dict):

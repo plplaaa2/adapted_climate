@@ -67,6 +67,10 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(prediction_status(runtime), "minimum_on")
         runtime.hass.loop.time = lambda: 900
         self.assertEqual(prediction_status(runtime), "insufficient_evidence")
+        runtime.off_prediction = {"model": "curve", "predicted_peak": None}
+        self.assertEqual(prediction_status(runtime), "insufficient_evidence")
+        runtime.off_prediction["residual_preview"] = {"predicted_peak": 24.6}
+        self.assertEqual(prediction_status(runtime), "ready")
         runtime.off_prediction = {"model": "curve", "predicted_peak": 24.7}
         self.assertEqual(prediction_status(runtime), "ready")
         self.assertNotIn("initial_learning_status", diagnostic_snapshot(runtime))

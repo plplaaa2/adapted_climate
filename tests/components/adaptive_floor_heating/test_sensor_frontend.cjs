@@ -87,8 +87,8 @@ const assert=require("node:assert/strict"),path=require("node:path");
     Object.assign(attrs,{off_model:"hybrid",active_off_model:"runtime",prediction_on:false,
       heating_prediction_info:{model:"runtime",planned_minutes:45,planned_off_at:1791002700},
       runtime_off_plan:{planned_minutes:45},
-      hybrid_control_support:{reason:"INSUFFICIENT_DURATION_SUPPORT",shorter_cycles:1,longer_cycles:2}});
-    Object.assign(attrs.off_prediction,{off_model:"runtime",required_heating_minutes:40,runtime_extrapolated:true});
+      hybrid_control_support:{reason:"INSUFFICIENT_DURATION_SUPPORT",early_minimum_minutes:39.5,shorter_cycles:1,longer_cycles:2}});
+    Object.assign(attrs.off_prediction,{off_model:"runtime",runtime_control_minimum:37,shortfall_minimum:42,required_heating_minutes:40,runtime_extrapolated:true});
     window.panel.hass={...window.hass};
   });
   await panel.getByRole("tab",{name:"예측 분석",exact:true}).click();
@@ -99,6 +99,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await panel.locator('[data-prediction-label="live-runtime"]').textContent(),"예상 총 가동시간");
   assert.notEqual(await field("planned-end").textContent(),"해당 없음");
   assert.equal(await panel.locator(".runtime-details").isVisible(),true);
+  assert.match(await panel.locator("[data-runtime-details]").textContent(),/예측 정지 최소 가동시간39\.5분 이후/);
   assert.equal(await panel.locator(".peak-details").isVisible(),false);
   assert.match(await panel.locator(".prediction-explanation").textContent(),/종료 예약은 유지/);
   await page.evaluate(()=>{

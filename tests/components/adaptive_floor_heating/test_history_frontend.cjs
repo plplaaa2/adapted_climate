@@ -168,6 +168,19 @@ const path = require("node:path");
     assert.doesNotMatch(await info.textContent(),/재확인|연장/);
     assert.match(await info.textContent(),/40.0분/);
     const frozen=await graph.locator('[data-series="cooling-prediction"]').getAttribute("d");
+    // A live ON assessment must not redraw the saved cooling trajectory. Related: panel.js.
+    await page.evaluate(()=>{
+      const attrs=window.hass.states["climate.bedroom"].attributes;
+      attrs.heater_confirmed_on=false;
+      attrs.start_prediction={status:"start",command:"buffered",predicted_minimum:22.42,cooling_basis:"slope",cooling_source:"slope"};
+      window.panel.hass={...window.hass};
+    });
+    assert.match(await graph.locator(".graph-detail").textContent(),/공통 냉각 예측.*비교용.*현재 예측 ON.*명령 보류.*22\.42.*최근 온도 변화율/);
+    await page.evaluate(()=>{
+      window.hass.states["climate.bedroom"].attributes.start_prediction.predicted_minimum=22.38;
+      window.panel.hass={...window.hass};
+    });
+    assert.match(await graph.locator(".graph-detail").textContent(),/현재 예측 ON.*22\.38/);
     await page.evaluate(()=>{window.hass.states["climate.bedroom"].attributes=JSON.parse(JSON.stringify(window.hass.states["climate.bedroom"].attributes));window.panel.hass={...window.hass};});
     assert.equal(await graph.locator('[data-series="cooling-prediction"]').getAttribute("d"),frozen);
     await page.evaluate(()=>{window.hass.states["climate.bedroom"].attributes.heating_prediction_info={model:"additive"};window.panel.hass={...window.hass};});

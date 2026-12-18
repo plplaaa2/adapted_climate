@@ -34,7 +34,7 @@ from .start_learning import below_prediction, start_delay
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
-from .peak_prediction import ForecastCalibration, HYBRID_VERSION, WEIGHTED_VERSION, heating_outdoor_bucket
+from .peak_prediction import ForecastCalibration, HYBRID_VERSION, WEIGHTED_VERSION
 
 _LOGGER = logging.getLogger(__name__)
 MIN_PREDICTIVE_ACTIVATION_SAMPLES = 10
@@ -1773,6 +1773,14 @@ class HeatingRuntime(PredictiveOffControl):
                     self.hybrid_control_support.update(action="override_off", reason=decision.state)
                 elif target_buffered or response_buffered:
                     self.hybrid_control_support.update(action="buffered", reason=None)
+            # Report the final ON gate independently of the forecast. Related: actuator.py, panel.js.
+            if self.start_prediction.get("status") == "start":
+                if decision.state != "PREDICTIVE_ON":
+                    self.start_prediction["command"] = "overridden"
+                elif target_buffered or response_buffered or (self.actuator.busy and not self.actuator.desired):
+                    self.start_prediction["command"] = "buffered"
+                else:
+                    self.start_prediction["command"] = "pending" if self.actuator.busy else "requested"
             if (not target_buffered and not response_buffered) or protective_stop:
                 # Freeze before dispatch and preserve through coalesced calls. Related: actuator.py.
                 if not decision.heating:
@@ -2002,16 +2010,10 @@ class HeatingRuntime(PredictiveOffControl):
                 continue
             if comparison.get("off_model") == "hybrid" and comparison.get("forecast_kind") == HYBRID_VERSION:
                 self.hybrid_feedback["errors"] = (self.hybrid_feedback["errors"] + [error])[-20:]
-                continue
-            elif comparison.get("off_model") == "hybrid":
-                continue
-            else:
-                feedback = {"bias": self.prediction_bias["curve"], "errors": self.prediction_errors["curve"]}
-            feedback["errors"] = (feedback["errors"] + [error])[-20:]
-            feedback["bias"] = max(-.5, min(.5, feedback["bias"] - .2 * error))
-            if comparison.get("off_model") == "runtime":
-                self.prediction_bias["curve"] = feedback["bias"]
-                self.prediction_errors["curve"] = feedback["errors"]
+            elif comparison.get("off_model") == "runtime":
+                # Historical hybrid errors remain diagnostic. Related: storage.py, peak_prediction.py.
+                self.prediction_errors["curve"] = (self.prediction_errors["curve"] + [error])[-20:]
+                self.prediction_bias["curve"] = max(-.5, min(.5, self.prediction_bias["curve"] - .2 * error))
 
     async def _cleanup_curves(self) -> None:
         try:
@@ -2155,44 +2157,32 @@ class HeatingRuntime(PredictiveOffControl):
     # Keep existing-model start and residual wait; OFF control belongs to the curve path.
     # Related: off_response.py, curve_learning.py, tests/components/adaptive_floor_heating/test_runtime.py.
     def _apply_learned_prediction(self, decision: Decision, now: float) -> Decision:
-        """Apply learned early-start and residual waiting inside safety bounds."""
-        temperature = self.controller.temperature
-        if temperature is None:
+        """Fallback for residual waiting and shared ON control. Related: predictive_off_control.py."""
+        if self.controller.temperature is None or self.actuator.observed is not False:
             return decision
-
-        # Aim residual waiting at the AUTO upper threshold; related: controller.py.
-        residual_target = self.controller.stop_target("auto")
-        # A pending delayed response takes priority over predictive ON; related: off_response.py.
-        if self.actuator.observed is False and decision.state in ("IDLE", "HEATING"):
+        if decision.state in ("IDLE", "HEATING"):
             learned_wait = self._wait_after_off(now, "existing")
             if learned_wait is not None:
                 return learned_wait
-
-        # Both control paths share full-delay cooling evidence; related: curve_learning.py, switch.py.
-        if self.actuator.observed is False:
-            predicted = self._predictive_start(decision, now)
-            if predicted.state == "PREDICTIVE_ON":
-                return predicted
-
-        if decision.state != "HEATING":
-            return decision
-        if self.actuator.observed is False:
-            # Bound residual waiting to this observed coast; related: history.py.
-            off_at = self.observation.off_at
-            off_temperature = self.observation.off_temperature
-            peak_delay = self.thermal_model.metrics["peak_delay"]["mean"]
-            estimate = self.thermal_model.metrics["residual_rise"]["mean"]
-            confidence = self.thermal_model.confidence("residual_rise")
-            if (off_at is not None and off_temperature is not None
-                    and peak_delay is not None and now < off_at + peak_delay * 60
-                    and estimate is not None and confidence >= 0.25
-                    and not self.thermal_model.off_response_profiles):
-                # Confidence gates use; it must not shrink the physical residual rise.
-                # Related: off_response.py and the delayed-response restart guard.
-                predicted_peak = off_temperature + estimate
-                if predicted_peak >= residual_target:
-                    return Decision(False, "PREDICTIVE_WAIT", off_at + peak_delay * 60)
-            return decision
+        predicted = self._predictive_start(decision, now)
+        if decision.state != "HEATING" or predicted.state == "PREDICTIVE_ON":
+            return predicted
+        residual_target = self.controller.stop_target("auto")
+        # Bound residual waiting to this observed coast; related: history.py.
+        off_at = self.observation.off_at
+        off_temperature = self.observation.off_temperature
+        peak_delay = self.thermal_model.metrics["peak_delay"]["mean"]
+        estimate = self.thermal_model.metrics["residual_rise"]["mean"]
+        confidence = self.thermal_model.confidence("residual_rise")
+        if (off_at is not None and off_temperature is not None
+                and peak_delay is not None and now < off_at + peak_delay * 60
+                and estimate is not None and confidence >= 0.25
+                and not self.thermal_model.off_response_profiles):
+            # Confidence gates use; it must not shrink the physical residual rise.
+            # Related: off_response.py and the delayed-response restart guard.
+            predicted_peak = off_temperature + estimate
+            if predicted_peak >= residual_target:
+                return Decision(False, "PREDICTIVE_WAIT", off_at + peak_delay * 60)
         return decision
 
     # Publish the actual ON evidence without changing the decision; related: curve_learning.py, climate.py, frontend/panel.js.
@@ -2271,9 +2261,10 @@ class HeatingRuntime(PredictiveOffControl):
             # Use actual weather when available. A legacy group is safe only if all of it fits ±5 C.
             # Related: curve_storage.py, start_learning.py.
             bins = getattr(self.curve_store, "peak_bins", {})
-            if not bins and (outdoor_group == "COLD" or outdoor == 5):
+            legacy_group = model.legacy_cooling_group(outdoor, bins)
+            if legacy_group is not None:
                 prediction = model.predict_cooling(
-                    elapsed, delay, outdoor_group=outdoor_group, lowest=True, curve_weights=curve_weights)
+                    elapsed, delay, outdoor_group=legacy_group, lowest=True, curve_weights=curve_weights)
                 if prediction is not None:
                     source = "outdoor"
             if prediction is None:
@@ -2321,12 +2312,24 @@ class HeatingRuntime(PredictiveOffControl):
                 attributes["reason"] = "insufficient_regular_samples"
                 return False, attributes
             delay, attributes["delay_source"] = start_delay(self.curve_store, now)
-            models = model.cooling_ready_models(delay, now) if delay is not None else []
+            # Apply the control path's outdoor eligibility to readiness. Related: curve_learning.py.
+            outdoor = self._optional_temperature(self.outdoor_sensor, self.hass.loop.time())
+            group = model.legacy_cooling_group(outdoor, getattr(self.curve_store, "peak_bins", {}))
+            models = model.cooling_ready_models(delay, now, legacy_group=group) if delay is not None else []
             bins = getattr(self.curve_store, "below_bins", {})
-            if delay is not None and below_prediction(bins, 0, delay, None):
+            if delay is not None and (self.start_prediction.get("cooling_basis") == "below_target"
+                                      or below_prediction(bins, 0, delay, None)):
                 models.append("below_target")
-            attributes["slope_available"] = self.observation.temperature_slope is not None
-            if delay is not None:
+            if (delay is not None and self.start_prediction.get("cooling_source") == "outdoor"
+                    and "outdoor_cooling" not in models):
+                models.append("outdoor_cooling")
+            # Report current evidence separately from learned coverage. Related: binary_sensor.py.
+            slope = self.observation.temperature_slope
+            attributes.update(slope_available=slope is not None and isfinite(slope),
+                              active_source=self.start_prediction.get("cooling_source"),
+                              active_basis=self.start_prediction.get("cooling_basis"),
+                              decision_status=self.start_prediction.get("status"))
+            if delay is not None and attributes["slope_available"]:
                 models.append("temperature_slope")
             attributes["response_delay_minutes"] = delay
             reason = "response_delay_missing" if delay is None else "cooling_coverage_missing"

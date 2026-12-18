@@ -775,7 +775,12 @@ class CurveStandards:
             elapsed_minutes, horizon_minutes, supported_delta, lowest=lowest, curve_weights=curve_weights
         )
 
-    def cooling_ready_models(self, delay: float, now: float) -> list[str]:
+    # Shared eligibility for historical outdoor groups. Related: runtime.py and start_learning.py.
+    def legacy_cooling_group(self, outdoor, peak_bins):
+        group = self.outdoor_bucket(outdoor)
+        return group if not peak_bins and (group == "COLD" or outdoor == 5) else None
+
+    def cooling_ready_models(self, delay: float, now: float, *, legacy_group=None) -> list[str]:
         """Find learned cooling coverage for one complete response delay; related: runtime.py."""
         step = BUCKET_SECONDS / 60
         cooling = self.memory["COOLING"]
@@ -784,6 +789,8 @@ class CurveStandards:
         if any(self.predict_cooling(index * step, delay, now=now) is not None for index in indices):
             models.append("global_cooling")
         for group, memory in self.outdoor_cooling_memory.items():
+            if group != legacy_group:
+                continue
             legacy = {index for key, index in self.outdoor_cooling if key == group}
             indices = legacy | memory.current.keys() | memory.long_term.keys()
             if any(self.predict_cooling(index * step, delay, outdoor_group=group, now=now) is not None

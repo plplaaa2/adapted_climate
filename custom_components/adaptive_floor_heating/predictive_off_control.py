@@ -129,6 +129,9 @@ class PredictiveOffControl:
             live_bracket = live_limits.get("long_term_bracket_minimum")
             live_learned = live_limits.get("minimum") if live_bracket is None else live_limits.get("average_floor")
             early_minimum = max(early_minimum, live_learned or 0, live_bracket or 0)
+        # Publish the actual midpoint and minimum ON gate. Related: frontend/panel.js, storage.py.
+        if plan:
+            control["early_minimum_minutes"] = max(early_minimum, self.controller.settings.minimum_on_time / 60)
         if forecast is None:
             control["reason"] = evidence.get("reason") or "INSUFFICIENT_HYBRID_EVIDENCE"
         elif plan is None:

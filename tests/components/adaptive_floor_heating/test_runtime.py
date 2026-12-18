@@ -424,8 +424,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(on.extra_state_attributes["required_runtime_samples"], 10)
             model.load_runtime_samples(samples + [(40, 1.2, 10)])
             model.buckets["COOLING"] = {0: (-.1, 3)}
-            self.assertTrue(on.is_on)
-            self.assertEqual(on.extra_state_attributes["available_models"], ["temperature_slope"])
+            # A missing live slope cannot fill a gap in learned cooling. Related: runtime.py.
+            with patch.object(type(self.runtime.observation), "temperature_slope", new_callable=PropertyMock) as slope:
+                slope.return_value = None
+                self.assertFalse(on.is_on)
+                self.assertEqual(on.extra_state_attributes["available_models"], [])
+                model.outdoor_cooling = {("COLD", i): (-.1, 3) for i in range(2)}
+                self.assertFalse(on.is_on)
+                with patch.object(self.runtime, "_optional_temperature", return_value=-2):
+                    self.assertEqual(on.extra_state_attributes["available_models"], ["outdoor_cooling"])
+                    self.runtime.curve_store.peak_bins = {0: [(-.1, 4)]}
+                    self.assertFalse(on.is_on)
+                slope.return_value = -.2
+                self.assertTrue(on.is_on)
+                self.assertEqual(on.extra_state_attributes["available_models"], ["temperature_slope"])
             model.buckets["COOLING"][1] = (-.1, 3)
             self.runtime.prediction_mode = "eco"
             self.runtime.sunrise_enabled = False
@@ -433,7 +445,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.runtime._notify()
             self.assertTrue(all(entity.is_on and entity.writes == 1 for entity in (off, on)))
             self.assertEqual(off.extra_state_attributes["sample_count"], 10)
-            self.assertEqual(on.extra_state_attributes["available_models"], ["global_cooling", "temperature_slope"])
+            self.assertIn("global_cooling", on.extra_state_attributes["available_models"])
+            self.assertEqual("temperature_slope" in on.extra_state_attributes["available_models"],
+                             on.extra_state_attributes["slope_available"])
             model.load_runtime_samples([(20, .4, 10), (30, .8, 10), (40, 1.2, 10)] * 3)
             self.assertFalse(sunrise.is_on)
             self.assertEqual(sunrise.extra_state_attributes["required_runtime_samples"], 10)
@@ -2842,6 +2856,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             midpoint = (base + 42) / 2
             eligible = self.runtime.actuator.changed_at + midpoint * 60
             self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible - 1).state, "HEATING")
+            self.assertAlmostEqual(self.runtime.hybrid_control_support["early_minimum_minutes"], midpoint)
             self.assertEqual(self.runtime._apply_curve_prediction(heating, eligible + 1).state, "PREDICTIVE_OFF")
             self.assertEqual(self.runtime.hybrid_control_support["action"], "early_off")
             self.assertEqual(self.runtime.runtime_off_plan["planned_minutes"], 42)
@@ -3018,6 +3033,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.curve_tracker.cycle.curve_type, "PREDICTIVE_WARM_HEATING")
         self.assertFalse(self.runtime.actuator.predictive_start_requested)
         self.assertEqual(self.runtime.curve_tracker.cycle.start_request["predicted_minimum"], 22.35)
+        self.assertEqual(self.runtime.curve_tracker.cycle.start_request["command"], "requested")
         self.confirm_commands = True
 
     # Verify preset transitions through actual command confirmation, not just a model return value.
