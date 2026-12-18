@@ -68,6 +68,8 @@ class CurveCycle:
     off_setpoint: float | None = None
     off_stop_tolerance: float | None = None
     minimum_heating_seconds: float | None = None
+    # Freeze the acknowledged ON request across restart. Related: curve_tracker.py.
+    start_request: dict | None = None
 
     def heating_learning_checks(self) -> tuple[dict, ...]:
         """Use confirmed ON coverage only; related: runtime.py and curve_storage.py."""
@@ -190,6 +192,10 @@ class CurveResult:
     off_setpoint: float | None = None
     off_stop_tolerance: float | None = None
     heating_learning_checks: tuple[dict, ...] = ()
+    # Carry the originating prediction into cycle analysis. Related: curve_storage.py.
+    start_request: dict | None = None
+    # Time-weighted weather per complete cooling interval. Related: curve_tracker.py.
+    cooling_weather: dict[int, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

@@ -21,6 +21,7 @@ from .curve_learning import (
 )
 from .curve_memory import CurveMemory
 from . import curve_history_query
+from .start_learning import cooling_bins, load_starts, start_result, start_summary
 from . import operation_history_storage
 from .peak_prediction import control_hold, heating_outdoor_bucket, long_term_control_supported
 from .peak_prediction import sample as peak_sample
@@ -37,6 +38,7 @@ CYCLE_RETENTION_DAYS = 30
 HEATER_HISTORY_BACKFILL = "operation_history_backfill"
 FORECAST_HISTORY_BACKFILL = "operation_forecast_backfill"
 OUTDOOR_COOLING_MEMORY = "outdoor_cooling"
+PEAK_COOLING_WEATHER = "peak_cooling_weather"
 HYBRID_RESIDUAL_MEMORY = "hybrid_residual_measured"
 RUNTIME_RISE_MEMORY = "runtime_rise_measured"
 HYBRID_DURATION_MEMORY = "hybrid_duration"
@@ -110,6 +112,10 @@ class CurveStore:
         self.heating_metrics: dict = {}
         self.control_feedback: list = []
         self.common_on_curve: list[dict] = []
+        self.start_records = []
+        self.start_summary = start_summary([])
+        self.peak_bins = {}
+        self.below_bins = {}
 
     # Summarize committed heating history; related: sensor.py and runtime.py.
     def _read_heating_metrics(self, conn: sqlite3.Connection | None = None) -> dict:
@@ -571,11 +577,29 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             await self._reload_locked()
 
     # Refresh the model after database changes; related: runtime.py and save().
+    # Publish only committed ON evidence. Related: start_learning.py, runtime.py.
+    def _read_starts(self, backfill=False):
+        with closing(self._connect()) as conn, conn:
+            return load_starts(conn, backfill=backfill)
+
+    def _read_below_bins(self):
+        with closing(self._connect()) as conn:
+            rows = conn.execute("""SELECT payload FROM heating_holds WHERE json_valid(payload)
+                AND json_type(payload,'$.below_target_cooling')='object' ORDER BY sequence DESC LIMIT 200""")
+            return cooling_bins(json.loads(row[0]) for row in rows)
+
+    async def _refresh_starts(self, backfill=False):
+        self.start_records = await asyncio.to_thread(self._read_starts, backfill)
+        self.start_summary = start_summary(self.start_records)
+
     async def _reload_locked(self) -> None:
         (rows, counts, features, profiles, memories, runtime_samples, peak_samples,
          shortfalls, held_shortfalls, stop_targets, outdoor_cooling, self.control_feedback,
          self.sunrise_runtime_model) = await asyncio.to_thread(self._open_sync)
         self.heating_metrics = await asyncio.to_thread(self._read_heating_metrics)
+        await self._refresh_starts(backfill=True)
+        self.below_bins = await asyncio.to_thread(self._read_below_bins)
+        self.peak_bins = {}
         self.model = CurveStandards(self.max_peak_wait_minutes)
         self.model.load(rows)
         self.model.outdoor_cooling = {
@@ -596,6 +620,16 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             RUNTIME_DURATION_MEMORY: (self.model.runtime_duration_memory, max_index, MAX_HYBRID_RUNTIME_MINUTES),
         }
         for curve, payload in memories:
+            # Legacy groups do not identify temperatures. Related: start_learning.py.
+            if curve == PEAK_COOLING_WEATHER:
+                try:
+                    self.peak_bins = {int(i): [(delta, temp) for delta, temp in rows
+                                              if isfinite(delta) and abs(delta) <= 3 and isfinite(temp)
+                                              and -60 <= temp <= 60]
+                                      for i, rows in json.loads(payload).items() if int(i) >= 0}
+                except (ValueError, TypeError, AttributeError, OverflowError):
+                    _LOGGER.warning("Invalid cooling weather data excluded")
+                continue
             if curve == "runtime_average_state":
                 state = json.loads(payload)
                 self.model.runtime_average_samples = state["samples"]
@@ -888,11 +922,20 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             updated = {}
             residual = None
             summaries = []
+            peak_bins = None
             if accepted:
                 candidate = deepcopy(self.model)
                 candidate.apply(result)
                 if result.curve_type == "COOLING" and result.cooling_outdoor_groups:
                     summaries.append((OUTDOOR_COOLING_MEMORY, _summary_payload(candidate.outdoor_cooling_memory)))
+                    # Keep a bounded per-interval sample window in the cycle transaction. Related: curve_tracker.py.
+                    if result.cooling_weather:
+                        peak_bins = dict(self.peak_bins)
+                        for index, weather in result.cooling_weather.items():
+                            if index in result.buckets and heating_outdoor_bucket(weather) is not None:
+                                pair = (result.buckets[index], weather)
+                                peak_bins[index] = [*peak_bins.get(index, ())[-59:], pair]
+                        summaries.append((PEAK_COOLING_WEATHER, json.dumps(peak_bins, allow_nan=False)))
                 memory_payload = json.dumps(candidate.memory[result.curve_type].dump(), allow_nan=False)
                 for index, value in result.buckets.items():
                     previous = standard.get(index)
@@ -942,6 +985,13 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                         "learning": {"applied": accepted, "before": before, "after": after,
                                      "promoted": any(count > old_promotions.get(key, 0)
                                                      for key, count in new_promotions.items())}}
+            # Store the actual ON decision separately from the OFF comparison. Related: start_learning.py.
+            if result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING"):
+                minutes = (result.off_at - result.started_at) / 60 if result.off_at is not None else None
+                start = start_result(result.start_temperature, minutes, result.buckets.items(),
+                                     result.start_request, result.started_at)
+                if start:
+                    evidence["start_result"] = start
             # Solar-rise windows end before a physical Peak; do not label them as Peak-confirmed.
             # Related: curve_learning.py SolarGainObservation and frontend/panel.js.
             if result.curve_type == "SOLAR_GAIN":
@@ -983,8 +1033,11 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 evidence, outdoor_cooling, summaries
             )
             if inserted:
+                if peak_bins is not None:
+                    self.peak_bins = peak_bins
                 if accepted and result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING"):
                     self.common_on_curve = await asyncio.to_thread(self._common_on_snapshot_sync)
+                    await self._refresh_starts()
                 metrics, control, feedback, sunrise = saved
                 if sunrise is not None:
                     self.sunrise_runtime_model = sunrise
@@ -1049,6 +1102,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
     async def save_below_target_cooling(self, cycle_id: str, observation: dict) -> None:
         async with self.lock:
             await asyncio.to_thread(self._save_below_target_cooling_sync, cycle_id, observation)
+            self.below_bins = await asyncio.to_thread(self._read_below_bins)
 
     # Preserve the storage API while querying a read-only snapshot; related: curve_history_query.py.
     def _read_cycles_sync(self, limit: int, curve_type: str | None, accepted: bool | None,
@@ -1219,6 +1273,10 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             self.heating_metrics = {}
             self.control_feedback = []
             self.common_on_curve = []
+            self.start_records = []
+            self.start_summary = start_summary([])
+            self.below_bins = {}
+            self.peak_bins = {}
 
     async def remove(self) -> None:
         """Delete this entry's private database only after config entry removal."""

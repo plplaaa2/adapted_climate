@@ -445,6 +445,7 @@ class CurveTracker:
             sunrise_saving=cycle.sunrise_saving,
             sunrise_prediction=cycle.sunrise_prediction,
             heating_learning_checks=cycle.heating_learning_checks(),
+            start_request=cycle.start_request,
             heating_hold=(self._hold_record(cycle, reason) if cycle.peak_at is None
                           and (reason != "PEAK_TIMEOUT" or cycle.invalid_reason) else None),
         ))
@@ -474,7 +475,7 @@ class CurveTracker:
             cycle.heating_outdoor_reports.append((now, value, expires_at))
 
     @staticmethod
-    def _cooling_outdoor_groups(cycle: CurveCycle) -> dict[int, str]:
+    def _cooling_outdoor_groups(cycle: CurveCycle, weather=None) -> dict[int, str]:
         reports = cycle.cooling_outdoor_reports
         if not reports or cycle.peak_at is None:
             return {}
@@ -501,6 +502,9 @@ class CurveTracker:
                 group = CurveStandards.outdoor_bucket(weighted / BUCKET_SECONDS)
                 if group is not None:
                     groups[index] = group
+                    # Retain measured temperatures for adaptive neighborhoods. Related: curve_storage.py.
+                    if weather is not None:
+                        weather[index] = weighted / BUCKET_SECONDS
         return groups
 
     # Stop recording at the measured threshold tied to this OFF decision; related: runtime.py.
@@ -588,6 +592,7 @@ class CurveTracker:
         cycle = self.cycle
         if cycle is None or (cycle.peak_at is None and not include_unconfirmed):
             return
+        weather = {}
         self.pending.append(CurveResult(
             cycle.id, "COOLING", cycle.start_reason, cycle.off_reason, reason,
             cycle.mode, cycle.started_at, cycle.off_at, cycle.peak_at, now,
@@ -599,7 +604,7 @@ class CurveTracker:
                                     and cycle.peak_tracker.previous_temperature is not None else None),
             peak_confirmation_reports=cycle.peak_tracker.decline_reports if cycle.peak_tracker else None,
             peak_confirmation_extra_drop=cycle.peak_tracker.confirmation_extra_drop if cycle.peak_tracker else None,
-            cooling_outdoor_groups=self._cooling_outdoor_groups(cycle),
+            cooling_outdoor_groups=self._cooling_outdoor_groups(cycle, weather), cooling_weather=weather,
             target_peak_temperature=cycle.target_peak_temperature if cycle.sunrise_saving else None,
             sunrise_saving=cycle.sunrise_saving,
             heating_learning_checks=cycle.heating_learning_checks(),
@@ -698,6 +703,7 @@ class CurveTracker:
             "cooling_outdoor_reports": [[at, val, exp] for at, val, exp in cycle.cooling_outdoor_reports],
             "sunrise_saving": cycle.sunrise_saving, "sunrise_prediction": cycle.sunrise_prediction,
             "hold_settings": cycle.hold_settings,
+            "start_request": cycle.start_request,
             "hold_crossing": list(cycle.hold_crossing) if cycle.hold_crossing is not None else None,
             "hold_maximum": list(cycle.hold_maximum) if cycle.hold_maximum is not None else None,
             "hold_exclusion": cycle.hold_exclusion,
@@ -816,6 +822,7 @@ class CurveTracker:
             sunrise_prediction=(data.get("sunrise_prediction")
                                 if isinstance(data.get("sunrise_prediction"), dict) else None),
             hold_settings=data.get("hold_settings") if isinstance(data.get("hold_settings"), dict) else None,
+            start_request=data.get("start_request") if isinstance(data.get("start_request"), dict) else None,
             hold_crossing=hold_crossing, hold_maximum=hold_maximum,
             hold_exclusion=data.get("hold_exclusion") if isinstance(data.get("hold_exclusion"), str) else None,
             off_setpoint=opt_num("off_setpoint"), off_stop_tolerance=opt_num("off_stop_tolerance"),

@@ -188,6 +188,66 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hold["below_target_cooling"]["end_reason"], "LOWER_REACHED")
         self.assertEqual(hold["below_target_cooling"]["samples"][-1]["temperature"], 22.5)
         self.assertEqual(self.store.model.buckets["COOLING"], learned)
+        self.assertEqual(self.store.below_bins, {0: [(-.5, None)]})
+        await self.store.reset()
+        self.assertEqual(self.store.below_bins, {})
+
+    # Retain the ON snapshot independently of the raw cycle TTL. Related: start_learning.py.
+    async def test_start_minimum_restore_and_backfill(self):
+        now = datetime.now(UTC).timestamp() - 7200
+        result = CurveResult(
+            "on-test", "PREDICTIVE_WARM_HEATING", "PREDICTIVE_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "BALANCED", now, now+1800, now+2400, now+2700,
+            {0: -.1, 1: -.1, 2: 0, 3: .1, 4: .1, 5: .1, 6: .2, 7: .1}, .3, None,
+            start_temperature=22.7, off_temperature=22.8, peak_temperature=23.1,
+            start_request={"predicted_minimum": 22.4, "threshold": 22.5, "cooling_source": "global",
+                           "cooling_basis": "below_target", "response_delay_minutes": 20})
+        self.assertTrue((await self.store.save(result))[0])
+        self.assertFalse((await self.store.save(result))[0])
+        await self.store.open()
+        summary = self.store.start_summary
+        self.assertEqual(summary["comparisons"], 1)
+        self.assertAlmostEqual(summary["mae"], .1)
+        self.assertEqual(summary["last"]["actual_minimum"], 22.5)
+        self.assertEqual(summary["delay_mae_minutes"], 10)
+        self.assertEqual(summary["by_source"]["below_target_global"]["count"], 1)
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute("UPDATE cycles SET analysis_json=json_remove(analysis_json,'$.start_result')")
+        await self.store.open()
+        self.assertEqual(self.store.start_summary["comparisons"], 0)
+        self.assertEqual(self.store.start_records[0][1]["delay_minutes"], 10)
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute("DELETE FROM cycle_buckets")
+        await self.store.open()
+        self.assertEqual(self.store.start_summary["delay_samples"], 1)
+        await self.store.reset()
+        self.assertEqual(self.store.start_records, [])
+
+    def test_start_timing_requires_confirmed_rebound(self):
+        from custom_components.adaptive_floor_heating.start_learning import start_result
+        self.assertFalse(start_result(22, 15, enumerate([-.1, .1, 0])))
+        self.assertFalse(start_result(22, 15, [(0, -.1), (2, .1), (3, 0), (4, 0)]))
+        record = start_result(22, 12, enumerate([-.1, 0, -.1, .1, 0, .1]))
+        self.assertEqual((record["delay_minutes"], record["minimum_phase"]), (15, "after_off"))
+        self.assertEqual(record["rebound_phase"], "after_off")
+        self.assertEqual(start_result(21.70000076, 20, enumerate([0, .1, 0, 0]))["delay_minutes"], 0)
+
+    def test_start_cooling_weather_and_gaps(self):
+        from custom_components.adaptive_floor_heating.start_learning import below_prediction, cooling_bins
+        rows = [(-.1, 5)] * 4 + [(-.2, 6.5), (-.4, 10.1)]
+        bins = {0: rows, 1: rows}
+        self.assertIsNone(below_prediction(bins, 1, 10, 5))
+        result = below_prediction(bins, 0, 10, 5)
+        self.assertEqual(result["outdoor_radius"], 1.5)
+        self.assertAlmostEqual(result["cooling_delta"], -.24)
+        bins[1] = [(-.2, None)] * 3
+        self.assertEqual(below_prediction(bins, 0, 10, 5)["cooling_source"], "global")
+        self.assertEqual(below_prediction(bins, 0, 10, None)["outdoor_correction"], 0)
+        bins[1] = [(-.9, 5)]*3 + [(0, 11)]*10
+        self.assertAlmostEqual(below_prediction(bins, 5, 5, 5)["outdoor_correction"], -.3)
+        hold = {"completed": True, "below_target_cooling": {"end_reason": "NEXT_ON", "samples": [
+            {"seconds": 0, "temperature": 22}, {"seconds": 600, "temperature": 21.8}]}}
+        self.assertEqual(cooling_bins([hold]), {})
 
     # Quarantine a late peak through migration and admit it only after independent corroboration.
     async def test_control_learning_hold_survives_reopen_and_requires_repeated_late_peaks(self):
@@ -697,7 +757,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             "outdoor", "COOLING", "THRESHOLD_START", "TARGET_REACHED",
             "NEXT_ON", "AUTO", 1, 601, 901, 1501,
             {0: -0.1, 1: -0.2}, None, None,
-            cooling_outdoor_groups={0: "NORMAL", 1: "COLD"},
+            cooling_outdoor_groups={0: "NORMAL", 1: "COLD"}, cooling_weather={0: 3.2, 1: -1.5},
         )
         self.assertTrue((await self.store.save(result))[0])
         self.assertFalse((await self.store.save(result))[0])
@@ -706,10 +766,12 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             ("NORMAL", 0): (-0.1, 1), ("COLD", 1): (-0.2, 1),
         })
         self.assertEqual(self.store.model.outdoor_cooling_memory["COLD"].current[1].samples, 1)
+        self.assertEqual(self.store.peak_bins, {0: [(-.1, 3.2)], 1: [(-.2, -1.5)]})
         await self.store.reset()
         await self.store.open()
         self.assertEqual(self.store.model.outdoor_cooling, {})
         self.assertEqual(self.store.model.outdoor_cooling_memory["COLD"].current, {})
+        self.assertEqual(self.store.peak_bins, {})
 
     async def test_legacy_hybrid_summary_migrates_once_and_keeps_measured_residuals(self):
         result = CurveResult(

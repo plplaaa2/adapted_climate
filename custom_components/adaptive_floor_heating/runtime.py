@@ -30,6 +30,7 @@ from .curve_storage import CYCLE_RETENTION_DAYS, FORECAST_HISTORY_BACKFILL, HEAT
 from .history import ThermalObservation
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
+from .start_learning import below_prediction, start_delay
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
@@ -118,6 +119,7 @@ class HeatingRuntime(PredictiveOffControl):
         self._predictive_stop: PredictiveStop | None = None
         self._sunrise_coast = False
         self.start_prediction = {"status": "insufficient_data", "predicted_minimum": None}
+        self._start_request = None
         self.heating_prediction_info = {"model": None}
         # Curve observation is separate from the existing thermal model and actuator.
         # Related: curve_learning.py, curve_storage.py, select.py.
@@ -1037,6 +1039,11 @@ class HeatingRuntime(PredictiveOffControl):
                         } if aggregate is True else None,
                     )
                     tracked = self.curve_tracker.cycle
+                    # Match only the acknowledged predictive request. Related: actuator.py, curve_tracker.py.
+                    if aggregate is True:
+                        if tracked is not None and start_reason == "PREDICTIVE_START" and tracked.started_at == wall_now:
+                            tracked.start_request = self._start_request
+                        self._start_request = None
                     self._sunrise_diagnostic = (
                         (tracked.id, tracked.curve_type, tracked.sunrise_peak_excess)
                         if aggregate is False and tracked and tracked.sunrise_peak_excess else None
@@ -1767,6 +1774,13 @@ class HeatingRuntime(PredictiveOffControl):
                 elif target_buffered or response_buffered:
                     self.hybrid_control_support.update(action="buffered", reason=None)
             if (not target_buffered and not response_buffered) or protective_stop:
+                # Freeze before dispatch and preserve through coalesced calls. Related: actuator.py.
+                if not decision.heating:
+                    self._start_request = None
+                elif not self.actuator.busy and self.actuator.observed is False:
+                    self._start_request = (dict(deepcopy(self.start_prediction), requested_at=time.time(),
+                                                target=self.controller.target, temperature=self.controller.temperature)
+                                           if decision.state == "PREDICTIVE_ON" else None)
                 self.actuator.request(decision.heating, predictive_start=decision.state == "PREDICTIVE_ON")
         if self._timer is not None:
             self._timer.cancel()
@@ -2227,24 +2241,48 @@ class HeatingRuntime(PredictiveOffControl):
             if off_at is not None and recorded_off is not None and abs(off_at - recorded_off) <= 2:
                 peak_at = comparison.get("peak_at")
         wall_now = time.time()
-        delay = model.response_delay_minutes("PREDICTIVE_WARM_HEATING")
+        # Keep ON timing separate from OFF response models. Related: start_learning.py.
+        delay, info["delay_source"] = start_delay(self.curve_store, wall_now)
         if delay is None:
             info["reason"] = "response_delay_missing"
             return decision
         # Use the lowest point of one fully covered curve; related: curve_learning.py, frontend/panel.js.
-        outdoor_group = model.outdoor_bucket(self._optional_temperature(self.outdoor_sensor, now))
-        info.update(response_delay_minutes=delay, outdoor_group=outdoor_group)
+        outdoor = self._optional_temperature(self.outdoor_sensor, now)
+        outdoor_group = model.outdoor_bucket(outdoor)
+        info.update(response_delay_minutes=delay, outdoor_group=outdoor_group, outdoor_temperature=outdoor)
         curve_weights = []
         prediction = None
         source = "global"
-        if off_at is not None and peak_at is not None and off_at <= peak_at <= wall_now:
+        # Use the target crossing only within the matching hold. Related: curve_tracker.py.
+        below = self.curve_tracker._below_target_cooling
+        if (below is not None and cycle is None and abs(below.lower_temperature - threshold) < 1e-5
+                and self.preset != "away" and not self.sunrise_saving_active):
+            elapsed = (wall_now - below.started_at) / 60
+            measured = below_prediction(getattr(self.curve_store, "below_bins", {}), elapsed, delay, outdoor)
+            if measured:
+                info.update(measured, elapsed_minutes=elapsed)
+                source = measured["cooling_source"]
+                prediction = measured["cooling_delta"], ("below_target",)
+            else:
+                info["below_fallback"] = "incomplete_coverage"
+        if prediction is None and off_at is not None and peak_at is not None and off_at <= peak_at <= wall_now:
             elapsed = (wall_now - peak_at) / 60
-            prediction = (model.predict_cooling(
-                elapsed, delay, outdoor_group=outdoor_group, lowest=True, curve_weights=curve_weights
-            ) if outdoor_group is not None else None)
-            source = "outdoor" if prediction is not None else "global"
+            # Use actual weather when available. A legacy group is safe only if all of it fits ±5 C.
+            # Related: curve_storage.py, start_learning.py.
+            bins = getattr(self.curve_store, "peak_bins", {})
+            if not bins and (outdoor_group == "COLD" or outdoor == 5):
+                prediction = model.predict_cooling(
+                    elapsed, delay, outdoor_group=outdoor_group, lowest=True, curve_weights=curve_weights)
+                if prediction is not None:
+                    source = "outdoor"
             if prediction is None:
                 prediction = model.predict_cooling(elapsed, delay, lowest=True, curve_weights=curve_weights)
+                if prediction is not None and bins and outdoor is not None:
+                    measured = below_prediction(bins, elapsed, delay, outdoor, peak_delta=prediction[0])
+                    if measured and measured["cooling_source"] == "outdoor":
+                        info.update(measured)
+                        source = "outdoor"
+                        prediction = measured["cooling_delta"], prediction[1]
         if prediction is None:
             # Fall back to the recent measured slope without inventing a Peak; related: history.py, panel.js.
             slope = self.observation.temperature_slope
@@ -2253,9 +2291,10 @@ class HeatingRuntime(PredictiveOffControl):
                 return decision
             delta, layers, source = min(0.0, slope * delay / 60), (), "slope"
             curve_weights = []
-            info["temperature_slope"] = slope
+            info.update(temperature_slope=slope, cooling_basis="slope")
         else:
             delta, layers = prediction
+            info.setdefault("cooling_basis", "peak")
         minimum = self.controller.temperature + delta
         start = delta < 0 and minimum <= threshold
         info.pop("reason", None)
@@ -2280,8 +2319,12 @@ class HeatingRuntime(PredictiveOffControl):
             if len(model.runtime_samples) < MIN_PREDICTIVE_ACTIVATION_SAMPLES:
                 attributes["reason"] = "insufficient_regular_samples"
                 return False, attributes
-            delay = model.response_delay_minutes("PREDICTIVE_WARM_HEATING")
+            delay, attributes["delay_source"] = start_delay(self.curve_store, now)
             models = model.cooling_ready_models(delay, now) if delay is not None else []
+            bins = getattr(self.curve_store, "below_bins", {})
+            if delay is not None and below_prediction(bins, 0, delay, None):
+                models.append("below_target")
+            attributes["slope_available"] = self.observation.temperature_slope is not None
             if delay is not None:
                 models.append("temperature_slope")
             attributes["response_delay_minutes"] = delay
@@ -2442,6 +2485,7 @@ class HeatingRuntime(PredictiveOffControl):
         self._off_prediction_confidences.clear()
         self._off_diagnostic_at = self._off_peak_forecast = None
         self._predictive_stop = None
+        self._start_request = None
         self._sunrise_coast = False
         self._pending_tracker_restore = None
         self._pending_operating_state = None

@@ -28,7 +28,7 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
         "control_state", "faults", "startup_status", "startup_waiting_entities",
         "heater_entity_id", "heater_entity_ids",
         "temperature_sensor_entity_id", "heater_confirmed_on", "heater_command_pending",
-        "curve_fallback_reason", "hybrid_control_support", "start_prediction",
+        "curve_fallback_reason", "hybrid_control_support", "start_prediction", "start_learning",
         "heating_prediction_info", "prediction_on", "sunrise_saving_enabled",
         "sunrise_saving_active", "active_off_model", "runtime_off_plan",
         "last_off_prediction", "last_peak_comparison", "curve_learning_counts",
@@ -137,6 +137,8 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
             # Selected prediction and independent result comparison; related: runtime.py.
             "off_prediction": runtime.off_prediction,
             "start_prediction": runtime.start_prediction,
+            # Completed predictive ON diagnostics. Related: start_learning.py, curve_storage.py.
+            "start_learning": getattr(getattr(runtime, "curve_store", None), "start_summary", None),
             "heating_prediction_info": runtime.heating_prediction_info,
             "prediction_on": runtime.prediction_mode != "eco",
             "sunrise_saving_enabled": runtime.sunrise_enabled,

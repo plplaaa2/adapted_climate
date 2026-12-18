@@ -531,6 +531,7 @@ class CurveLearningTests(unittest.TestCase):
         self.assertEqual(cooling[0].end_reason, "NEXT_ON")
         self.assertIsNone(cooling[0].invalid_reason)
         self.assertEqual(cooling[0].cooling_outdoor_groups, {0: "NORMAL", 1: "COLD"})
+        self.assertEqual(cooling[0].cooling_weather, {0: 0, 1: -5})
 
     # Use the saved OFF goal to bound only the saving round's cooling record; related: runtime.py.
     def test_sunrise_cooling_finishes_at_the_saved_threshold(self):
