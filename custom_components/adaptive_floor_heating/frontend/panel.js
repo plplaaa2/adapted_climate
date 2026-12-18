@@ -500,8 +500,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       value?.previousElementSibling?.remove();
       value?.remove();
     }
-    models.querySelector('[data-prediction="curve-confidence"]').previousElementSibling.textContent = "최근 보정 비교 점수";
-    models.querySelector('[data-prediction="comparison-count"]').previousElementSibling.textContent = "최근 보정 비교 횟수";
+    models.querySelector('[data-prediction="curve-confidence"]').previousElementSibling.textContent = "최근 예측 비교 점수";
+    models.querySelector('[data-prediction="comparison-count"]').previousElementSibling.textContent = "최근 예측 비교 횟수";
     this.shadowRoot.querySelector(".menu").addEventListener("click", () => {
       this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true }));
     });
@@ -937,7 +937,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const put=(key,value)=>{const node=root.querySelector(`[data-learning-summary="${key}"]`);if(node)node.textContent=value;};
     const model = AFH_OFF_MODEL_LABELS[attrs.active_off_model ?? attrs.off_model];
     const validationLabel = root.querySelector('[data-learning-summary="validation"]').previousElementSibling;
-    validationLabel.textContent = !unavailable && model ? `${model} 최근 보정 비교` : "예상 최고점 최근 보정 비교";
+    validationLabel.textContent = !unavailable && model ? `${model} 최근 예측 비교` : "예상 최고점 최근 예측 비교";
     const ready=(count,minimum)=>`${count} / ${minimum}회 · ${count>=minimum?"표본 기준 충족":"수집 중"}`;
     if(!summary){for(const key of ["accepted","excluded","result","updated","base","outdoor","outdoor-range","reaction","validation"])put(key,"정보 없음");return;}
     put("accepted",`난방 ${summary.normal_heating_cycles}회 · 냉각 ${summary.cooling_segments}구간`);
@@ -947,7 +947,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     for(const key of ["base","outdoor","reaction"])put(key,ready(summary[`${key}_samples`],summary[`${key}_minimum`]));
     const absolute=value=>(unit==="°F"?value*1.8+32:value).toFixed(1);
     const range=summary.outdoor_range;put("outdoor-range",Array.isArray(range)&&range.length===2?`${absolute(range[0])} ~ ${absolute(range[1])} ${unit}`:"아직 기록 없음");
-    put("validation",summary.comparison_count&&numeric(summary.mean_absolute_error)?`${summary.comparison_count}회 · 평균 절대오차 ${(summary.mean_absolute_error*(unit==="°F"?1.8:1)).toFixed(2)} ${unit}`:"최근 보정 비교 기록 없음");
+    put("validation",summary.comparison_count&&numeric(summary.mean_absolute_error)?`${summary.comparison_count}회 · 평균 절대오차 ${(summary.mean_absolute_error*(unit==="°F"?1.8:1)).toFixed(2)} ${unit}`:"최근 예측 비교 기록 없음");
   }
 
   // Explain missing forecast values from the published diagnostic sensors without running prediction.
@@ -1085,13 +1085,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const labels = english ? ["Indoor temperature", "Duration residual", "Outdoor correction (±0.3°C)", "Heating response correction (±0.3°C)", "Previous error correction (±0.5°C)", "Correction and residual limits", previewOnly ? "Reference predicted peak" : "Final predicted Peak"] : ["기준 실내온도", "가동시간별 잔열", "외기 보정 (±0.3°C)", "난방 반응 보정 (±0.3°C)", "최근 오차 보정 (±0.5°C)", "보정 및 잔열 한도 조정", previewOnly ? "참고용 예상 최고온도" : "최종 예상 Peak"];
       if (breakdown.kind === "additive_v1") labels[1] = english ? "Base residual" : "기본 잔열";
       for(const [label,value,absolute] of [[labels[0],breakdown.temperature,true],[labels[1],breakdown.base_residual,false],[labels[2],breakdown.outdoor_correction,false],[labels[3],breakdown.reaction_correction,false],[labels[4],breakdown.error_correction,false],[labels[5],breakdown.limit_correction,false],[labels[6],breakdown.predicted_peak,true]]){
+        if (label === labels[4] && !numeric(value)) continue;
         const term=document.createElement("dt"),amount=document.createElement("dd");term.textContent=label;amount.textContent=absolute?temperature(value):error(value);list.append(term,amount);
       }
       const note=document.createElement("p");note.textContent=`정상 완료 ${breakdown.sample_count}회 · 유사 가동시간 ${breakdown.nearby_samples}회 · 외기 근거 ${breakdown.outdoor_samples}회. `+({missing:"외기 입력 없음: 외기 보정 0.",untrained:"외기 학습 부족: 외기 보정 0.",extrapolated:"외기가 학습 범위 밖입니다. 외기 보정은 제한 적용되며 해당 기온의 정확도는 미검증입니다.",learned:"외기는 관측된 학습 범위 안입니다. 보정 효과는 완료 Peak로 검증합니다."}[breakdown.outdoor_status]||"");
       note.textContent += breakdown.calibration_samples < 4 ? " 난방 반응 근거 부족: 반응 보정 0." : "";
       note.textContent += " 전체 보정 ±0.5°C, 최종 잔열 0~5°C.";
       if (english) note.textContent = `Completed ${breakdown.sample_count} · Similar duration ${breakdown.nearby_samples} · Outdoor samples ${breakdown.outdoor_samples}. ` + ({missing:"Outdoor input missing: correction is zero.",untrained:"Insufficient outdoor evidence: correction is zero.",learned:"Outdoor correction supported by observations."}[breakdown.outdoor_status] || "") + (breakdown.calibration_samples < 4 ? " Insufficient heating response evidence: correction is zero." : "") + " Total correction ±0.5°C; final residual 0–5°C.";
-      if (heating && attrs.learning_summary?.hybrid_comparison_count === 0) note.textContent += english ? " No confirmed hybrid comparison: error correction is zero." : " 확정된 hybrid 비교 없음: 오차 보정 0.";
       // Show the selected weather band separately from all observations; related: peak_prediction.py.
       if (numeric(breakdown.outdoor_selected_samples)) {
         const radius = numeric(breakdown.outdoor_radius) ? ` ±${breakdown.outdoor_radius}°C` : "";
@@ -1113,7 +1113,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       : "실제 가동시간이나 목표 최고온도가 학습 범위를 벗어났습니다. 표시값은 참고용이며 기본 온도 제어를 사용합니다.";
     else if (weighted && heating) explanation.textContent = "가동시간이 비슷한 회차의 잔열을 가중평균합니다. 외기 근거가 부족하면 공통 이력을 사용합니다.";
     else if (currentBreakdown && heating) explanation.textContent = usedModel === "hybrid"
-      ? "가동시간별 잔열 곡선에 외기·난방 반응·오차 보정을 더한 예측입니다."
+      ? "가동시간별 잔열 곡선에 외기·난방 반응 보정을 더한 예측입니다."
       : "유사 가동시간의 잔열 가중평균에 외기·난방 반응·오차 보정을 더한 예측입니다.";
     else if (shownLast) explanation.textContent = status === "waiting_peak"
       ? "정지 당시 저장한 예측이며 실제 최고온도를 확인하는 중입니다."

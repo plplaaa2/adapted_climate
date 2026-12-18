@@ -14,7 +14,7 @@ def training(outdoors=True):
 
 
 def predict(rows=None, **changes):
-    args = dict(start=20, temperature=20.2, minutes=60, outdoor=0, now=1000, bias=0)
+    args = dict(start=20, temperature=20.2, minutes=60, outdoor=0, now=1000)
     args.update(changes)
     return forecast(training() if rows is None else rows, **args)
 
@@ -91,7 +91,7 @@ class HybridPeakTests(unittest.TestCase):
         self.assertTrue(valid_forecast({k: v for k, v in warm.items() if k not in ("outdoor_radius", "outdoor_selected_samples")}))
         self.assertEqual(predict(rows, outdoor=5.01)["outdoor_status"], "untrained")
         self.assertLessEqual(abs(cold["outdoor_correction"]), .3)
-        self.assertTrue(valid_forecast(predict(outdoor=-60, temperature=22, bias=.5)))
+        self.assertTrue(valid_forecast(predict(outdoor=-60, temperature=22)))
 
     def test_unknown_conditions_remain_unknown_and_insufficient_samples_fall_back(self):
         self.assertEqual(predict(outdoor=None)['outdoor_status'], 'missing')
@@ -108,13 +108,16 @@ class HybridPeakTests(unittest.TestCase):
         self.assertIsNone(predict(temperature=float('nan')))
 
     def test_correction_caps_and_durable_breakdown_reject_corruption(self):
-        value = predict(temperature=23, outdoor=-50, bias=.5)
+        value = predict(temperature=23, outdoor=-50)
         self.assertTrue(valid_forecast(value))
         self.assertLessEqual(abs(value['predicted_peak']-value['temperature']-value['base_residual']), .500001)
         saved = dict(off_at=1000, predictions={'curve': value['predicted_peak']}, confidences={'curve': None},
                      comparison_counts={'curve': 0}, selected_model='curve', peak_forecast=value)
         self.assertEqual(_decode_off_prediction(saved), saved)
-        legacy = {**saved, "off_model": "additive", "peak_forecast": {**value, "kind": "additive_v1"}}
+        self.assertNotIn("error_correction", value)
+        old = {**value, "error_correction": .2, "predicted_peak": value["predicted_peak"] + .2}
+        self.assertTrue(valid_forecast(old))
+        legacy = {**saved, "off_model": "additive", "peak_forecast": {**value, "kind": "additive_v1", "error_correction": 0}}
         self.assertEqual(_decode_off_prediction(legacy), legacy)
         corrupt = deepcopy(saved)
         corrupt['peak_forecast']['predicted_peak'] += 1
@@ -126,5 +129,7 @@ class HybridPeakTests(unittest.TestCase):
         restored = decode_state(state)
         self.assertEqual(restored['additive_feedback'], state['additive_feedback'])
         self.assertEqual(restored['prediction_bias']['curve'], 0)
+        state["hybrid_feedback"] = {"bias": .3, "errors": [.1]}
+        self.assertEqual(decode_state(state)["hybrid_feedback"], {"bias": 0, "errors": [.1]})
         state['additive_feedback']['bias'] = float('nan')
         self.assertEqual(decode_state(state)['additive_feedback'], {'bias': 0.0, 'errors': []})
