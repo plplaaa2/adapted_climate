@@ -174,8 +174,12 @@ const fs = require("node:fs");
     assert.equal(await savingStatus.textContent(),"꺼짐");
     await page.evaluate(() => {
       window.hass.states["climate.renamed"].attributes.start_prediction = {status:"disabled"};
+      window.hass.states["climate.renamed"].attributes.morning_saving = {
+        status:"saving_off",kind:"workday",local_time:"08:00",
+        candidates:[{minutes:30,minimum:22.65,samples:4}]};
       window.panel.hass={...window.hass};
     });
+    assert.match(await controls.locator(".departure-status").textContent(), /마지막 난방 단축.*30.0분 22.65°C \(4회\)/);
     assert.equal(await controls.locator(".start-prediction-info").isVisible(),false);
     assert.match(await start.inputValue(),/^23:30/);
     assert.match(await end.inputValue(),/^06:10/);

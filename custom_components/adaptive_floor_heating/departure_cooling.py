@@ -2,7 +2,7 @@
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from math import isfinite
+from math import ceil, isfinite
 from statistics import mean
 
 from .start_learning import below_prediction, finite
@@ -136,6 +136,95 @@ def forecast_remaining(bins: dict, temperature: float, elapsed_minutes: float,
         minimum = min(minimum, temperature)
         position = stop
     return CoolingForecast(round(minimum, 4), round(temperature, 4), support)
+
+
+# Estimate the loss from a confirmed peak, stopping at the first missing interval.
+# Related: curve_tracker.py, curve_storage.py, predictive_off_control.py.
+def _loss_until(hold, minutes):
+    lag = hold["lag"]
+    crossing = (hold["hold_seconds"] - hold["boiler_on_seconds"]) / 60
+    if not 0 <= lag <= crossing or minutes < lag:
+        return None
+    peak = hold["peak"]
+    target = hold["target_temperature"]
+    if peak < target or hold["boiler_on_seconds"] <= 0:
+        return None
+    value = low = peak
+    for index in range(ceil((minutes - lag) / 5)):
+        change = hold["cooling"].get(index)
+        if not finite(change):
+            break
+        value += change
+        low = min(low, value)
+    else:
+        if minutes < crossing:
+            return peak - low
+    # A completed downward crossing supplies a conservative bound above setpoint
+    # even after raw bins expire. Never extend below it without actual readings.
+    low = min(low, target)
+    if minutes < crossing:
+        return peak - low
+    observation = hold.get("below_target_cooling") or {}
+    previous = None
+    for sample in observation.get("samples", []):
+        at, temp = sample.get("seconds"), sample.get("temperature")
+        if not finite(at) or not finite(temp) or at < 0:
+            return None
+        if (at > 30 if previous is None else not 0 < at - previous <= 330):
+            return None
+        if temp > low + 1e-5:
+            return None
+        low, previous = temp, at
+        if at >= (minutes - crossing) * 60 - 1e-5:
+            return peak - low
+    return None
+
+
+# Compare now, the next five-minute review and the intact reservation.
+# Future candidates are advisory only. Related: predictive_off_control.py.
+def last_run(holds, *, elapsed, planned, remaining, temperature, start, outdoor,
+             floor, peak, peak_at, sunrise=False):
+    if (not all(map(finite, (elapsed, planned, remaining, temperature, start, floor, peak)))
+            or not 0 < elapsed <= planned or remaining <= 0 or temperature < floor + .05):
+        return None
+    baseline = peak_at(elapsed)
+    if not finite(baseline):
+        return None
+    candidates = []
+    for duration in sorted({elapsed, min(elapsed + 5, planned), planned}):
+        horizon = remaining - (duration - elapsed)
+        projected = peak_at(duration)
+        if horizon <= 0 or not finite(projected):
+            continue
+        estimate = min(peak, baseline) + projected - baseline
+        losses, runtimes = [], []
+        for h in holds:
+            if (not h.get("completed") or not h.get("peak_confirmed") or h.get("possible_solar_gain")
+                    or h.get("exclusion_reason") or bool(h.get("sunrise_saving")) != sunrise
+                    or not all(finite(h.get(k)) for k in ("start", "off", "peak", "lag",
+                               "hold_seconds", "boiler_on_seconds", "target_temperature"))):
+                continue
+            run = h["boiler_on_seconds"] / 60
+            if (abs(run - duration) > max(5, duration * .2) or abs(h["start"] - start) > .5
+                    or abs(h["off"] - temperature) > .5 or abs(h["peak"] - estimate) > .5
+                    or (finite(outdoor) and (not finite(h.get("outdoor")) or abs(h["outdoor"] - outdoor) > 5))):
+                continue
+            loss = _loss_until(h, horizon)
+            if loss is None:
+                # A truncated nearby trace cannot be counted as a successful long hold.
+                losses.clear()
+                break
+            losses.append(loss)
+            runtimes.append(run)
+        if len(losses) < 3 or not min(runtimes) <= duration <= max(runtimes):
+            continue
+        required = ceil((floor + .05 + max(losses)) * 10 - 1e-6) / 10
+        candidates.append(dict(minutes=duration, predicted_peak=estimate, required_peak=required,
+                               minimum=round(min(temperature, estimate - max(losses)), 3),
+                               samples=len(losses), safe=estimate >= required))
+    if not candidates:
+        return None
+    return dict(candidates=candidates, stop_now=candidates[0]["minutes"] == elapsed and candidates[0]["safe"])
 
 
 # Freeze one forecast per local deadline. Related: runtime.py, storage.py, climate.py.

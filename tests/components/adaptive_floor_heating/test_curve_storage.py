@@ -18,6 +18,30 @@ from custom_components.adaptive_floor_heating.curve_storage import (
 
 
 class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
+    # Pair a real OFF with the same cooling record and restore only accepted data.
+    # Related: curve_storage.py, departure_cooling.py.
+    async def test_morning_holds_reload_and_reset(self):
+        t = datetime.now(UTC).timestamp() - 10000
+        tracker = CurveTracker()
+        tracker.seed(False, 22, t)
+        tracker.switch(True, t, hold_settings={"target_temperature": 23, "cold_tolerance": .5})
+        tracker.report_temperature(22.8, t+1800)
+        tracker.switch(False, t+1800, response_observed=True, target_peak_temperature=23.5)
+        for i, temp in enumerate((23.2, 23.5, 23.4, 23.3, 23.2, 23.1, 23, 22.8, 22.5), 1):
+            tracker.report_temperature(temp, t+1800+i*300)
+        for result in tracker.take_results():
+            self.assertTrue((await self.store.save(result))[0])
+        (cycle_id, record), = tracker.take_below_target_cooling()
+        await self.store.save_below_target_cooling(cycle_id, record)
+        await self.store.open()
+        row, = self.store.morning_holds
+        self.assertEqual(row["off"], 22.8)
+        self.assertEqual(row["peak"], 23.5)
+        self.assertEqual(row["below_target_cooling"]["end_reason"], "LOWER_REACHED")
+        self.assertTrue(row["cooling"])
+        await self.store.reset()
+        self.assertFalse(self.store.morning_holds)
+
     # Verify saving cooling through real tracker and SQLite reload. Related: curve_tracker.py.
     async def test_saving_cooling_before_rise(self):
         t = datetime.now(UTC).timestamp() - 10000

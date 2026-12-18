@@ -3037,11 +3037,14 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         const plan = attrs.morning_saving || {};
         const day = {workday:"출근일", holiday:"휴일"}[plan.kind] || "";
         const detail = {unknown_day:"일정 확인 불가",solar_unavailable:"자연 상승 근거 부족",
-          ready:"기준 시각",ended:"시간 종료",deferred:"예측 ON 보류",normal_start:"기존 예측 ON"}[plan.status];
+          ready:"기준 시각",ended:"시간 종료",deferred:"예측 ON 보류",normal_start:"기존 예측 ON",
+          saving_off:"마지막 난방 단축"}[plan.status];
         const schedule = detail ? [day, detail, plan.local_time,
           Number.isFinite(plan.minimum) ? `예상 최저 ${plan.minimum.toFixed(2)}°C` : ""].filter(Boolean).join(" · ") : "관찰 전용";
         departure.querySelector(".departure-status").textContent =
           (off ? "꺼짐" : schedule + " · " + (label[observation.status] || "대기")) + " · 00:00 꺼짐"
+          + (plan.candidates?.length ? " · 가동시간별 예상 최저 " + plan.candidates.map(c =>
+            `${c.minutes.toFixed(1)}분 ${c.minimum.toFixed(2)}°C (${c.samples}회)`).join(" / ") : "")
           + (f ? ` · 관찰 최저 ${f.minimum.toFixed(2)}°C · 기준 시각 예상 ${f.predicted.toFixed(2)}°C` : "")
           + (last ? ` · 최근 예상 ${last.predicted.toFixed(2)}°C / 실측 ${last.actual.toFixed(2)}°C · 평균 절대오차 ${observation.mae}°C (${observation.count}회)` : "");
       }

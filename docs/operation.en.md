@@ -109,13 +109,19 @@ Find the summary under **Learning Analysis → Cooling cycle → Sustained cooli
 <details>
 <summary>How sunrise saving works</summary>
 
-## Workday and holiday predictive start saving
+## Workday and holiday heating savings
 
 Save a local departure time in prediction settings. Midnight disables the feature. With no workday sensor, the integration only observes cooling. Selecting today's workday binary sensor enables start deferral. Optionally select a distinct tomorrow sensor for decisions before midnight.
 
 On workdays (on), the deadline is departure. On holidays (off), sunny weather, outdoor temperature and local sunrise are required. The latest rise delay among at least three sunny days within 5°C from the last 30 accepted records within 90 days determines the deadline. Missing evidence or a detected rise restores normal control.
 
-Only predictive ON in AUTO at HOME can be deferred. The deadline must be closer than the response delay. The projected minimum must clear both the normal start threshold and setpoint minus 0.5°C by at least 0.05°C. Regular starts, predictive OFF and HOME/AWAY selection remain unchanged.
+Only predictive ON in AUTO at HOME can be deferred. The deadline must be closer than the response delay. The projected minimum must clear both the normal start threshold and setpoint minus 0.5°C by at least 0.05°C. Regular starts and HOME/AWAY selection remain unchanged.
+
+### Final heating run
+
+The same settings enable evaluation of stopping now, waiting up to five minutes, or keeping the scheduled cutoff. The panel shows supported total runtimes, projected minima and sample counts. Future options are reassessed on the next evaluation.
+
+At least three comparable cycles must cover the candidate runtime. Regular and sunrise-saving runs are matched separately. The lower of the residual and runtime peak estimates must cover the largest observed cooling loss plus a 0.05°C margin above the floor. The integration can then stop early or skip an extension. Existing minimum runtimes and protection rules still apply. Falling indoor temperature or insufficient evidence leaves the original OFF logic in charge.
 
 In AUTO at HOME, observation starts after the room cools below the setpoint with heating off, including during sunrise saving. The first forecast requires at least five minutes remaining and three observations per five-minute interval through departure. The panel distinguishes the predicted minimum from the predicted departure temperature.
 

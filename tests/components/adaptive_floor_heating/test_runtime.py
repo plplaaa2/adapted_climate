@@ -2813,6 +2813,51 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(cap, expected)
             self.assertAlmostEqual(remaining, expected - 5)
 
+    # Exercise a real reservation, extension review and actuator gate. Related: predictive_off_control.py.
+    async def test_morning_off_reduces_final_run_only_with_matching_history(self):
+        import time
+        from datetime import time as clock
+        from custom_components.adaptive_floor_heating.controller import Decision
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+        r = self.runtime
+        await r.async_start()
+        now, wall = self.hass.loop.time(), time.time()
+        r.controller.target, r.controller.temperature = 23, 22.8
+        r.controller.settings = Settings(hot_tolerance=.5, minimum_on_time=0, minimum_off_time=0)
+        r.actuator.observed = True
+        r.actuator.changed_at = now - 1800
+        model = CurveStandards()
+        model.load_runtime_samples([(25, .9), (30, 1.2), (35, 1.6)] * 4)
+        r.curve_store = SimpleNamespace(model=model, morning_holds=[])
+        r.prediction_mode = "balanced"
+        r.controller.mode = "auto"
+        r.curve_tracker.cycle = CurveCycle("active", wall-1800, "THRESHOLD_START", "BALANCED",
+                                          "WARM_HEATING", 22, 22.8, wall, wall+300)
+        heating = Decision(True, "HEATING")
+        forecast = {"predicted_peak": 23.2}
+        morning = {"kind": "workday", "status": "ready", "deadline": wall+2700}
+        r.departure_time = clock(8)
+        with patch.object(r, "_hybrid_peak", return_value=(forecast, 4)), \
+                patch.object(r, "_morning_plan", return_value=morning), \
+                patch.object(r.controller, "decide", return_value=heating), \
+                patch.object(r.actuator, "request") as request, patch.object(self.hass.loop, "time", return_value=now):
+            self.assertTrue(r._apply_curve_prediction(heating, now).heating)
+            r.curve_store.morning_holds = [
+                dict(completed=True, peak_confirmed=True, start=22, off=22.8, peak=23.3, lag=20,
+                     outdoor=4, cooling={}, target_temperature=23, boiler_on_seconds=m*60,
+                     hold_seconds=(m+60)*60) for m in (29, 30, 31)]
+            r.controller.settings = Settings(hot_tolerance=.5, minimum_on_time=2000, minimum_off_time=0)
+            r.morning_plan = morning
+            self.assertIsNone(r._morning_cutoff(now, r.curve_tracker.cycle, r.runtime_off_plan, forecast, 22.8))
+            r.controller.settings = Settings(hot_tolerance=.5, minimum_on_time=0, minimum_off_time=0)
+            r.evaluate()
+            self.assertEqual(r.decision.state, "PREDICTIVE_OFF")
+            self.assertFalse(request.call_args.args[0])
+            self.assertEqual(r.morning_plan["status"], "saving_off")
+            self.assertEqual(r._predictive_stop.target, 22.9)
+            self.assertNotIn("extension_minutes", r.runtime_off_plan)
+        r.curve_store = None
+
     async def test_hybrid_can_advance_supported_plan_at_auto_peak_target(self):
         """Use the hybrid forecast for an earlier stop within the active reservation."""
         import time

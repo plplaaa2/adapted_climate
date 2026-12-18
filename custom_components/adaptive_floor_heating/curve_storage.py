@@ -117,6 +117,7 @@ class CurveStore:
         self.peak_bins = {}
         self.below_bins = {}
         self.solar_history = []
+        self.morning_holds = []
 
     # Summarize committed heating history; related: sensor.py and runtime.py.
     def _read_heating_metrics(self, conn: sqlite3.Connection | None = None) -> dict:
@@ -591,6 +592,28 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 AND json_valid(analysis_json) ORDER BY ended_at DESC LIMIT 30""")
             return [json.loads(row[0]) for row in rows]
 
+    # Pair confirmed heating with its own measured cooling. Related: departure_cooling.py.
+    def _read_morning_holds(self):
+        with closing(self._connect()) as conn:
+            rows = conn.execute("""SELECT h.payload,w.start_temperature,w.off_temperature,
+                    w.peak_temperature,w.peak_delay_minutes,w.outdoor_mean,c.id
+                FROM heating_holds h JOIN cycles c ON c.id=h.cycle_id AND c.curve_type='COOLING'
+                JOIN cycles w ON w.id=c.id AND w.curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING','SUNRISE_HEATING')
+                WHERE c.accepted=1 AND c.preset='home' AND c.end_reason='TARGET_REACHED'
+                AND w.accepted=1 AND w.control_learning_hold IS NULL AND w.preset='home'
+                AND json_valid(h.payload) AND (w.curve_type!='SUNRISE_HEATING' OR w.residual_rise IS NOT NULL)
+                ORDER BY h.sequence DESC LIMIT 60""")
+            holds = []
+            for payload, start, off, peak, lag, outdoor, cycle_id in rows:
+                hold = json.loads(payload)
+                if not isinstance(hold, dict) or not hold.get("cooling_eligible", True):
+                    continue
+                cooling = conn.execute("""SELECT bucket_index,delta_c FROM cycle_buckets
+                    WHERE cycle_id=? AND curve_type='COOLING' ORDER BY bucket_index""", (cycle_id,))
+                holds.append(dict(hold, start=start, off=off, peak=peak, lag=lag,
+                                  outdoor=outdoor, cooling=dict(cooling)))
+            return holds
+
     def _read_below_bins(self):
         with closing(self._connect()) as conn:
             rows = conn.execute("""SELECT payload FROM heating_holds WHERE json_valid(payload)
@@ -609,6 +632,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         await self._refresh_starts(backfill=True)
         self.below_bins = await asyncio.to_thread(self._read_below_bins)
         self.solar_history = await asyncio.to_thread(self._read_solar_history)
+        self.morning_holds = await asyncio.to_thread(self._read_morning_holds)
         self.peak_bins = {}
         self.model = CurveStandards(self.max_peak_wait_minutes)
         self.model.load(rows)
@@ -1052,6 +1076,8 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                     self.peak_bins = peak_bins
                 if accepted and result.curve_type == "SOLAR_GAIN":
                     self.solar_history = await asyncio.to_thread(self._read_solar_history)
+                if accepted and result.curve_type == "COOLING":
+                    self.morning_holds = await asyncio.to_thread(self._read_morning_holds)
                 if accepted and result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING"):
                     self.common_on_curve = await asyncio.to_thread(self._common_on_snapshot_sync)
                     await self._refresh_starts()
@@ -1120,6 +1146,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         async with self.lock:
             await asyncio.to_thread(self._save_below_target_cooling_sync, cycle_id, observation)
             self.below_bins = await asyncio.to_thread(self._read_below_bins)
+            self.morning_holds = await asyncio.to_thread(self._read_morning_holds)
 
     # Preserve the storage API while querying a read-only snapshot; related: curve_history_query.py.
     def _read_cycles_sync(self, limit: int, curve_type: str | None, accepted: bool | None,
@@ -1210,6 +1237,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         async with self.lock:
             persisted, profiles, self.control_feedback = await asyncio.to_thread(self._cleanup_sync, cutoff, cycle_cutoff)
             self.model.expire_cycle_samples(datetime.fromisoformat(persisted).timestamp())
+            self.morning_holds = await asyncio.to_thread(self._read_morning_holds)
             self.sunrise_runtime_model.expire_cycle_samples(datetime.fromisoformat(persisted).timestamp())
             self._load_profiles(profiles)
             self.heating_metrics = await asyncio.to_thread(self._read_heating_metrics)
@@ -1295,6 +1323,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             self.below_bins = {}
             self.peak_bins = {}
             self.solar_history = []
+            self.morning_holds = []
 
     async def remove(self) -> None:
         """Delete this entry's private database only after config entry removal."""

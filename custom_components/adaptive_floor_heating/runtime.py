@@ -1850,7 +1850,8 @@ class HeatingRuntime(PredictiveOffControl):
                 # Classify saving for learning using the cycle's ON edge; related: curve_learning.py, curve_storage.py.
                 sunrise_learning_exclusion = self._sunrise_active and self._sunrise_window(cycle.started_at)[0]
                 self._predictive_stop = PredictiveStop(
-                    cycle.id, self._predictive_off_target(), deepcopy(self.off_prediction), sunrise_learning_exclusion,
+                    cycle.id, self.off_prediction.get("decision_target", self._predictive_off_target()),
+                    deepcopy(self.off_prediction), sunrise_learning_exclusion,
                     self._sunrise_response_minutes() if self.sunrise_saving_active else None,
                 )
             startup_forced_off = (

@@ -5,7 +5,7 @@ from datetime import UTC, time
 from types import SimpleNamespace
 
 from custom_components.adaptive_floor_heating.departure_cooling import (
-    CoolingForecast, DepartureObserver, HoldResult, analyze_hold, forecast_remaining,
+    CoolingForecast, DepartureObserver, HoldResult, analyze_hold, forecast_remaining, last_run,
 )
 from custom_components.adaptive_floor_heating.start_learning import cooling_bins
 
@@ -19,6 +19,23 @@ def hold(reason="LOWER_REACHED"):
 
 
 class DepartureCoolingTests(unittest.TestCase):
+    # Use each candidate's own duration support. Related: predictive_off_control.py.
+    def test_morning_off_rejects_missing_or_short_cooling(self):
+        rows = [dict(hold(), peak_confirmed=True, start=22, off=22.8, peak=23.3, lag=20,
+                     outdoor=4, cooling={}, target_temperature=23, boiler_on_seconds=m*60,
+                     hold_seconds=(m+60)*60) for m in (29, 30, 31)]
+        def check(minutes, **changes):
+            return last_run(rows, elapsed=30, planned=40, remaining=minutes,
+                            temperature=22.8, start=22, outdoor=5, floor=22.5,
+                            peak=23.3, peak_at=lambda m: 23.3, **changes)
+        self.assertTrue(check(45)["stop_now"])
+        self.assertTrue(check(65)["stop_now"])
+        self.assertIsNone(check(70))
+        self.assertIsNone(check(15))
+        self.assertIsNone(check(45, sunrise=True))
+        rows.pop()
+        self.assertIsNone(check(45))
+
     # Keep only the continuous pre-rise prefix. Related: start_learning.py.
     def test_saved_sunrise_prefix(self):
         row = dict(hold(), sunrise_saving=True, peak_confirmed=True)
