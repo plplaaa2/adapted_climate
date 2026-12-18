@@ -255,6 +255,14 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
                 setattr(runtime, attribute, original)
         self.assertTrue(runtime._tracker_restore_ready())
 
+    # Existing deadlines survive multiplier changes. Related: runtime.py.
+    async def test_preserve_saved_wait_with_zero_multiplier(self):
+        runtime = self.make_runtime(Settings(minimum_off_time=1800, minimum_off_multiplier=0))
+        state = {"actuator_observed": False, "actuator_changed_at": 9500.0,
+                 "minimum_off_until": 14000.0}
+        runtime._restore_operating_state(state, 1000.0, 10000.0, False, reset_off_wait=False)
+        self.assertEqual(runtime._minimum_off_until, 5000.0)
+
     async def test_climate_off_time_restored_only_for_confirmed_saved_off(self):
         runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800))
         runtime.climate_targets = (18, 30)

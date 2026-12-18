@@ -78,7 +78,7 @@ class HeatingRuntime(PredictiveOffControl):
         self._maximum_on_deadline: float | None = None
         self._runtime_limit_stop_pending = False
         # Extended after each confirmed ON→OFF edge: configured minimum is a
-        # floor, while a long floor-heating run gets twice its runtime to coast.
+        # floor, while a long floor-heating run gets a configurable interval to coast.
         self._minimum_off_until: float | None = None
         self._restored_climate_off_at: float | None = None
         self._reload_off_until = 0.0
@@ -1209,7 +1209,9 @@ class HeatingRuntime(PredictiveOffControl):
         self._minimum_off_until = max(self._minimum_off_until or 0.0, deadline) if extend else deadline
 
     def _minimum_off_duration(self, run_seconds: float) -> float:
-        return max(self.controller.settings.minimum_off_time, 2 * run_seconds)
+        # Apply the factor at confirmed OFF. Related: controller.py, config_flow.py.
+        settings = self.controller.settings
+        return max(settings.minimum_off_time, settings.minimum_off_multiplier * run_seconds)
 
     def _minimum_off_deadline(self) -> float:
         """Return the configured OFF deadline extended by the last ON runtime."""
