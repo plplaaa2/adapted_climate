@@ -72,6 +72,10 @@ MIN_INITIAL_MAX_ON_MINUTES = 30
 DEFAULT_INITIAL_MAX_ON_MINUTES = 60
 MAX_INITIAL_MAX_ON_MINUTES = 180
 CONF_MIN_OFF = "minimum_off_time"
+# Scale the previous run independently of the base wait. Related: controller.py, config_flow.py.
+CONF_MIN_OFF_MULTIPLIER = "minimum_off_multiplier"
+DEFAULT_MIN_OFF_MULTIPLIER = 2.0
+MAX_MIN_OFF_MULTIPLIER = 3.0
 CONF_SENSOR_TIMEOUT = "sensor_timeout"
 CONF_HEATER_UNAVAILABLE_GRACE = "heater_unavailable_grace"
 CONF_PEAK_OBSERVATION_HOURS = "peak_observation_hours"

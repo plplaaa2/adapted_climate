@@ -254,6 +254,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.runtime.controller.temperature = 23.9
             self.assertIsNone(self.runtime._wait_after_off(now + 6001, model))
 
+    # Cover the base floor and factor limits. Related: runtime.py, controller.py.
+    def test_minimum_off_multiplier(self):
+        for factor, expected in ((0, 1800), (0.5, 1800), (1.1, 3960), (3, 10800)):
+            settings = Settings.from_options({"minimum_off_time": 1800, "minimum_off_multiplier": factor})
+            self.assertAlmostEqual(self.make_runtime(settings)._minimum_off_duration(3600), expected)
+        for invalid in (-0.1, 3.1, 1.25, True):
+            with self.assertRaises(ValueError):
+                Settings.from_options({"minimum_off_multiplier": invalid})
+
     def test_off_peak_hold_overrides_minimum_off_restart(self):
         """A residual forecast must survive the minimum-OFF boundary."""
         from custom_components.adaptive_floor_heating.controller import Decision

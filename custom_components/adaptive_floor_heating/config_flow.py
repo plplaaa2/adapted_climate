@@ -33,6 +33,7 @@ from .const import (
     CONF_HEATER,
     CONF_MODE,
     CONF_MIN_OFF,
+    CONF_MIN_OFF_MULTIPLIER, MAX_MIN_OFF_MULTIPLIER,
     CONF_MIN_ON,
     CONF_OUTDOOR_TEMPERATURE_SENSOR,
     CONF_SUNRISE_WEATHER_ENTITY,
@@ -629,6 +630,8 @@ _OPERATING_TIME_FIELDS = (
     (CONF_MIN_ON, 0, 60, 0.01, "min"),
     (CONF_INITIAL_MAX_ON_MINUTES, MIN_INITIAL_MAX_ON_MINUTES, MAX_INITIAL_MAX_ON_MINUTES, 1, "min"),
     (CONF_MIN_OFF, MIN_CONFIG_MIN_OFF // 60, 60, 0.01, "min"),
+    # Share the runtime factor across setup and options. Related: controller.py, translations/*.json.
+    (CONF_MIN_OFF_MULTIPLIER, 0, MAX_MIN_OFF_MULTIPLIER, 0.1, "×"),
     (CONF_SENSOR_TIMEOUT, 60, 3600, 1, "s"),
     (CONF_HEATER_UNAVAILABLE_GRACE, 0, MAX_HEATER_UNAVAILABLE_GRACE, 1, "s"),
 )
@@ -702,6 +705,7 @@ def _summary_placeholders(options):
             CONF_MIN_ON: f"{_minutes(options[CONF_MIN_ON]):g}",
             CONF_INITIAL_MAX_ON_MINUTES: str(options[CONF_INITIAL_MAX_ON_MINUTES]),
             CONF_MIN_OFF: f"{_minutes(options[CONF_MIN_OFF]):g}",
+            CONF_MIN_OFF_MULTIPLIER: f"{options[CONF_MIN_OFF_MULTIPLIER]:.1f}",
             CONF_SENSOR_TIMEOUT: str(options[CONF_SENSOR_TIMEOUT]),
             CONF_HEATER_UNAVAILABLE_GRACE: str(options[CONF_HEATER_UNAVAILABLE_GRACE]),
         },
