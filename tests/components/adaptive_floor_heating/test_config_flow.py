@@ -150,9 +150,11 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(heating["step_id"], "operating_times")
         self.assertNotIn("cold_tolerance", {str(key) for key in heating["data_schema"].schema})
         self.assertEqual(heating["data_schema"]({})["minimum_off_time"], 60)
+        self.assertEqual(heating["data_schema"]({})["minimum_off_multiplier"], 2.0)
         self.assertEqual(heating["data_schema"]({})["minimum_on_time"], 15)
         times = await flow.async_step_operating_times({
             "minimum_on_time": 15, "minimum_off_time": 60, "sensor_timeout": 900,
+            "minimum_off_multiplier": 0.5,
         })
         self.assertEqual(times["step_id"], "preset_temperatures")
         sensors = await flow.async_step_preset_temperatures({
@@ -281,6 +283,7 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         result = await self.finish_setup(self.flow)
         self.assertEqual(result["type"], "create_entry")
         self.assertEqual(result["options"]["minimum_off_time"], 3600)
+        self.assertEqual(result["options"]["minimum_off_multiplier"], 0.5)
 
     async def test_options_save_only_after_final_confirmation(self):
         flow = self.flow_module.ConfigFlow.async_get_options_flow(None)
@@ -296,6 +299,8 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["errors"], {"minimum_off_time": "invalid_setting"})
         defaults = result["data_schema"]({})
         self.assertEqual(defaults["minimum_off_time"], 30.02)
+        self.assertEqual(defaults["minimum_off_multiplier"], 2.0)
+        defaults["minimum_off_multiplier"] = 0
         result = await flow.async_step_operating_times(defaults)
         self.assertEqual(result["step_id"], "preset_temperatures")
         result = await flow.async_step_preset_temperatures({"home_temperature": 24, "away_temperature": 19})
@@ -312,6 +317,7 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("return_temperature_sensor", result["description_placeholders"])
         result = await flow.async_step_confirm({"confirm": True})
         self.assertEqual(result["data"]["minimum_off_time"], 1801)
+        self.assertEqual(result["data"]["minimum_off_multiplier"], 0)
         self.assertEqual(result["data"]["minimum_on_time"], 900)
         self.assertEqual(result["data"]["cold_tolerance"], 0.5)
         self.assertEqual(result["data"]["hot_tolerance"], 0.5)

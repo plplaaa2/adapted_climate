@@ -5,6 +5,7 @@ from math import isfinite
 from typing import Any
 
 from .const import (
+    CONF_MIN_OFF_MULTIPLIER, DEFAULT_MIN_OFF_MULTIPLIER, MAX_MIN_OFF_MULTIPLIER,
     CONF_CLIMATE_COMMAND_WAIT, DEFAULT_CLIMATE_COMMAND_WAIT, MAX_CLIMATE_COMMAND_WAIT,
     CONF_COLD_TOLERANCE, CONF_HOT_TOLERANCE, CONF_MIN_OFF, CONF_MIN_ON,
     CONF_HEAT_HOT_TOLERANCE, DEFAULT_HEAT_HOT_TOLERANCE,
@@ -37,6 +38,8 @@ class Settings:
     initial_maximum_on_minutes: int = DEFAULT_INITIAL_MAX_ON_MINUTES
     # Climate confirmation delay. Related: config_flow.py, runtime.py.
     climate_command_wait: int = DEFAULT_CLIMATE_COMMAND_WAIT
+    # Preserve the legacy double wait for existing entries. Related: runtime.py, config_flow.py.
+    minimum_off_multiplier: float = DEFAULT_MIN_OFF_MULTIPLIER
 
     @classmethod
     def from_options(cls, options: dict[str, Any]) -> "Settings":
@@ -49,6 +52,7 @@ class Settings:
             (CONF_MIN_ON, 0, 3600, True),
             (CONF_INITIAL_MAX_ON_MINUTES, MIN_INITIAL_MAX_ON_MINUTES, MAX_INITIAL_MAX_ON_MINUTES, True),
             (CONF_MIN_OFF, 0, 3600, True),
+            (CONF_MIN_OFF_MULTIPLIER, 0, MAX_MIN_OFF_MULTIPLIER, False),
             (CONF_SENSOR_TIMEOUT, 60, 3600, True),
             (CONF_CLIMATE_COMMAND_WAIT, 1, MAX_CLIMATE_COMMAND_WAIT, True),
             (CONF_HEATER_UNAVAILABLE_GRACE, 0, MAX_HEATER_UNAVAILABLE_GRACE, True),
@@ -60,6 +64,7 @@ class Settings:
             value = options.get(key, getattr(cls(), key))
             if (isinstance(value, bool) or not isinstance(value, (int, float))
                     or not isfinite(value) or not lower <= value <= upper
+                    or (key == CONF_MIN_OFF_MULTIPLIER and value != round(value, 1))
                     or (integer and value != int(value))):
                 raise ValueError(key)
             values[key] = int(value) if integer else float(value)
