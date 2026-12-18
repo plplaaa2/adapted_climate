@@ -31,29 +31,13 @@ See the [setup guide](docs/setup.en.md) for sensor and device requirements.
 
 ## First run
 
-1. The initial mode is OFF. Check the connected indoor temperature and actual heater OFF state.
-2. Confirm basic operation with HEAT, then select AUTO. HOME/AWAY changes the target temperature.
-3. Runtime-based predictive OFF needs at least **three qualifying cycles** with actual runtime and a confirmed residual Peak. Basic control applies when evidence is insufficient.
-4. Select the room in the **바닥난방** sidebar panel to view control status, Prediction Analysis and Learning Analysis.
+Check the indoor temperature and confirm the heater is off in **OFF**. Test a full start and stop in **HEAT**, then switch to **AUTO**. Basic control works while AUTO learns. Predictive stopping needs at least three valid cycles.
 
-Minimum ON/OFF waits can delay requests. Climate control sends lower/upper setpoints to the existing thermostat, so check actual heating activity too. Wait until heating and residual/cooling observations have finished before updates or configuration reloads.
-
-Climate command confirmation delay is configurable in Options and defaults to 1 second. Indoor/outdoor temperature and selected weather sensors are checked at startup and every five minutes. One missed check reuses the last valid value.
-
-Two consecutive missed temperature checks stop heating and exclude the active learning cycle. See [Setup](docs/setup.en.md) and [Operation and learning](docs/operation.en.md) for details.
+Minimum run and rest times can delay switching. In Climate mode, a stop request lowers the thermostat setpoint. Check that heating actually stops.
 
 ## User guide
 
-See the [guide index](docs/README.en.md) for detailed instructions.
-
-Administrators can use **바닥난방 → Learning Analysis → Migration** to recheck past Peak timeouts, heater outages and sunrise-saving exclusions, and to recalculate outdoor temperature bands. See the [recovery requirements](docs/maintenance.en.md#learning-history-migration).
-
-| Guide | Contents |
-| --- | --- |
-| [Setup](docs/setup.en.md) | Control types, entity requirements, defaults and first-run checks |
-| [Operation and learning](docs/operation.en.md) | Predictive control, initial learning, Peak confirmation and sunrise saving |
-| [Maintenance](docs/maintenance.en.md) | Options, updates, backups, retention, recovery and reset |
-| [Troubleshooting](docs/troubleshooting.en.md) | Heating waits, excluded cycles, faults and diagnostic JSON exports |
+[Quick start](docs/README.en.md) · [Setup](docs/setup.en.md) · [Operation and learning](docs/operation.en.md) · [Troubleshooting](docs/troubleshooting.en.md) · [Maintenance](docs/maintenance.en.md)
 
 ## Development tests
 

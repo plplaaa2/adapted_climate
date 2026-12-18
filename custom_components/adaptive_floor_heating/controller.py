@@ -126,21 +126,28 @@ class ThermostatController:
             raise ValueError("Target temperature must be between 18 and 30°C")
         self.target = round(float(value), 1)
 
-    # Recover AUTO while the actuator still observes its OFF deadline; related: runtime.py, storage.py.
+    # Clear external override independently of restart cooldown; related: runtime.py, storage.py.
     def set_mode(self, mode: str, now: float, heater: bool | None, changed_at: float) -> None:
         """Clear an eligible fault when the user selects HEAT or AUTO."""
         if mode not in ("off", "heat", "auto"):
             raise ValueError("Only OFF, HEAT and AUTO are supported")
         if mode in ("heat", "auto") and self.faults:
-            resume_auto = (mode == "auto" and self.auto_external_override
-                           and self.faults == {"external_override"})
+            resume_external = self.faults == {"external_override"}
             if (not self.sensor_ready(now) or heater is not False
-                    or (not resume_auto and now - changed_at < self.settings.minimum_off_time)
+                    or (not resume_external and now - changed_at < self.settings.minimum_off_time)
                     or ("overheat" in self.faults and self.temperature > OVERHEAT_RESET)):
                 raise ValueError("Wait for valid temperature, confirmed OFF and the minimum OFF time")
             self.faults.clear()
             self.auto_external_override = False
         self.mode = mode
+
+    # Share mode-specific stop thresholds with learning and prediction; related: runtime.py.
+    def stop_tolerance(self, mode: str | None = None) -> float:
+        mode = self.mode if mode is None else mode
+        return self.settings.heat_hot_tolerance if mode == "heat" else self.settings.hot_tolerance
+
+    def stop_target(self, mode: str | None = None, *, sunrise: bool = False) -> float:
+        return self.target if sunrise else self.target + self.stop_tolerance(mode)
 
     # Accept an AUTO stop target from daylight saving; related: runtime.py.
     def decide(self, now: float, heater: bool | None, changed_at: float,
@@ -163,18 +170,14 @@ class ThermostatController:
         if not ready or heater is None or not self.startup_off_seen:
             if (startup_hold and heater is True and self.startup_off_seen
                     and self.temperature is not None):
-                hot_tolerance = (self.settings.heat_hot_tolerance if self.mode == "heat"
-                                 else self.settings.hot_tolerance)
-                stop_target = (self.target + hot_tolerance
+                stop_target = (self.stop_target()
                                if heating_stop_target is None else heating_stop_target)
                 if self.temperature >= stop_target:
                     return Decision(False, "IDLE")
                 return Decision(True, "STARTUP_HOLD")
             return Decision(False, "STARTUP")
         if heater:
-            hot_tolerance = (self.settings.heat_hot_tolerance if self.mode == "heat"
-                             else self.settings.hot_tolerance)
-            stop_target = self.target + hot_tolerance if heating_stop_target is None else heating_stop_target
+            stop_target = self.stop_target() if heating_stop_target is None else heating_stop_target
             if self.temperature >= stop_target:
                 end = changed_at + self.settings.minimum_on_time
                 return Decision(True, "WAIT_MIN_ON", end) if now < end else Decision(False, "IDLE")

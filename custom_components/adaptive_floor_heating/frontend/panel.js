@@ -11,16 +11,44 @@ function afhForecastModel(forecast) {
 function afhOffControlText(control, english) {
   if (!control || !Number.isInteger(control.comparable_cycles)) return [];
   const actions = english
-    ? {early_off:"Stopped before schedule",plan_off:"Stopped on schedule",keep_plan:"Scheduled stop retained",base_control:"Basic temperature control"}
-    : {early_off:"예정 시각보다 일찍 정지",plan_off:"기존 OFF 계획에 따라 정지",keep_plan:"기존 OFF 계획 유지",base_control:"기본 온도 제어"};
+    ? {extend_plan:"Schedule extended",buffered:"Command deferred",override_off:"Control override OFF",early_off:"Stopped before schedule",plan_off:"Stopped on schedule",keep_plan:"Scheduled stop retained",base_control:"Basic temperature control"}
+    : {extend_plan:"예약 연장",buffered:"명령 대기",override_off:"우선 제어로 정지",early_off:"예정 시각보다 일찍 정지",plan_off:"기존 OFF 계획에 따라 정지",keep_plan:"기존 OFF 계획 유지",base_control:"기본 온도 제어"};
   const reasons = english
-    ? {BELOW_MEASURED_RUNTIME:"Waiting for the measured runtime floor",NO_RUNTIME_PLAN:"No runtime plan",BELOW_TARGET:"Predicted peak below target"}
-    : {BELOW_MEASURED_RUNTIME:"실측 근거의 최소 가동시간 대기",NO_RUNTIME_PLAN:"가동시간 계획 없음",BELOW_TARGET:"예상 최고온도가 목표 미만"};
+    ? {EXTENSION_LIMIT:"Extension limit reached",MAXIMUM_RUNTIME_LIMIT:"Maximum runtime limit",BELOW_MEASURED_RUNTIME:"Waiting for the measured runtime floor",NO_RUNTIME_PLAN:"No runtime plan",BELOW_TARGET:"Predicted peak below target"}
+    : {EXTENSION_LIMIT:"누적 연장 한도 도달",MAXIMUM_RUNTIME_LIMIT:"최대 연속 가동시간 제한",BELOW_MEASURED_RUNTIME:"실측 근거의 최소 가동시간 대기",NO_RUNTIME_PLAN:"가동시간 계획 없음",BELOW_TARGET:"예상 최고온도가 목표 미만"};
   const count = control.comparable_cycles;
   const comparable = english ? `Comparable cycles: ${count}` : `유사 사례 ${count}회`;
-  const reason = control.forecast_available ? reasons[control.reason]
-    : english ? "Residual prediction withheld" : "잔열 예측 보류";
-  return [actions[control.action], comparable, reason].filter(Boolean);
+  // Explain missing interpolation from the actual forecast; related: peak_prediction.py.
+  const withheld = english
+    ? {INVALID_DURATION_OR_INPUT:"Duration or input unavailable",TOO_FEW_CYCLES:"Fewer than three cycles",NO_NEARBY_CYCLES:"No similar durations",NO_DURATION_BRACKET:"Cannot interpolate at this duration"}
+    : {INVALID_DURATION_OR_INPUT:"가동시간 또는 입력 조건 미충족",TOO_FEW_CYCLES:"완료 표본 3회 미만",NO_NEARBY_CYCLES:"유사 가동시간 표본 없음",NO_DURATION_BRACKET:"현재 가동시간에서 공통곡선 보간 불가"};
+  const reason = reasons[control.reason] || (!control.forecast_available && (withheld[control.reason] ||
+    (english ? "Residual prediction withheld" : "잔열 예측 보류")));
+  // Use the exact budget considered by control; related: predictive_off_control.py.
+  const parts = [actions[control.action], comparable, reason].filter(Boolean);
+  const countAccepted = control.reserved_runtime_shutdown_limits?.accepted_cycles;
+  if (Number.isFinite(control.extension_minutes) && Number.isFinite(control.extension_limit) && Number.isFinite(control.extension_remaining)) {
+    const countText = Number.isInteger(countAccepted) ? countAccepted : "—";
+    const budget = [control.extension_minutes, control.extension_limit, control.extension_remaining].map(n => n.toFixed(2));
+    parts.push(english ? `Accepted cycles ${countText} · extension ${budget[0]} / ${budget[1]} min · remaining ${budget[2]} min`
+      : `누적 학습 ${countText}회 · 연장 ${budget[0]} / 한도 ${budget[1]}분 · 잔여 ${budget[2]}분`);
+    if (Number.isFinite(control.peak_deficit)) parts.push((english ? "Peak deficit " : "예상 미달 ") + control.peak_deficit.toFixed(2) + "°C");
+    if (control.extension_minutes > 0) parts.push((english ? "Final plan " : "연장 후 예약 ") + control.planned_minutes.toFixed(2) + (english ? " min" : "분"));
+  }
+  return parts;
+}
+
+// Stored advance is relative to the final deadline; related: runtime.py, storage.py.
+function afhStopTiming(record, english) {
+  const used = record.off_control?.extension_minutes || 0;
+  const describe = (name, delta) => {
+    const amount = Math.abs(delta).toFixed(1);
+    if (!Number(amount)) return english ? `Stop requested on ${name} schedule` : `${name} 예약과 동일`;
+    return english ? `Stop requested ${amount} min ${delta > 0 ? "before" : "after"} ${name} schedule`
+      : `${name} 예약보다 ${amount}분 ${delta > 0 ? "일찍" : "늦게"} 정지 요청`;
+  };
+  const initial = describe(english ? "initial" : "초기", record.advance_minutes - used);
+  return used ? initial + " · " + describe(english ? "final" : "최종", record.advance_minutes) : initial;
 }
 // Show what set the reserved runtime; related: runtime.py and storage.py.
 function afhRuntimePlanEvidence(control, english) {
@@ -31,7 +59,7 @@ function afhRuntimePlanEvidence(control, english) {
     : {model:"모델 계산값 적용",shortfall:"목표 미달 보정 적용",configured_minimum:"설정 최소 가동시간 적용",average_floor:"평균 가동시간 하한 적용",measured_support:"실측 가동시간 하한 적용",long_term_bracket:"장기 학습 가동시간 하한 적용"};
   const reason = Object.hasOwn(reasons, limits.planned_by) ? reasons[limits.planned_by] : null;
   if (!reason) return null;
-  const model = limits.model_minutes.toFixed(1), planned = control.planned_minutes.toFixed(1);
+  const model = limits.model_minutes.toFixed(1), planned = (control.original_planned_minutes ?? control.planned_minutes).toFixed(1);
   const plan = english ? `Model estimate ${model} min → ${reason} → planned stop ${planned} min`
     : `모델 계산 ${model}분 → ${reason} → 정지 계획 ${planned}분`;
   if (!Number.isFinite(limits.shortfall_relief_minutes) || limits.shortfall_relief_minutes <= 0) return plan;
@@ -39,7 +67,7 @@ function afhRuntimePlanEvidence(control, english) {
   return plan + (english ? ` · Shortfall floor eased by ${relief} min` : ` · 미달 보정 하한 ${relief}분 완화`);
 }
 // Format the same live ON evidence on both tabs; related: runtime.py, climate.py.
-function afhStartPredictionText(start, unit) {
+function afhStartPredictionText(start, unit, learning, english) {
   if (!start) return "확인 불가";
   const status = {
     disabled:"꺼짐", inactive:"AUTO 운전 대기", heating:"난방 중", blocked:"가동 조건 충족 대기",
@@ -54,6 +82,11 @@ function afhStartPredictionText(start, unit) {
   };
   const reason = start.status === "insufficient_data" ? reasons[start.reason] : null;
   const parts = [reason ? `${reason} · 기본 시작 기준 사용` : status[start.status] || "대기"];
+  // Display the actuator gate separately from the threshold result. Related: runtime.py.
+  const commands = english
+    ? {requested:"ON requested", pending:"Awaiting ON confirmation", buffered:"ON deferred", overridden:"ON suppressed"}
+    : {requested:"난방 시작 요청", pending:"난방 시작 확인 대기", buffered:"난방 시작 명령 보류", overridden:"난방 시작 취소"};
+  if (commands[start.command]) parts.push(commands[start.command]);
   const factor = unit === "°F" ? 1.8 : 1, offset = unit === "°F" ? 32 : 0;
   const temperature = value => `${(value * factor + offset).toFixed(2)} ${unit}`;
   if (Number.isFinite(start.predicted_minimum)) parts.push(`예상 최저 ${temperature(start.predicted_minimum)}`);
@@ -61,13 +94,35 @@ function afhStartPredictionText(start, unit) {
   if (Number.isFinite(start.response_delay_minutes)) parts.push(`반응 지연 ${Number(start.response_delay_minutes.toFixed(1))}분`);
   const groups = {WARM:"온화", NORMAL:"보통", COLD:"추움", VERY_COLD:"매우 추움"};
   const group = groups[start.outdoor_group];
-  if (start.cooling_source === "outdoor") parts.push(`외기별 냉각 (${group || "현재 구간"})`);
-  if (start.cooling_source === "global") parts.push(group ? `공통 냉각 (외기 ${group} 구간 근거 부족)` : "공통 냉각");
+  // Show the selected cooling basis and widest interval radius. Related: start_learning.py.
+  if (start.delay_source === "minimum") parts.push(english ? "Time to minimum" : "최저점 도달 기준");
+  if (start.cooling_basis === "below_target" || (start.cooling_basis === "peak" && start.cooling_source === "outdoor" && Number.isFinite(start.outdoor_radius))) {
+    parts.push(start.cooling_basis === "below_target" ? (english ? "Below-target cooling" : "목표 이하 냉각")
+      : (english ? "Cooling from peak" : "최고점 기준 냉각"));
+    const radius = Number.isFinite(start.outdoor_radius) ? (start.outdoor_radius * factor).toFixed(1) : null;
+    parts.push(radius ? (english ? `Outdoor up to ±${radius} ${unit}` : `외기 최대 ±${radius} ${unit}`)
+      : (english ? "Common curve" : "공통 냉각"));
+    if (Number.isInteger(start.minimum_samples)) parts.push(english ? `At least ${start.minimum_samples} cycles per interval` : `구간별 최소 ${start.minimum_samples}회`);
+    if (start.cooling_basis === "peak") parts.push(english ? "Cooling from peak" : "최고점 기준 냉각");
+  } else {
+    if (start.cooling_source === "outdoor") parts.push(`외기별 냉각 (${group || "현재 구간"})`);
+    if (start.cooling_source === "global") parts.push(group ? `공통 냉각 (외기 ${group} 구간 근거 부족)` : "공통 냉각");
+  }
   if (start.cooling_source === "slope") parts.push("최근 온도 변화율");
   const layers = {blended:"장기+최근 학습", long_term:"장기 학습", current:"최근 학습", legacy:"기존 평균"};
   const used = Array.isArray(start.cooling_layers) ? start.cooling_layers.map(layer => layers[layer]).filter(Boolean) : [];
   if (used.length) parts.push(`${used.join(" / ")}${used.length > 1 ? " (5분 구간별)" : ""}`);
   if (Number.isFinite(start.cooling_delta) && start.cooling_delta < 0) parts.push(`예상 하락 ${(-start.cooling_delta * factor).toFixed(2)} ${unit}`);
+  // Report paired ON observations without applying feedback. Related: climate.py, curve_storage.py.
+  const last = learning?.last;
+  if (Number.isFinite(last?.request?.predicted_minimum) && Number.isFinite(last.actual_minimum)) {
+    const pair = `${temperature(last.request.predicted_minimum)} → ${temperature(last.actual_minimum)}`;
+    parts.push(english ? `Last predicted → observed minimum ${pair}` : `직전 예상 → 실제 최저 ${pair}`);
+    if (Number.isFinite(learning.mae)) {
+      const error = (learning.mae * factor).toFixed(2);
+      parts.push(english ? `MAE ${error} ${unit} over ${learning.comparisons} starts` : `평균 절대오차 ${error} ${unit} (${learning.comparisons}회)`);
+    }
+  }
   return parts.join(" · ");
 }
 
@@ -298,7 +353,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .analysis-intro button { border:1px solid var(--divider-color,#e1e6ec); color:var(--primary-text-color,#253549); }
         .learning-action-row { display:flex; gap:8px; }
         .learning-action-row button { flex:none; white-space:nowrap; }
-        .learning-download-status:empty, .learning-reset-status:empty, .learning-migration-status:empty { display:none; }
+        .learning-download-status:empty, .learning-reset-status:empty { display:none; }
         .room-actions button.learning-reset, .learning-reset-confirm { color:var(--error-color,#b3261e); }
         .learning-reset-dialog { box-sizing:border-box; width:min(420px,calc(100% - 32px)); padding:22px; border:1px solid var(--divider-color,#e1e6ec); border-radius:var(--panel-radius); background:var(--card-background-color,#fff); color:var(--primary-text-color,#253549); }
         .learning-reset-dialog::backdrop { background:rgb(0 0 0 / 40%); }
@@ -347,6 +402,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .analysis-bucket-chart .grid { stroke:var(--divider-color,#e1e6ec); }
         .analysis-bucket-chart .actual { stroke:var(--primary-color,#03a9f4); stroke-width:2; fill:none; }
         .analysis-curves { margin:20px 0; }
+        /* Align learning cards and collapse the common curve by default; related: test_learning_frontend.cjs. */
+        #learning { display:grid; gap:var(--panel-space); }
+        #learning > .analysis-intro, #learning > .analysis-summary, #learning > .analysis-curves { margin:0; }
+        #learning .common-on summary h2 { display:inline; margin:0; }
         #learning details>summary { cursor:pointer; padding:12px 0; min-height:44px; }
         .analysis-technical { border-top:1px solid var(--divider-color,#e1e6ec); margin-top:12px; }
         .analysis-technical .analysis-subheading { margin-top:12px; }
@@ -447,8 +506,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       value?.previousElementSibling?.remove();
       value?.remove();
     }
-    models.querySelector('[data-prediction="curve-confidence"]').previousElementSibling.textContent = "최근 보정 비교 점수";
-    models.querySelector('[data-prediction="comparison-count"]').previousElementSibling.textContent = "최근 보정 비교 횟수";
+    models.querySelector('[data-prediction="curve-confidence"]').previousElementSibling.textContent = "최근 예측 비교 점수";
+    models.querySelector('[data-prediction="comparison-count"]').previousElementSibling.textContent = "최근 예측 비교 횟수";
     this.shadowRoot.querySelector(".menu").addEventListener("click", () => {
       this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true }));
     });
@@ -586,6 +645,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if (request && resetDialog.returnValue === "reset") this.resetLearning(request);
     });
     learningRoot.querySelector(".analysis-workspace").before(curveBox);
+    // Present the ON-only aggregate without changing prediction or control; related: curve_api.py.
+    curveBox.insertAdjacentHTML("afterend", '<article class="box common-on"><details><summary><h2>공통 난방 곡선</h2></summary><p>장기 곡선 참고값은 초기값 하나로 평균에 반영하며 ON 관측 횟수에는 포함하지 않습니다.</p><p>난방 예측이나 정지 제어에는 사용하지 않습니다.</p><div class="common-on-content"></div></details></article>');
     // Keep the regular actions together and expose retries only on query failures.
     // Related: refreshVisibleLearning, loadCycles and test_learning_frontend.cjs.
     const actions = learningRoot.querySelector(".analysis-intro>div:last-child");
@@ -651,13 +712,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       button.title = label;
       button.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19 9h-4V3H9v6H5l7 7zM5 18v3h14v-3z"/></svg>';
     }
-    const migration = document.createElement("button");
-    migration.type = "button";
-    migration.className = "learning-migration";
-    migration.textContent = "마이그레이션";
-    migration.addEventListener("click", () => this.migrateLearning());
-    learningRoot.insertAdjacentHTML("afterbegin", '<p class="learning-migration-status" role="status"></p>');
-    roomActions.append(refresh, predictionDownload, download, migration, this.shadowRoot.querySelector(".learning-reset"));
+    roomActions.append(refresh, predictionDownload, download, this.shadowRoot.querySelector(".learning-reset"));
     this.shadowRoot.querySelector(".room-row").append(roomActions);
     this.syncRoomActions();
     this.startGraphLifecycle();
@@ -876,7 +931,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.syncHistory();
     this.syncLearning();
     this.renderLearningReset();
-    this.renderLearningMigration();
     this.syncSensors();
     this.drawHistory();
   }
@@ -889,7 +943,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const put=(key,value)=>{const node=root.querySelector(`[data-learning-summary="${key}"]`);if(node)node.textContent=value;};
     const model = AFH_OFF_MODEL_LABELS[attrs.active_off_model ?? attrs.off_model];
     const validationLabel = root.querySelector('[data-learning-summary="validation"]').previousElementSibling;
-    validationLabel.textContent = !unavailable && model ? `${model} 최근 보정 비교` : "예상 최고점 최근 보정 비교";
+    validationLabel.textContent = !unavailable && model ? `${model} 최근 예측 비교` : "예상 최고점 최근 예측 비교";
     const ready=(count,minimum)=>`${count} / ${minimum}회 · ${count>=minimum?"표본 기준 충족":"수집 중"}`;
     if(!summary){for(const key of ["accepted","excluded","result","updated","base","outdoor","outdoor-range","reaction","validation"])put(key,"정보 없음");return;}
     put("accepted",`난방 ${summary.normal_heating_cycles}회 · 냉각 ${summary.cooling_segments}구간`);
@@ -899,7 +953,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     for(const key of ["base","outdoor","reaction"])put(key,ready(summary[`${key}_samples`],summary[`${key}_minimum`]));
     const absolute=value=>(unit==="°F"?value*1.8+32:value).toFixed(1);
     const range=summary.outdoor_range;put("outdoor-range",Array.isArray(range)&&range.length===2?`${absolute(range[0])} ~ ${absolute(range[1])} ${unit}`:"아직 기록 없음");
-    put("validation",summary.comparison_count&&numeric(summary.mean_absolute_error)?`${summary.comparison_count}회 · 평균 절대오차 ${(summary.mean_absolute_error*(unit==="°F"?1.8:1)).toFixed(2)} ${unit}`:"최근 보정 비교 기록 없음");
+    put("validation",summary.comparison_count&&numeric(summary.mean_absolute_error)?`${summary.comparison_count}회 · 평균 절대오차 ${(summary.mean_absolute_error*(unit==="°F"?1.8:1)).toFixed(2)} ${unit}`:"최근 예측 비교 기록 없음");
   }
 
   // Explain missing forecast values from the published diagnostic sensors without running prediction.
@@ -933,28 +987,24 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const onEnabled = typeof attrs.prediction_on === "boolean" ? attrs.prediction_on
       : ({on:true,off:false})[this.selector("prediction_mode")?.state.state];
     put("mode", unavailable || onEnabled === undefined ? "확인 불가" : onEnabled ? "켜짐" : "꺼짐");
-    put("start-evidence", afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit));
+    put("start-evidence", afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit, attrs.start_learning, /^en/i.test(this._hass?.language || this._hass?.locale?.language || "")));
     // Show the retained runtime plan alongside the active decision model; related: climate.py, runtime.py.
-    const initialMinutes = attrs.runtime_off_plan?.planned_minutes;
+    const initialMinutes = attrs.runtime_off_plan?.original_planned_minutes ?? attrs.runtime_off_plan?.planned_minutes;
     const activeLabel = AFH_OFF_MODEL_LABELS[activeModel] || "해당 없음";
     put("active-off-model", activeModel && numeric(initialMinutes)
       ? `${activeLabel} · 초기 가동 계획 ${initialMinutes.toFixed(1)}분` : activeLabel);
     put("last-off-model", AFH_OFF_MODEL_LABELS[afhForecastModel(last)] || "기록 없음");
     const lastDetails = last ? [`예상 최고 ${temperature(last.predictions.curve)}`] : [];
     if (numeric(last?.decision_target)) lastDetails.unshift(`목표 ${temperature(last.decision_target)}`);
-    if (numeric(last?.advance_minutes)) {
-      const difference = Math.abs(last.advance_minutes).toFixed(1);
-      lastDetails.push(Number(difference) === 0 ? "초기 예약과 동일" :
-        `초기 예약보다 ${difference}분 ${last.advance_minutes > 0 ? "일찍" : "늦게"} 정지 요청`);
-    }
     const lastControl = !unavailable ? off.off_control : null;
     const english = /^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
+    if (numeric(last?.advance_minutes)) lastDetails.push(afhStopTiming(last, english));
     if (lastControl) {
       const planEvidence = afhRuntimePlanEvidence(lastControl, english);
       if (planEvidence) {
         lastDetails.push(planEvidence);
       } else if (numeric(lastControl.planned_minutes)) {
-        const initial = lastControl.planned_minutes.toFixed(1);
+        const initial = (lastControl.original_planned_minutes ?? lastControl.planned_minutes).toFixed(1);
         lastDetails.push(english ? `Initial runtime: ${initial} min` : `초기 가동 계획 ${initial}분`);
       }
       lastDetails.push(...afhOffControlText(lastControl, english));
@@ -995,12 +1045,20 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const runtimeDetails = root.querySelector("[data-runtime-details]");
     runtimeDetails.replaceChildren();
     const range = current?.runtime_curve_range;
+    // Render the control gate including recovered shortfall. Related: predictive_off_control.py.
+    const earlyFloor = attrs.hybrid_control_support?.early_minimum_minutes ?? current?.off_control?.early_minimum_minutes;
     const runtimeRows = current ? [
       ["현재까지 가동시간", numeric(current.elapsed_heating_minutes) ? `${current.elapsed_heating_minutes.toFixed(0)}분` : "정보 없음"],
+      // Distinguish the fixed original reservation from hybrid extensions; related: predictive_off_control.py, storage.py.
+      ...(numeric(activeReservation?.extension_minutes) ? [[english ? "Forecast shortfall extension" : "예측 미달 연장", english
+        ? `${activeReservation.extension_minutes.toFixed(2)} min · initial plan ${activeReservation.original_planned_minutes.toFixed(1)} min`
+        : `${activeReservation.extension_minutes.toFixed(2)}분 · 최초 예약 ${activeReservation.original_planned_minutes.toFixed(1)}분`]] : []),
       ["학습된 온도 상승 지연", numeric(current.rise_start_delay_minutes) ? `${current.rise_start_delay_minutes.toFixed(0)}분` : "정보 없음"],
       ["외기 조건", current.outdoor_bucket ? `${outdoorLabels[current.outdoor_bucket] || current.outdoor_bucket} · ${current.outdoor_conditioned ? (current.off_control && source !== "long_term" ? "외기 유사도 가중" : "구간 학습 적용") : "전체 학습 사용"}` : "외기 정보 없음"],
       ["학습 가동시간 범위", numeric(range?.minimum_heating_minutes) && numeric(range?.maximum_heating_minutes) ? `${range.minimum_heating_minutes.toFixed(0)}~${range.maximum_heating_minutes.toFixed(0)}분` : "정보 없음"],
-      ["예측 정지 최소 가동시간", numeric(current.runtime_control_minimum) ? `${Math.max(current.runtime_control_minimum,current.shortfall_minimum||0).toFixed(1)}분 이후` : "정보 없음"],
+      [english ? "Earliest predictive stop" : "예측 정지 최소 가동시간", numeric(earlyFloor)
+        ? (english ? `After ${earlyFloor.toFixed(1)} min` : `${earlyFloor.toFixed(1)}분 이후`)
+        : numeric(current.runtime_control_minimum) ? `${Math.max(current.runtime_control_minimum,current.shortfall_minimum||0).toFixed(1)}분 이후` : "정보 없음"],
       ["학습 범위", current.runtime_extrapolated ? "범위 밖 · 참고용" : "범위 안"],
       ["정상 학습 사이클", numeric(current.accepted_cycles) ? `${current.accepted_cycles}회` : "정보 없음"],
     ] : [["계산 근거", "예측 근거 수집 중"]];
@@ -1015,7 +1073,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const currentBreakdown = current?.peak_forecast ?? (!heating ? off.peak_forecast : null)
       ?? current?.residual_preview ?? (!heating ? off.residual_preview : null);
     const weighted = currentBreakdown?.kind === "weighted_residual_v1";
-    const previewOnly = weighted && !(current?.peak_forecast ?? (!heating ? off.peak_forecast : null));
+    const previewOnly = !(current?.peak_forecast ?? (!heating ? off.peak_forecast : null));
     const peakDetails = root.querySelector(".peak-details");
     peakDetails.hidden = !currentBreakdown;
     peakDetails.querySelector("summary").textContent = heating ? "난방 최고점 예측 계산 방식" : "마지막 정지 예측 계산 내역";
@@ -1034,27 +1092,42 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     } else if(currentBreakdown){
       const breakdown=currentBreakdown;
       const list=document.createElement("dl");
-      for(const [label,value,absolute] of [["기준 실내온도",breakdown.temperature,true],[usedModel === "hybrid" ? "가동시간별 잔열" : "기본 잔열",breakdown.base_residual,false],["외기 보정",breakdown.outdoor_correction,false],["난방 반응 보정",breakdown.reaction_correction,false],["최근 오차 보정",breakdown.error_correction,false],["보정 한도 조정",breakdown.limit_correction,false],["최종 예상 Peak",breakdown.predicted_peak,true]]){
+      const labels = english ? ["Indoor temperature", "Duration residual", "Outdoor correction (±0.3°C)", "Heating response correction (±0.3°C)", "Previous error correction (±0.5°C)", "Correction and residual limits", previewOnly ? "Reference predicted peak" : "Final predicted Peak"] : ["기준 실내온도", "가동시간별 잔열", "외기 보정 (±0.3°C)", "난방 반응 보정 (±0.3°C)", "최근 오차 보정 (±0.5°C)", "보정 및 잔열 한도 조정", previewOnly ? "참고용 예상 최고온도" : "최종 예상 Peak"];
+      if (breakdown.kind === "additive_v1") labels[1] = english ? "Base residual" : "기본 잔열";
+      for(const [label,value,absolute] of [[labels[0],breakdown.temperature,true],[labels[1],breakdown.base_residual,false],[labels[2],breakdown.outdoor_correction,false],[labels[3],breakdown.reaction_correction,false],[labels[4],breakdown.error_correction,false],[labels[5],breakdown.limit_correction,false],[labels[6],breakdown.predicted_peak,true]]){
+        if (label === labels[4] && !numeric(value)) continue;
         const term=document.createElement("dt"),amount=document.createElement("dd");term.textContent=label;amount.textContent=absolute?temperature(value):error(value);list.append(term,amount);
       }
       const note=document.createElement("p");note.textContent=`정상 완료 ${breakdown.sample_count}회 · 유사 가동시간 ${breakdown.nearby_samples}회 · 외기 근거 ${breakdown.outdoor_samples}회. `+({missing:"외기 입력 없음: 외기 보정 0.",untrained:"외기 학습 부족: 외기 보정 0.",extrapolated:"외기가 학습 범위 밖입니다. 외기 보정은 제한 적용되며 해당 기온의 정확도는 미검증입니다.",learned:"외기는 관측된 학습 범위 안입니다. 보정 효과는 완료 Peak로 검증합니다."}[breakdown.outdoor_status]||"");
+      note.textContent += breakdown.calibration_samples < 4 ? " 난방 반응 근거 부족: 반응 보정 0." : "";
+      note.textContent += " 전체 보정 ±0.5°C, 최종 잔열 0~5°C.";
+      if (english) note.textContent = `Completed ${breakdown.sample_count} · Similar duration ${breakdown.nearby_samples} · Outdoor samples ${breakdown.outdoor_samples}. ` + ({missing:"Outdoor input missing: correction is zero.",untrained:"Insufficient outdoor evidence: correction is zero.",learned:"Outdoor correction supported by observations."}[breakdown.outdoor_status] || "") + (breakdown.calibration_samples < 4 ? " Insufficient heating response evidence: correction is zero." : "") + " Total correction ±0.5°C; final residual 0–5°C.";
+      // Show the selected weather band separately from all observations; related: peak_prediction.py.
+      if (numeric(breakdown.outdoor_selected_samples)) {
+        const radius = numeric(breakdown.outdoor_radius) ? ` ±${breakdown.outdoor_radius}°C` : "";
+        note.textContent += english ? ` Outdoor correction${radius} used ${breakdown.outdoor_selected_samples} samples.`
+          : ` 외기 보정${radius} 적용 표본 ${breakdown.outdoor_selected_samples}회.`;
+      }
       sumBox.append(list,note);
     }
     if (unavailable) explanation.textContent = "Climate 상태를 사용할 수 없어 현재 예측 판단을 표시할 수 없습니다.";
     else if (status === "fault") explanation.textContent = "센서 또는 제어 오류를 확인하세요.";
     else if (heating && fallback === "PREVIOUS_HEATING_SHORTFALL") explanation.textContent = "유사 조건의 이전 운전에서 목표에 미달해 예측 정지를 보류합니다.";
     else if (heating && status === "minimum_on") explanation.textContent = "최소 가동시간이 끝날 때까지 예측 정지를 보류합니다.";
-    else if (heating && fallback === "CURVE_STORAGE_ERROR") explanation.textContent = "학습 저장소를 사용할 수 없어 기본 온도 제어를 사용합니다.";
+    else if (heating && !numeric(initialMinutes) && fallback === "CURVE_STORAGE_ERROR") explanation.textContent = "학습 저장소를 사용할 수 없어 기본 온도 제어를 사용합니다.";
     else if (heating && attrs.hybrid_control_support?.forecast_available === false) explanation.textContent =
       numeric(initialMinutes) ? "잔열 예측 근거가 부족해 기존 OFF 계획을 유지합니다." : "잔열 예측 근거가 부족해 기본 온도 제어를 사용합니다.";
     else if (heating && (fallback === "INSUFFICIENT_OFF_MODEL_DATA" || fallback === "INSUFFICIENT_RUNTIME_SAMPLES")) explanation.textContent = "이번 회차의 OFF 모델에 필요한 학습 근거가 부족해 기본 온도 제어를 사용합니다.";
     else if (current?.runtime_extrapolated) explanation.textContent = activeReservation
       ? "현재 최고온도 표시값은 참고용입니다. 학습 범위 안에서 계산한 종료 예약은 유지합니다."
       : "실제 가동시간이나 목표 최고온도가 학습 범위를 벗어났습니다. 표시값은 참고용이며 기본 온도 제어를 사용합니다.";
-    else if (weighted && heating) explanation.textContent = "가동시간과 외기가 비슷한 사례의 잔열을 가중평균한 예측입니다.";
-    else if (currentBreakdown && heating) explanation.textContent = usedModel === "hybrid"
-      ? "가동시간별 잔열 곡선에 외기·난방 반응·오차 보정을 더한 예측입니다."
-      : "유사 가동시간의 잔열 가중평균에 외기·난방 반응·오차 보정을 더한 예측입니다.";
+    else if (weighted && heating) explanation.textContent = "가동시간이 비슷한 회차의 잔열을 가중평균합니다. 외기 근거가 부족하면 공통 이력을 사용합니다.";
+    // Read the forecast version directly, including runtime previews. Related: peak_prediction.py.
+    else if (currentBreakdown && heating) explanation.textContent = currentBreakdown.kind === "additive_v1"
+      ? (english ? "Historical weighted average of residual heat with the corrections recorded at the time."
+        : "이전 방식으로 계산한 잔열 가중평균과 당시 적용된 보정값을 표시합니다.")
+      : (english ? "Outdoor and heating response adjustments use the shared residual curve. Errors are recorded for accuracy statistics only."
+        : "가동시간별 공통 잔열 곡선에 외기·난방 반응 보정을 더합니다. 예측 오차는 정확도 통계에만 사용합니다.");
     else if (shownLast) explanation.textContent = status === "waiting_peak"
       ? "정지 당시 저장한 예측이며 실제 최고온도를 확인하는 중입니다."
       : "정지 당시 저장한 예측입니다.";
@@ -1376,7 +1449,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         if (planEvidence) {
           metadata.push([english ? "Runtime plan basis" : "정지 계획 근거", planEvidence]);
         } else if (numeric(control.planned_minutes)) {
-          const minutes = control.planned_minutes.toFixed(1);
+          const minutes = (control.original_planned_minutes ?? control.planned_minutes).toFixed(1);
           metadata.push(["초기 OFF 계획",english ? `${minutes} min` : `${minutes}분`]);
         }
         for (const [label,value] of metadata) {
@@ -1467,81 +1540,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const button = this.shadowRoot.querySelector(selector);
       if (button) button.hidden = this.activeTab !== tab;
     }
-    this.renderLearningMigration();
-  }
-
-  // Scope recovery and its result to the selected entry; related: curve_api.py, panel.en.js.
-  renderLearningMigration() {
-    const button = this.shadowRoot.querySelector(".learning-migration");
-    if (!button) return;
-    button.hidden = this.activeTab !== "learning" || !this._hass?.user?.is_admin;
-    button.disabled = !this.selectedState() || !this.isConnected || this._hass?.connection?.connected === false
-      || Boolean(this.learningMigrationBusy || this.learningResetBusy);
-    const status = this.shadowRoot.querySelector(".learning-migration-status");
-    const result = this.learningMigrationBusy?.entry === this.selectedEntry ? {status:"running"}
-      : this.learningMigrationResult?.entry === this.selectedEntry ? this.learningMigrationResult.result : null;
-    const key = JSON.stringify(result);
-    if (status.dataset.result === key) return;
-    status.dataset.result = key;
-    status.replaceChildren();
-    if (!result) return;
-    const messages = {
-      running:"학습 기록을 복구하는 중입니다…",
-      unavailable:"학습 저장소를 사용할 수 없습니다.",
-      busy:"다른 학습 작업이 진행 중입니다.",
-      failed:"마이그레이션에 실패했습니다.",
-      partial:"일부 기록을 확인하지 못했습니다.",
-      recorder_unavailable:"Recorder를 사용할 수 없습니다.",
-      outdoor_sensor_missing:"외기 센서가 설정되어 있지 않습니다.",
-      grace_disabled:"난방기 통신 끊김 학습 유예 시간이 0초입니다.",
-      multiple_heaters:"난방기 한 대를 사용하는 구성에서 복구할 수 있습니다.",
-      sunrise_disabled:"일출 절약 시간 설정이 꺼져 있거나 시작과 종료가 같습니다.",
-    };
-    if (result.status !== "complete") {
-      status.textContent = messages[result.status] || messages.failed;
-      return;
-    }
-    for (const [field, title] of [["peak","Peak 타임아웃"],["heater_outage","난방기 통신 끊김"],["sunrise_heating","일출 절약 난방"],["sunrise_cooling","일출 절약 냉각"],["outdoor_weather","외기 보정 재집계"]]) {
-      const item = result[field];
-      if (!item) continue;
-      const line = document.createElement("span");
-      line.textContent = title;
-      status.append(line, `: ${item.recovered} `);
-      const reason = document.createElement("span");
-      reason.textContent = messages[item.status] || (field === "outdoor_weather" ? "재집계됨" : "복구됨");
-      status.append(reason);
-      if (item.skipped) status.append(` · 이력 부족 또는 복구 조건 미충족 ${item.skipped}건`);
-      status.append(document.createElement("br"));
-    }
-  }
-
-  async migrateLearning() {
-    const entry = this.registry.find(item => item.unique_id === this.selectedEntry);
-    if (!entry || !this._hass?.user?.is_admin || this.learningMigrationBusy || this.learningResetBusy) return;
-    const request = {entry:entry.unique_id, generation:this.generation};
-    this.learningMigrationBusy = request;
-    this.learningMigrationResult = null;
-    this.renderLearningMigration();
-    this.renderLearningReset();
-    try {
-      const result = await this._hass.callWS({type:"adaptive_floor_heating/migrate_learning",entity_id:entry.entity_id});
-      if (this.generation !== request.generation) return;
-      this.learningMigrationResult = {entry:request.entry, result};
-      if (this.selectedEntry === request.entry && result.status === "complete") {
-        this.learningKey = null;
-        this.syncLearning();
-        this.predictionHistoryKey = null;
-        this.syncPredictionHistory();
-      }
-    } catch {
-      if (this.generation === request.generation) {
-        this.learningMigrationResult = {entry:request.entry, result:{status:"failed"}};
-      }
-    } finally {
-      this.learningMigrationBusy = null;
-      this.renderLearningMigration();
-      this.renderLearningReset();
-    }
   }
 
   // Query persisted in-memory buckets instead of adding high-volume sensor attributes.
@@ -1585,7 +1583,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const dialog = this.shadowRoot.querySelector(".learning-reset-dialog");
     if (dialog.open && (!target || this.learningResetConfirmation?.target !== target
         || this.learningResetConfirmation?.entry !== this.selectedEntry)) dialog.close("cancel");
-    button.disabled = !target || Boolean(this.learningResetBusy || this.learningMigrationBusy);
+    button.disabled = !target || Boolean(this.learningResetBusy);
     button.title = target ? "" : "히터 OFF가 확인되고 스위치 명령이 끝나면 사용할 수 있습니다.";
     const result = this.learningResetResult;
     this.shadowRoot.querySelector(".learning-reset-status").textContent = this.learningResetBusy?.entry === this.selectedEntry
@@ -1595,7 +1593,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   confirmLearningReset() {
     const target = this.learningResetTarget();
     const dialog = this.shadowRoot.querySelector(".learning-reset-dialog");
-    if (!target || this.learningResetBusy || this.learningMigrationBusy || dialog.open) return;
+    if (!target || this.learningResetBusy || dialog.open) return;
     this.learningResetConfirmation = {target, entry:this.selectedEntry, generation:this.generation};
     dialog.querySelector(".learning-reset-room").textContent = this.selectedState().attributes?.friendly_name || "선택한 기기";
     dialog.returnValue = "";
@@ -1604,11 +1602,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
 
   async resetLearning(request) {
     const sameContext = () => this.isConnected && request.generation === this.generation && request.entry === this.selectedEntry;
-    if (this.learningResetBusy || this.learningMigrationBusy || !sameContext() || this.learningResetTarget() !== request.target) return;
+    if (this.learningResetBusy || !sameContext() || this.learningResetTarget() !== request.target) return;
     this.learningResetBusy = request;
     this.learningResetResult = null;
     this.renderLearningReset();
-    this.renderLearningMigration();
     try {
       await this._hass.callService("button", "press", {entity_id:request.target});
       if (!sameContext()) return;
@@ -1622,7 +1619,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     } finally {
       this.learningResetBusy = null;
       this.renderLearningReset();
-      this.renderLearningMigration();
     }
   }
 
@@ -1657,6 +1653,40 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const numeric = value => typeof value === "number" && Number.isFinite(value);
     const unit = this._hass?.config?.unit_system?.temperature || "°C";
     const factor = unit === "°F" ? 1.8 : 1;
+    const commonRoot=this.shadowRoot.querySelector(".common-on-content");
+    if(commonRoot){
+      const rows=Array.isArray(this.learningData?.common_on)?this.learningData.common_on:[];
+      const signature=JSON.stringify([rows,unit,this.learningStatus]);
+      if(commonRoot.dataset.signature!==signature){
+        commonRoot.dataset.signature=signature;commonRoot.replaceChildren();
+        if(!rows.length){const p=document.createElement("p");p.textContent="공통 난방 곡선의 관측 자료가 없습니다.";commonRoot.append(p);}
+        else{
+          // Draw cumulative values without bridging missing bins; related: curve_api.py.
+          const points=rows.filter(point=>Number.isInteger(point.index)&&numeric(point.rise)).sort((a,b)=>a.index-b.index);
+          if(points.length){
+            const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg");
+            svg.setAttribute("viewBox","0 0 600 160");svg.setAttribute("role","img");svg.setAttribute("aria-label","공통 난방 곡선");
+            svg.style.width="100%";svg.style.maxHeight="180px";
+            const maxMinutes=Math.max(5,...points.map(point=>(point.index+1)*5));
+            const values=[0,...points.map(point=>point.rise*factor)],low=Math.min(...values),high=Math.max(...values),span=Math.max(.1,high-low);
+            const xy=(minutes,value)=>`${30+540*minutes/maxMinutes},${140-120*(value*factor-low)/span}`;
+            let path="",previous=-1;
+            for(const point of points){
+              if(point.index===0)path+=`M ${xy(0,0)} L ${xy(5,point.rise)} `;
+              else path+=`${point.index===previous+1?"L":"M"} ${xy((point.index+1)*5,point.rise)} `;
+              previous=point.index;
+            }
+            const line=document.createElementNS(ns,"path");line.setAttribute("d",path);line.setAttribute("fill","none");line.setAttribute("stroke","currentColor");line.setAttribute("stroke-width","2");svg.append(line);commonRoot.append(svg);
+          }
+          const table=document.createElement("table"),header=document.createElement("tr");table.className="analysis-table";
+          for(const title of ["가동 시간","공통 변화량","ON 관측 횟수","ON 관측 범위","장기 참고값"]){const th=document.createElement("th");th.textContent=title;header.append(th);}table.append(header);
+          const format=value=>numeric(value)?`${(value*factor).toFixed(2)} ${unit}`:"—";
+          for(const point of rows){const row=document.createElement("tr");
+            for(const value of [`${point.minutes}분`,format(point.rise),String(point.samples),numeric(point.minimum)&&numeric(point.maximum)?`${format(point.minimum)} ~ ${format(point.maximum)}`:"—",format(point.seed_rise)]){const cell=document.createElement("td");cell.textContent=value;row.append(cell);}table.append(row);}
+          commonRoot.append(table);
+        }
+      }
+    }
     const points = layer => Array.isArray(curve?.[layer]) ? curve[layer].filter(point=>Number.isInteger(point.index)&&point.index>=0&&numeric(point.delta)).map(point=>({...point,minutes:(point.index+1)*5,delta:point.delta*factor})).sort((a,b)=>a.index-b.index) : [];
     const layers = {current:points("current"),long_term:points("long_term")};
     const values = [...layers.current,...layers.long_term].map(point=>point.delta);
@@ -2354,7 +2384,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     if(cycle.buckets?.length){
       root.append(node("div",undefined,"analysis-bucket-chart"));
       const details=node("details");details.append(node("summary",`전체 ${cycle.buckets.length}개 버킷 보기`),table(["구간","온도 변화량"],cycle.buckets.map(bucket=>[`${bucket.index*5}–${(bucket.index+1)*5}분`,delta(bucket.delta)])));root.append(details);
-    }else root.append(node("p",({expired:"보존기간 7일이 지나 원본 버킷이 삭제되었습니다. 사이클 사유와 저장된 분석 정보는 유지됩니다.",empty:"이 사이클에는 유효한 버킷이 없습니다.",unavailable:"원본 버킷이 없습니다. 구형 기록은 보존기간 경과 여부와 원래 개수를 확인할 수 없습니다."})[cycle.raw_status]||"원본 버킷을 확인할 수 없습니다."));
+    }else root.append(node("p",({expired:"보존기간이 지나 원본 버킷이 삭제되었습니다. 사이클 사유와 저장된 분석 정보는 유지됩니다.",empty:"이 사이클에는 유효한 버킷이 없습니다.",unavailable:"원본 버킷이 없습니다. 구형 기록은 보존기간 경과 여부와 원래 개수를 확인할 수 없습니다."})[cycle.raw_status]||"원본 버킷을 확인할 수 없습니다."));
     root.append(node("p",`사이클 ID: ${cycle.id}`,"cycle-note"));
     // Fold saved technical evidence without mixing it with the live model; related: curve_storage.py.
     const extra=node("details",undefined,"analysis-technical");extra.append(node("summary","추가 관측값과 사유 코드"));
@@ -2710,9 +2740,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const root = this.shadowRoot;
     const unit = this._hass?.config?.unit_system?.temperature || "°C";
     const forecast=this.displayedForecast();
-    // Overlay committed learning independently of OFF forecasts; related: curve_api.py, climate.py.
-    // These Peak models have no time-temperature heating path; related: curve_api.py.
-    const learned=null;
     const {reference,cooling}=this.savedPredictionSeries();
     const historicalReferences = (this.operationEvents || []).filter(event=>event.kind==="off_prediction")
       .slice(0,-1).map(event=>this.savedPredictionSeries(event.data,null).reference).filter(Boolean);
@@ -2724,11 +2751,15 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const liveModel = AFH_OFF_MODEL_LABELS[attrs.active_off_model];
     // Plot the retained plan as a reference for the live decision; related: runtime.py, climate.py.
     const planned = heating && Number.isFinite(attrs.runtime_off_plan?.planned_off_at)
-      ? attrs.runtime_off_plan.planned_off_at * 1000 : null;
+      ? (attrs.runtime_off_plan.planned_off_at - (attrs.runtime_off_plan.extension_minutes || 0) * 60) * 1000 : null;
     const holdReason = heating ? ({BELOW_MEASURED_RUNTIME:"실측 최소 가동시간 대기",
       INSUFFICIENT_DURATION_SUPPORT:"가동시간 양쪽의 유사 회차 부족",
       INSUFFICIENT_HYBRID_EVIDENCE:"가동합산 예측 근거 부족"})[attrs.hybrid_control_support?.reason] : null;
     const lastStop = attrs.last_off_prediction;
+    // The saved peak curve is fixed. Live ON evidence comes from runtime.py.
+    const english = /^en/i.test(this._hass?.language || this._hass?.locale?.language || "");
+    const liveStart = attrs.heater_confirmed_on === false && Number.isFinite(attrs.start_prediction?.predicted_minimum)
+      ? afhStartPredictionText(attrs.start_prediction, unit, null, english) : null;
     const messages = {idle:this._hass?.connection?.connected===false?"HA 연결이 끊어져 이력을 표시할 수 없습니다.":"표시할 항목을 선택해 주세요.",loading:"이력을 불러오는 중입니다.",empty:"이 기간에 저장된 Climate 이력이 없습니다.",error:"이력을 조회할 수 없습니다. HA History·Recorder 설정과 조회 권한을 확인해 주세요."};
     root.querySelectorAll(".history-notice").forEach(notice => {notice.textContent = messages[this.historyStatus] || "";notice.hidden = !notice.textContent;});
     root.querySelectorAll(".history-refresh").forEach(button => {button.disabled = !this.historyKey || this.historyStatus === "loading";});
@@ -2736,7 +2767,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       // HA pushes unrelated states too; retain SVG nodes until plot inputs change.
       // Related: renderState, loadHistory and test_history_frontend.cjs.
       if(this.historyStatus==="loading" && chart.firstChild)return;
-      const signature=JSON.stringify([this.historyKey,this.historyStatus,this.historyRows,this.historyStart,this.historyEnd,forecast,learned,savedSeries,attrs.last_peak_comparison,heating,liveModel,livePeak,planned,holdReason,lastStop?.off_at,lastStop?.advance_minutes,unit,this._hass?.config?.time_zone,chart.clientWidth]);
+      const signature=JSON.stringify([this.historyKey,this.historyStatus,this.historyRows,this.historyStart,this.historyEnd,forecast,liveStart,english,savedSeries,attrs.last_peak_comparison,heating,liveModel,livePeak,planned,holdReason,lastStop?.off_at,lastStop?.advance_minutes,lastStop?.off_control?.extension_minutes,unit,this._hass?.config?.time_zone,chart.clientWidth]);
       if(chart.plotSignature===signature)return;
       chart.plotSignature=signature;
       chart.replaceChildren();
@@ -2788,11 +2819,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         add("path",{d,fill:"none",stroke:"var(--warning-color, #ed8a3b)","stroke-width":2,"stroke-dasharray":"6 4","data-series":"forecast"});
         chart.parentElement.querySelector(".graph-detail").textContent=`점선: 지금 OFF 시 잔열 예측 · ${forecast.model==="curve"?"커브":"기본"} · Peak ${forecast.peak.toFixed(1)} ${unit} · 신뢰도 ${forecast.confidence}`;
       }
-      if(learned){
-        const d=learned.points.map((point,index)=>`${index?"L":"M"}${x(point.time)} ${y(point.value)}`).join("");
-        add("path",{d,fill:"none",stroke:"var(--info-color, #039be5)","stroke-width":2,"stroke-dasharray":"3 4","data-series":"learned-preview"});
-        chart.parentElement.querySelector(".graph-detail").textContent+=(forecast?" · ":" ")+`파란 점선: 학습 커브 기준 예상 온도 · 신뢰도 ${learned.confidence} · 과거 OFF 이후 잔열 구간도 포함`;
-      }
       // Peak is horizontal because arrival time is unknown; Cooling is a saved learned path.
       for(const [series,name,color] of [
         ...[...historicalReferences,reference].map(item=>[item,"peak-reference","var(--warning-color, #ed8a3b)"]),
@@ -2813,9 +2839,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if (holdReason) summary+=` · 가동합산 보류 (${holdReason})`;
       if (Number.isFinite(lastStop?.off_at) && Number.isFinite(lastStop.advance_minutes)
           && lastStop.off_at * 1000 >= this.historyStart && lastStop.off_at * 1000 <= this.historyEnd) {
-        const difference = Math.abs(lastStop.advance_minutes).toFixed(1);
-        summary += Number(difference) === 0 ? " · 마지막 정지 요청은 초기 예약과 동일" :
-          ` · 마지막 정지 요청은 초기 예약보다 ${difference}분 ${lastStop.advance_minutes > 0 ? "일찍" : "늦게"}`;
+        summary += " · 마지막 정지 요청은 " + afhStopTiming(lastStop, false);
       }
       if(Number.isFinite(comparison?.predictions?.curve) && Number.isFinite(comparison?.actual_peak)){
         const difference=(comparison.actual_peak-comparison.predictions.curve)*(unit==="°F"?1.8:1);
@@ -2824,7 +2848,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           && Math.abs(comparison.off_at-attrs.last_off_prediction.off_at)>30;
         summary+=` · ${differentRound?"이전 회차 ":""}확정 예상 Peak ${absolute(comparison.predictions.curve).toFixed(2)} ${unit}${comparisonModel?` (${comparisonModel})`:""} · 실제 Peak ${absolute(comparison.actual_peak).toFixed(2)} ${unit} · 실제−예상 ${difference.toFixed(2)} ${unit}`;
       }
-      summary+=cooling?" · 파란 점선: 최고점 확정 시 저장한 공통 냉각 예측 (연속 학습 구간만 표시)":" · 공통 냉각 예측 근거 부족 또는 최고점 확정 대기";
+      summary += cooling
+        ? (english ? " · Blue dashed line shows common cooling saved at peak confirmation (reference only)" : " · 파란 점선: 최고점 확정 시 저장한 공통 냉각 예측 (비교용)")
+        : (english ? " · Common cooling unavailable or peak unconfirmed" : " · 공통 냉각 예측 근거 부족 또는 최고점 확정 대기");
+      if (liveStart) summary += (english ? " · Current predictive ON · " : " · 현재 예측 ON · ") + liveStart;
       chart.parentElement.querySelector(".graph-detail").textContent=summary;
       const legend=chart.parentElement.querySelector(".graph-legend");
       if(legend)legend.textContent="실내 온도 · 목표온도 · 히터 ON 확인 · 주황 점선: 이전 OFF 예측 (다음 가동 전까지) · 파란 점선: 저장한 공통 냉각 예측"
@@ -2841,11 +2868,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         if(cooling && time>=cooling.points[0].time && time<=cooling.points.at(-1).time){
           const index=cooling.points.findIndex(point=>point.time>=time),end=cooling.points[index],start=cooling.points[Math.max(0,index-1)];
           cooled=end.time===start.time?end.value:start.value+(end.value-start.value)*(time-start.time)/(end.time-start.time);
-        }
-        let reference=null;
-        if(learned && time>=learned.points[0].time && time<=learned.points.at(-1).time){
-          const index=learned.points.findIndex(point=>point.time>=time),end=learned.points[index],start=learned.points[Math.max(0,index-1)];
-          reference=end.time===start.time?end.value:start.value+(end.value-start.value)*(time-start.time)/(end.time-start.time);
         }
         if(forecast && time>=forecast.points[0].time && time<=forecast.points.at(-1).time){
           const index=forecast.points.findIndex(point=>point.time>=time),end=forecast.points[index],start=forecast.points[Math.max(0,index-1)];
@@ -3003,7 +3025,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       // Omit the redundant disabled label below settings; related: climate.py start_prediction.
       const startInfo = controls.querySelector(".start-prediction-info");
       startInfo.hidden = !unavailable && attrs.start_prediction?.status === "disabled";
-      startInfo.textContent = startInfo.hidden ? "" : afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit);
+      startInfo.textContent = startInfo.hidden ? "" : afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit, attrs.start_learning, /^en/i.test(this._hass?.language || this._hass?.locale?.language || ""));
       controls.querySelector(".command-message").textContent = this.commandBusy ? "요청 처리 중…" : this.commandMessage;
     });
   }

@@ -10,7 +10,19 @@
 | HEAT | Uses the target, start/stop differentials and minimum ON/OFF times. |
 | AUTO | Adds learned predictive starts and stops to basic control. |
 
-HOME/AWAY changes the room target. Stable occupancy conditions help collect normal learning cycles. Changing the target during heating retains measured runtime and temperatures and recalculates the stop prediction for the new target. The cycle can be learned if it meets the other learning requirements. AWAY cycles are excluded from common learning. Mode or preset changes and external operation can interrupt a cycle and exclude it.
+**HOME** and **AWAY** change the target temperature. Use HOME for normal learning. AWAY cycles do not count toward the shared model.
+
+## What to expect in AUTO
+
+- **Heating starts early.** The system estimates how much the room will cool before the floor warms up.
+- **Heating stops below the target.** The floor continues to release heat after shutdown. Check the recorded peak to see how warm the room got.
+- **Heating runs longer than planned.** If the predicted peak is too low, AUTO can extend the run within its limit. It checks during the last five minutes.
+- **Predictions are missing.** Keep your usual schedule. Check the learning panel for excluded cycles. Changing the target during heating recalculates the stop prediction. Interrupting a cycle can exclude it from learning.
+
+The maximum run time applies in HEAT and AUTO. Two consecutive missed indoor temperature checks stop heating. A missing optional sensor only affects features that use it.
+
+<details>
+<summary>Runtime limits, thermostat commands and sensor outages</summary>
 
 ## Runtime limit and heater outages
 
@@ -24,7 +36,14 @@ Indoor/outdoor temperatures and the selected weather input are checked at startu
 
 When the heater's state is temporarily unknown, the integration holds temperature reports during the configured learning grace period. If the heater returns in the same state within that period, the reports are processed in order. If the grace period expires or the heater returns in a different state, the active cycle is excluded with `HEATER_UNAVAILABLE`. Heating control continues to use its existing 10-second outage detection threshold.
 
+</details>
+
+<details>
+<summary>How predictions and early stops work</summary>
+
 ## Initial learning and predictive control
+
+The **common heating curve** in Learning Analysis shows cumulative temperature changes for complete five-minute intervals while the heater was confirmed ON. It does not group samples by starting or outdoor temperature. If an existing normal-heating long-term curve is available, it contributes one initial reference value to the average, but is not counted as an ON observation. That reference may include post-OFF residual heat. Retained raw buckets from eligible cycles are imported once, and subsequent eligible cycles are accumulated. Already deleted raw observations are not reconstructed. This curve is for reference only and is not used for prediction or shutdown control.
 
 Regular, Predictive ON and Sunrise Saving heating records and their associated cooling records require a confirmed runtime at least as long as the configured minimum heating time. The required number of completed five-minute heating intervals is `max(2, floor(minimum heating minutes / 5) - 1)`. For example, a 15-minute minimum requires two intervals, while 30 and 32 minutes both require five. Learning Analysis shows the recorded values and thresholds.
 
@@ -32,9 +51,21 @@ After installation or reset, normal operation collects data without a forced tra
 
 Three cycles do not guarantee support for every outdoor temperature or runtime. Basic control remains available when the current conditions lack evidence. Predictive ON is evaluated separately using cooling and measured heating response delay.
 
-- **Predictive ON** can start early with at least ten qualifying heating runtime samples and a learned response delay. It prefers the cooling curve when a confirmed peak from the current OFF period and sufficient curve coverage are available; otherwise it estimates cooling from the recent 45-minute temperature slope. The slope requires three five-minute checks over at least ten minutes. The readiness sensor reports learned support; live observations, minimum OFF time and safety conditions still apply.
-- At the start decision, **indoor temperature at or below target minus the start differential** takes normal-heating priority. Only an early start above that threshold is classified as Predictive ON. With a 23°C target and a 0.5°C differential, 22.5°C and below use normal heating; 22.6°C and above can use Predictive ON when its evidence qualifies. The same rule applies to AWAY-to-HOME and target changes.
-- **Predictive OFF** first schedules a stop from measured runtime samples, giving higher weight to similar outdoor temperatures. If enough cycles have comparable runtime and weather, a residual forecast at or above the target can advance the stop. When residual evidence is insufficient, AUTO follows the scheduled stop. If no valid schedule is available, basic temperature control continues collecting observations.
+- **Predictive ON** requires ten usable runtime samples and a response delay. Continuous five-minute measurements from confirmed ON through peak locate the first minimum. Three consecutive readings at least 0.1°C above that minimum confirm a rebound, including after OFF. With three eligible timings, recent cycles carry more weight and the minimum horizon is five minutes. Otherwise the existing rise delay applies. Predictive OFF retains its own model.
+- After crossing the target downwards, cooling is measured from that crossing. If any interval lacks three observations, the controller tries the confirmed peak of the same OFF period, then the recent 45-minute slope. The slope requires three five-minute checks spanning at least ten minutes. Minimum OFF time and safety gates still apply.
+- Each interval searches for five outdoor observations within ±1, ±1.5 or ±2.5°C, then three within ±5°C. Full coverage is required to adjust the common minimum by up to ±0.3°C over the whole horizon. Older peak-based groups are eligible only when their entire range lies within ±5°C.
+- Prediction analysis shows the last paired minimum and mean absolute error. Retained raw cycles can supply timing evidence. Missing historical predictions are never reconstructed. Errors are diagnostic only.
+- **Predictive ON readiness** reports learned coverage and checks whether a measured slope is available. The `available_models` attribute lists evidence sources. The current assessment uses `active_basis` and `active_source`. A satisfied threshold may still have a deferred command or pending heater confirmation.
+- The **blue dashed line** is the common cooling curve saved when the peak was confirmed. The chart summary reports the live predicted minimum separately. Below-target cooling, outdoor adjustments and recent slope estimates can produce a different minimum.
+- At the start decision, **indoor temperature at or below target minus the start differential** takes normal-heating priority. Predictive ON is blocked at or above the target and can start early only below the target and above the normal start threshold. With a 23°C target and a 0.5°C differential, 22.5°C and below use normal heating; temperatures above 22.5°C and below 23°C can use Predictive ON when its evidence qualifies. The same rule applies to AWAY-to-HOME and target changes.
+- **Predictive OFF** schedules a stop from measured runtimes. A supported residual forecast at or above the target can advance the stop. When residual evidence is insufficient, AUTO follows the scheduled stop. If no valid schedule is available, basic temperature control continues collecting observations.
+- **Earliest predictive stop** shows when a hybrid forecast can first advance the scheduled stop. Up to half the increase due to previous shortfall can be recovered. If a 37-minute estimate became a 42-minute reservation, the earliest stop is 39 minutes 30 seconds unless another floor applies. Minimum ON time and protective controls still apply.
+- **Hybrid prediction** estimates the peak if heating stops now. It adds the shared residual rise for the elapsed runtime to the current room temperature. Outdoor temperature and heating response can each adjust the estimate by up to ±0.3°C. Hybrid errors contribute only to accuracy statistics. Historical records may still show the correction applied at the time. The combined adjustment is capped at ±0.5°C and the final residual rise at 0–5°C. Each adjustment is optional, so prediction can work without an outdoor sensor. If the shared curve cannot interpolate the elapsed runtime, the hybrid prediction is withheld.
+- **Runtime extension** is evaluated in AUTO during the final five minutes of a scheduled run. If stopping now would leave the predicted peak below the current goal, heating can continue for up to five additional minutes per evaluation. An unavailable forecast leaves the current deadline unchanged. Normal early stops remain available during an extension.
+- The cumulative limit is based on the original scheduled duration. It is 20% before ten accepted cycles and 10% thereafter, with one additional percentage point per full 0.1°C of predicted peak shortfall, up to five extra points. An unknown cycle count uses 10%. A 33-minute plan with a 15% allowance can gain at most 4 minutes 57 seconds. Previous shortfall adjustments apply only once. Maximum runtime and protective stops take priority.
+- A smaller allowance does not retract time already granted. Model changes and temporary forecast gaps preserve the reservation. After restart, early stops and extensions resume once the same run, sensor, heater and learning evidence are confirmed. User changes to the target or HOME/AWAY trigger recalculation.
+- Prediction analysis shows initial and extended plans, used and remaining extension time, and the selected outdoor range and sample count. The stop request may precede confirmed heater shutdown.
+- **Outdoor adjustment** looks for five eligible cycles within ±1°C, ±1.5°C and ±2.5°C in order, then three within ±5°C. Cycles more than 5°C away are excluded from the adjustment. If outdoor readings are missing or the selected cycles cannot support a prediction, the model uses shared history across outdoor temperatures.
 - **Residual observation** continues after shutdown while the room may still warm. It is needed to confirm the Peak and compare the original forecast with the result.
 
 ### Early-stop limits
@@ -46,6 +77,11 @@ For regular heating, the final runtime respects the configured minimum ON time, 
 A floor set by a single shortfall can be reduced by up to two minutes after two successive confirmed overshoots under similar conditions. At least one of those cycles must have stopped on a schedule extended by the shortfall. Both cycles must have been confirmed before the current heating run started.
 
 In **Prediction Analysis**, the stop error is the measured peak minus the stop target saved for that cycle. Errors within ±0.1°C are within range. Larger positive or negative errors are overshoots or undershoots. Retained cycles count when both the stop target and confirmed peak are available.
+
+</details>
+
+<details>
+<summary>How peak and cooling observations end</summary>
 
 ## Peak confirmation and observation termination
 
@@ -68,6 +104,11 @@ Each subsequent complete 15-minute window records the **cooling rate (°C/h)** a
 
 Find the summary under **Learning Analysis → Cooling cycle → Sustained cooling observations** or in the cycle's `analysis.cooling_decline` field in the learning JSON export. The summary remains available for the lifetime of the cycle record after the raw five-minute data expires. These diagnostics are collected for analysis. Cooling forecasts and heating control continue to use their existing calculations.
 
+</details>
+
+<details>
+<summary>How sunrise saving works</summary>
+
 ## Sunrise saving
 
 Sunrise Saving becomes active after at least ten valid regular heating runtime samples and a supported predictive stop model are available. When a Sunrise Saving cycle stops predictively, ten usable regular heating response delays allow the integration to wait from the last confirmed start until their 75th percentile (the eighth value in ascending order). The configured minimum OFF time and twice the last confirmed runtime still apply.
@@ -82,11 +123,18 @@ If heating stops briefly and starts again during Sunrise Saving, the first run m
 
 The **Solar gain** curve starts observing 60 minutes after Home Assistant's sunrise time. While the heater is off, it records indoor and outdoor temperatures, solar elevation, sunny conditions, and recent heater OFF and Peak context every five minutes. A rise is confirmed once a reading is at least 0.1°C above the lowest reading and ten minutes have elapsed. The first rising reading anchors the one-hour temperature window; collection does not wait for a physical Peak or decline. If no rise is detected, the configured observation limit ends the attempt. Once a rise is detected, the full hour is collected even if that extends beyond the no-rise limit. Heater activity or a sampling gap also ends it. These samples support Issue #31's analysis of solar rise amount and onset by outdoor temperature and weather, while retaining heater history to separate sunlight from residual heat.
 
+</details>
+
+<details>
+<summary>When learning is ready</summary>
+
 ## Learning readiness
 
 The Predictive ON and Sunrise Saving switches start off in new installations and can be enabled once ten qualifying regular heating runtime samples are available. Below ten, the dashboard shows the current sample count. Previously enabled settings persist and can still be turned off.
 
 The integration's device page in Home Assistant includes three diagnostic binary sensors named **Predictive OFF Ready**, **Predictive ON Ready**, and **Sunrise Saving Ready**. A sensor turns on when the corresponding feature has enough learned evidence to make a prediction. Feature enablement and current operation are reported separately. Sensor attributes show available models and why readiness conditions have yet to be met.
+
+</details>
 
 ## Reading the panel
 

@@ -1,6 +1,6 @@
 """Duration-based residual Peak forecasts; related: curve_storage.py, runtime.py, storage.py, panel.js."""
 
-from math import exp, floor, fsum, isfinite
+from math import exp, floor, isfinite
 from statistics import median
 
 LEGACY_VERSION = "additive_v1"
@@ -67,18 +67,6 @@ def long_term_control_supported(row, rows, bin_minutes, *, weather_field=None):
     return corroborated_control_sample(row, peers, bin_minutes=bin_minutes)
 
 
-# Require independent observations on both sides of an early cutoff; related: runtime.py.
-def duration_support(rows, minutes, now):
-    window = max(10, minutes * .35)
-    nearby = [row for row in rows if row["completed"] < now][-60:]
-    shorter = [row for row in nearby if 0 < minutes - row["minutes"] <= window]
-    longer = [row for row in nearby if 0 < row["minutes"] - minutes <= window]
-    left = max((round(row["minutes"] / 5) for row in shorter), default=None)
-    right = min((round(row["minutes"] / 5) for row in longer), default=None)
-    return (sum(round(row["minutes"] / 5) == left for row in shorter),
-            sum(round(row["minutes"] / 5) == right for row in longer))
-
-
 # Carry goal outcome weight through additive sample restore; related: curve_learning.py, curve_storage.py.
 def sample(start, off, peak, minutes, outdoor, completed, outcome_weight=None):
     """Accept only finite completed-cycle features; caller enforces quality and confirmed Peak."""
@@ -104,10 +92,12 @@ def _weights(rows, minutes, now):
 
 
 # Interpolate observed five-minute duration groups without extrapolating; related: runtime.py.
-def _duration_base(rows, minutes, now):
+def _duration_base(rows, minutes, now, outdoor=None):
     buckets = {}
     for row in rows:
         weight = exp(-max(0, now-row["completed"]) / (30*86400)) * row.get("outcome_weight", 1.0)
+        if outdoor is not None:
+            weight *= exp(-.5 * ((row["outdoor"] - outdoor) / 5) ** 2)
         total, duration, rise = buckets.get(round(row["minutes"] / 5), (0.0, 0.0, 0.0))
         buckets[round(row["minutes"] / 5)] = (total+weight, duration+weight*row["minutes"],
                                               rise+weight*(row["peak"]-row["off"]))
@@ -140,7 +130,7 @@ def _fit_calibration(rows, now):
                 continue
             residual = row["peak"]-row["off"]-expected
             pairs.append((x, residual, row.get("outcome_weight", 1.0)))
-    # Center residuals: the independently validated feedback term owns the persistent offset.
+    # Center residuals to isolate response from systematic offsets.
     mean = sum(weight * y for _, y, weight in pairs) / sum(weight for _, _, weight in pairs) if pairs else 0
     a = 10 + sum(weight * x[0]**2 for x, _, weight in pairs)
     b = sum(weight * x[0]*x[1] for x, _, weight in pairs)
@@ -168,27 +158,57 @@ class ForecastCalibration:
         return self._fitted[1]
 
 
-def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
-             calibration: ForecastCalibration | None = None):
+# Select the narrowest independently supported measured weather neighborhood; related: curve_learning.py.
+def outdoor_neighborhood(rows, outdoor, weather, comparable=lambda row: True, identity=None, *, selection=None):
+    if heating_outdoor_bucket(outdoor) is None:
+        return None
+    for radius, minimum in ((1, 5), (1.5, 5), (2.5, 5), (5, 3)):
+        local = [row for row in rows if weather(row) is not None and abs(weather(row) - outdoor) <= radius]
+        evidence = [row for row in local if comparable(row)]
+        count = len({identity(row) for row in evidence}) if identity else len(evidence)
+        if count >= minimum:
+            # Expose the actual neighborhood to diagnostics; related: frontend/panel.js.
+            if selection is not None:
+                selection.update(outdoor_radius=radius, outdoor_selected_samples=len(local))
+            return local
+    return None
+
+
+# Predict from measured duration and supported outdoor neighborhoods; related: curve_learning.py.
+def forecast(rows, *, start, temperature, minutes, outdoor, now,
+             calibration: ForecastCalibration | None = None, evidence=None):
     """One final Peak for control and OFF comparison; train only on earlier completed normal cycles."""
+    # Distinguish missing samples from unavailable interpolation; related: predictive_off_control.py.
+    if evidence is None:
+        evidence = {}
+    evidence["reason"] = "INVALID_DURATION_OR_INPUT"
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v)
-           for v in (start, temperature, minutes, now, bias)) or not 10 <= minutes <= 1440:
+           for v in (start, temperature, minutes, now)) or not 10 <= minutes <= 1440:
         return None
     if outdoor is not None and (isinstance(outdoor, bool) or not isinstance(outdoor, (int, float)) or not isfinite(outdoor)):
         outdoor = None
     rows = [r for r in rows if r["completed"] < now][-60:]
+    # Count each completed cycle once in the baseline and weather estimate; related: curve_storage.py.
+    rows = list({row["completed"]: row for row in rows}.values())
+    evidence["reason"] = "TOO_FEW_CYCLES"
     if len(rows) < 3:
         return None
     nearby = sum(abs(r["minutes"]-minutes) <= max(10, minutes*.35) for r in rows)
+    evidence.update(reason="NO_NEARBY_CYCLES", comparable_cycles=nearby)
     if not nearby:
         return None
     base = _duration_base(rows, minutes, now)
     if base is None:
+        evidence["reason"] = "NO_DURATION_BRACKET"
         return None
+    evidence["reason"] = None
     # Estimate the band effect against the common duration baseline; related: curve_learning.py.
     group = heating_outdoor_bucket(outdoor)
-    local = [row for row in rows if group is not None and heating_outdoor_bucket(row["outdoor"]) == group]
-    local_base = _duration_base(local, minutes, now) if len(local) >= 3 else None
+    selection = {}
+    local = outdoor_neighborhood(rows, outdoor, lambda row: row["outdoor"],
+                                 lambda row: abs(row["minutes"] - minutes) <= 20,
+                                 identity=lambda row: row["completed"], selection=selection)
+    local_base = _duration_base(local, minutes, now, outdoor) if local else None
     features = _features(rows, start, temperature, minutes, None, now)
     outdoor_count = sum(r["outdoor"] is not None for r in rows)
     _, reaction_beta, pair_count = (
@@ -197,49 +217,21 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
     calibrated = pair_count >= 4
     weather = max(-TERM_LIMIT, min(TERM_LIMIT, local_base - base)) if local_base is not None else 0
     reaction = max(-TERM_LIMIT, min(TERM_LIMIT, features[1]*reaction_beta)) if calibrated else 0
-    error = max(-.5, min(.5, bias))
-    correction = max(-TOTAL_LIMIT, min(TOTAL_LIMIT, weather+reaction+error))
+    correction = max(-TOTAL_LIMIT, min(TOTAL_LIMIT, weather+reaction))
     peak = temperature + max(0, min(5, base+correction))
     outdoor_status = ("missing" if group is None else
                       "untrained" if local_base is None else "learned")
     return {"kind": HYBRID_VERSION, "temperature": temperature, "base_residual": base,
-            "outdoor_correction": weather, "reaction_correction": reaction, "error_correction": error,
-            "limit_correction": peak-(temperature+base+weather+reaction+error),
+            "outdoor_correction": weather, "reaction_correction": reaction,
+            "limit_correction": peak-(temperature+base+weather+reaction),
             "predicted_peak": peak, "sample_count": len(rows), "nearby_samples": nearby,
             "outdoor_samples": outdoor_count, "calibration_samples": pair_count,
             "outdoor_status": outdoor_status,
+            **(selection if local_base is not None else {"outdoor_radius": None, "outdoor_selected_samples": 0}),
             "duration_extrapolated": not min(r["minutes"] for r in rows) <= minutes <= max(r["minutes"] for r in rows)}
 
 
-# Estimate OFF-to-Peak rise from comparable completed cycles; related: runtime.py and storage.py.
-def weighted_residual(rows, *, temperature, minutes, outdoor, now):
-    rows = [row for row in rows if row["completed"] < now][-60:]
-    if temperature is None or not isfinite(temperature) or not 10 <= minutes <= 1440:
-        return None, 0
-    if heating_outdoor_bucket(outdoor) is None:
-        return None, 0
-    weights = []
-    comparable = 0
-    for row in rows:
-        duration_gap = abs(row["minutes"] - minutes)
-        weather = row["outdoor"]
-        outdoor_gap = abs(weather - outdoor) if weather is not None else None
-        if outdoor_gap is not None and duration_gap <= 20 and outdoor_gap <= 5:
-            comparable += 1
-        distance = (duration_gap / 20) ** 2 + ((outdoor_gap / 5) ** 2 if outdoor_gap is not None else 2)
-        weights.append(exp(-.5 * distance - (now - row["completed"]) / (30 * 86400))
-                       * row.get("outcome_weight", 1.0))
-    total = fsum(weights)
-    if comparable < 2 or total < 1:
-        return None, comparable
-    if not min(row["minutes"] for row in rows) <= minutes <= max(row["minutes"] for row in rows):
-        return None, comparable
-    rise = fsum(weight * (row["peak"] - row["off"]) for row, weight in zip(rows, weights)) / total
-    return {"kind": WEIGHTED_VERSION, "temperature": temperature, "base_residual": rise,
-            "predicted_peak": temperature + rise, "sample_count": len(rows),
-            "nearby_samples": comparable, "weight_sum": total}, comparable
-
-
+# Keep historical weighted and additive snapshots readable. Related: storage.py and frontend/panel.js.
 def valid_forecast(value):
     """Validate optional durable breakdown without discarding older diagnostics; related: storage.py."""
     if not isinstance(value, dict):
@@ -257,8 +249,20 @@ def valid_forecast(value):
         return False
     numeric = ("temperature", "base_residual", "outdoor_correction", "reaction_correction",
                "error_correction", "limit_correction", "predicted_peak")
+    # Historical hybrid forecasts retain their original signed correction.
+    if value["kind"] == HYBRID_VERSION and "error_correction" not in value:
+        numeric = tuple(key for key in numeric if key != "error_correction")
     counts = ("sample_count", "nearby_samples", "outdoor_samples", "calibration_samples")
-    return (set(value) == {"kind", *numeric, *counts, "outdoor_status", "duration_extrapolated"}
+    # Read old records without selection fields; related: storage.py.
+    selection = {"outdoor_radius", "outdoor_selected_samples"}
+    if selection.intersection(value):
+        radius = value.get("outdoor_radius")
+        selected = value.get("outdoor_selected_samples")
+        if (not selection.issubset(value) or type(selected) is not int or not 0 <= selected <= 60
+                or (radius is None and selected != 0)
+                or (radius is not None and (type(radius) not in (int, float) or radius not in (1, 1.5, 2.5, 5)))):
+            return False
+    return (set(value) - selection == {"kind", *numeric, *counts, "outdoor_status", "duration_extrapolated"}
             and all(not isinstance(value[k], bool) and isinstance(value[k], (int, float))
                     and isfinite(value[k]) and abs(value[k]) <= 100 for k in numeric)
             and all(type(value[k]) is int and 0 <= value[k] <= 60 for k in counts)

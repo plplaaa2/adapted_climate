@@ -4,7 +4,7 @@ from datetime import time
 import logging
 from math import isfinite
 from typing import Any
-from .peak_prediction import WEIGHTED_VERSION, valid_forecast
+from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, valid_forecast
 
 from .const import (
     DEFAULT_HOME_TEMPERATURE, DEFAULT_PREDICTION_MODE, DOMAIN, LATCHED_FAULTS,
@@ -47,11 +47,17 @@ def _valid_runtime_limits(value) -> bool:
 def _valid_off_control(value) -> bool:
     required = {"action", "reason", "comparable_cycles", "planned_minutes", "forecast_available"}
     optional = {"runtime_shutdown_limits", "reserved_runtime_shutdown_limits"}
+    # Optional for older stop records. Related: predictive_off_control.py.
+    extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining",
+                 "peak_deficit", "early_minimum_minutes"}
     return (isinstance(value, dict)
-            and required <= set(value) <= required | optional
+            and required <= set(value) <= required | optional | extension
+            and all(type(value[key]) in (int, float) and isfinite(value[key]) and value[key] >= 0
+                    for key in extension & value.keys())
             and all(_valid_runtime_limits(value[key]) for key in optional & value.keys())
-            and value["action"] in ("early_off", "plan_off", "keep_plan", "base_control")
-            and value["reason"] in (None, "BASE_CONTROL", "INSUFFICIENT_HYBRID_EVIDENCE",
+            and value["action"] in ("early_off", "plan_off", "extend_plan", "keep_plan", "base_control")
+            and value["reason"] in (None, "EXTENSION_LIMIT", "MAXIMUM_RUNTIME_LIMIT", "BASE_CONTROL", "INSUFFICIENT_HYBRID_EVIDENCE",
+                                    "INVALID_DURATION_OR_INPUT", "TOO_FEW_CYCLES", "NO_NEARBY_CYCLES", "NO_DURATION_BRACKET",
                                     "NO_RUNTIME_PLAN", "BELOW_MEASURED_RUNTIME", "BELOW_TARGET")
             and type(value["comparable_cycles"]) is int and 0 <= value["comparable_cycles"] <= 60
             and type(value["forecast_available"]) is bool
@@ -201,8 +207,10 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     """Validate persisted runtime cutoff plan without risking thermostat intent; related: runtime.py."""
     if not isinstance(data, dict):
         return None
+    # Preserve bounded extension evidence across restarts; related: predictive_off_control.py, runtime.py.
     allowed = {"model", "planned_minutes", "planned_off_at", "off_learning_source",
-               "outdoor_temperature", "runtime_shutdown_limits"}
+               "outdoor_temperature", "runtime_shutdown_limits", "original_planned_minutes",
+               "extension_minutes", "extension_check"}
     if not set(data).issubset(allowed):
         return None
     if data.get("model") != "runtime":
@@ -212,6 +220,9 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     source = data.get("off_learning_source")
     outdoor = data.get("outdoor_temperature")
     limits = data.get("runtime_shutdown_limits")
+    original = data.get("original_planned_minutes")
+    extension = data.get("extension_minutes")
+    check = data.get("extension_check")
     if (type(minutes) not in (int, float) or not isfinite(minutes) or not 0 < minutes <= 720
             or not _valid_wall_time(planned_off_at)
             or source not in (None, "global", "long_term")
@@ -219,6 +230,15 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
                                          or not isfinite(outdoor) or not -80 <= outdoor <= 80))
             or (limits is not None and not _valid_runtime_limits(limits))):
         return None
+    if original is not None or extension is not None or check is not None:
+        count = (limits or {}).get("accepted_cycles") or 0
+        # Accept prior plans and the maximum deficit allowance; related: predictive_off_control.py.
+        cap = .2 if count < 10 else .15
+        if (type(original) not in (int, float) or not isfinite(original) or not 0 < original <= minutes
+                or type(extension) not in (int, float) or not isfinite(extension) or extension < 0
+                or extension > original * cap + 1e-6 or abs(original + extension - minutes) > 1e-6
+                or (check is not None and not _valid_wall_time(check))):
+            return None
     restored = {
         "model": "runtime",
         "planned_minutes": float(minutes),
@@ -228,6 +248,9 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     }
     if limits is not None:
         restored["runtime_shutdown_limits"] = dict(limits)
+    if original is not None:
+        restored.update(original_planned_minutes=float(original), extension_minutes=float(extension),
+                        extension_check=check)
     return restored
 
 
@@ -306,7 +329,7 @@ def decode_state(
                                                  "hybrid_summary_peak", "off_learning_source", "sunrise_saving",
                                                  "off_control", "forecast_kind"})
                 or ("off_control" in comparison and not _valid_off_control(comparison["off_control"]))
-                or ("forecast_kind" in comparison and comparison["forecast_kind"] != WEIGHTED_VERSION)
+                or ("forecast_kind" in comparison and comparison["forecast_kind"] not in (WEIGHTED_VERSION, HYBRID_VERSION))
                 or ("off_model" in comparison and comparison["off_model"] not in OFF_MODELS)
                 or ("sunrise_saving" in comparison and type(comparison["sunrise_saving"]) is not bool)
                 or not isinstance(comparison["predictions"], dict)
@@ -369,7 +392,7 @@ def decode_state(
     return {
         "schema_version": 1, "target": float(target), "mode": mode,
         "additive_feedback": _decode_residual_feedback(data.get("additive_feedback")),
-        "hybrid_feedback": _decode_residual_feedback(data.get("hybrid_feedback")),
+        "hybrid_feedback": {**_decode_residual_feedback(data.get("hybrid_feedback")), "bias": 0.0},
         "preset": preset, "preset_temperature": configured_preset_temperature,
         "prediction_mode": prediction_mode,
         "sunrise_enabled": data.get("sunrise_enabled") is True and sunrise_start is not None and sunrise_end is not None,

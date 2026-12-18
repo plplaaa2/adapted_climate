@@ -18,6 +18,59 @@ from custom_components.adaptive_floor_heating.curve_storage import (
 
 
 class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
+    # Curve-only target error survives reopening, including legacy missing targets.
+    # Related: curve_learning.py, curve_storage.py.
+    async def test_runtime_curve_target_weights_survive_reopen(self):
+        start = datetime.now(UTC).timestamp() - 20000
+        for index, target in enumerate((21.0, 21.5, 22.5, None)):
+            at = start + index * 3000
+            result = CurveResult(
+                f"weight-{index}", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+                "PEAK_CONFIRMED", "AUTO", at, at + 1200, at + 1800, at + 2400,
+                {0: .1, 1: .1}, .2, None, start_temperature=20,
+                off_temperature=20.8, peak_temperature=21, target_peak_temperature=target,
+            )
+            await self.store.save(result)
+        model = self.store.model
+        original = model._runtime_weights(now=start + 20000, curve=True)
+        ordinary = model._runtime_weights(now=start + 20000)
+        self.assertAlmostEqual(original[0] / ordinary[0], 1)
+        self.assertAlmostEqual(model.runtime_curve_weights[model.runtime_samples[1]], .5)
+        self.assertAlmostEqual(model.runtime_curve_weights[model.runtime_samples[2]], .1)
+        self.assertNotIn(model.runtime_samples[3], model.runtime_curve_weights)
+        await self.store.open()
+        restored = self.store.model
+        for before, after in zip(original, restored._runtime_weights(now=start + 20000, curve=True)):
+            self.assertAlmostEqual(before, after)
+        for before, after in zip(ordinary, restored._runtime_weights(now=start + 20000)):
+            self.assertAlmostEqual(before, after)
+
+    # Keep previously recovered records and markers on reopen; related: curve_storage.py.
+    async def test_previously_migrated_learning_is_preserved(self):
+        result = CurveResult(
+            "recovered", "WARM_HEATING", "THRESHOLD_START", "TARGET_REACHED",
+            "PEAK_CONFIRMED", "AUTO", 100, 1900, 2200, 2500,
+            {0: .1, 1: .1}, .2, None, start_temperature=20,
+            off_temperature=20.2, peak_temperature=20.4,
+        )
+        self.assertTrue((await self.store.save(result))[0])
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            payload, = conn.execute("SELECT analysis_json FROM cycles WHERE id=?", ("recovered",)).fetchone()
+            analysis = json.loads(payload)
+            analysis["peak_timeout_migration"] = {"original": {"quality_reason": "INCOMPLETE_PEAK"}}
+            payload = json.dumps(analysis)
+            conn.execute("UPDATE cycles SET analysis_json=? WHERE id=?", (payload, "recovered"))
+            conn.execute("INSERT INTO schema_meta VALUES (?,?)", ("sunrise_saving_migration_v1", "done"))
+
+        await self.store.open()
+        rows = (await self.store.read_cycles())["cycles"]
+        self.assertEqual(rows[0]["analysis"]["peak_timeout_migration"], analysis["peak_timeout_migration"])
+        self.assertTrue(rows[0]["accepted"])
+        self.assertEqual(len(self.store.model.runtime_samples), 1)
+        with closing(sqlite3.connect(self.store.path)) as conn:
+            self.assertEqual(conn.execute("SELECT analysis_json FROM cycles WHERE id=?", ("recovered",)).fetchone()[0], payload)
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key=?", ("sunrise_saving_migration_v1",)).fetchone()[0], "done")
+
     async def test_sunrise_runtime_retains_confirmed_shortfall_and_excludes_daylight_peak(self):
         start = datetime.now(UTC).timestamp() - 7200
         saving = CurveResult(
@@ -40,83 +93,6 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.store.open()
         self.assertEqual(self.store.sunrise_runtime_model.runtime_samples, [])
         self.assertEqual(self.store.sunrise_runtime_model.runtime_average_samples, [])
-
-    # Verify migration boundaries, durable learning and repeatability; related: curve_storage.py, runtime.py.
-    async def test_migrate_legacy_sunrise_saving(self):
-        base = datetime.now(UTC).replace(hour=5, minute=0, second=0, microsecond=0).timestamp() - 86400
-        saving = CurveResult(
-            "recover", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
-            "PEAK_CONFIRMED", "BALANCED", base - 1800, base, base + 900, base + 1200,
-            {0: .1, 1: .1}, .4, None, start_temperature=20, off_temperature=20.2,
-            peak_temperature=20.6, target_peak_temperature=20.5, sunrise_saving=True,
-        )
-        comparison = {"off_at": base, "actual_peak": 20.6, "off_model": "hybrid",
-                      "predictions": {"curve": 20.5}, "errors": {"curve": -.1}}
-        cases = (
-            saving,
-            replace(saving, cycle_id="inside", started_at=base, off_at=base + 600),
-            replace(saving, cycle_id="off-at-end", off_at=base + 3600,
-                    peak_at=base + 3900, ended_at=base + 4200),
-            replace(saving, cycle_id="incomplete", peak_at=None, peak_temperature=None,
-                    end_reason="PEAK_TIMEOUT", invalid_reason="INCOMPLETE_PEAK"),
-            replace(saving, cycle_id="invalid", invalid_reason="SENSOR_UNAVAILABLE"),
-            replace(saving, cycle_id="away", preset="away"),
-            replace(saving, cycle_id="expired"),
-            replace(saving, curve_type="COOLING", end_reason="SUNRISE_COOLING_TARGET", residual_rise=None),
-        )
-        for result in cases:
-            self.assertEqual(await self.store.save(result, comparison if result is saving else None),
-                             (False, "SUNRISE_SAVING"))
-        with closing(sqlite3.connect(self.store.path)) as conn, conn:
-            conn.execute("UPDATE cycles SET raw_pruned=1 WHERE id='expired'")
-            conn.execute("DELETE FROM cycle_buckets WHERE cycle_id='expired'")
-
-        def window(at):
-            return base <= at < base + 3600, None
-
-        schedule = {"start": "05:00:00", "end": "06:00:00", "time_zone": "UTC"}
-        self.assertEqual(await self.store.migrate_sunrise_saving(window, schedule), 2)
-        self.assertEqual(await self.store.migrate_sunrise_saving(window, schedule), 0)
-        await self.store.open()
-        self.assertEqual(await self.store.migrate_sunrise_saving(window, schedule), 0)
-        records = await self.store.read_cycles()
-        rows = {(row["id"], row["curve_type"]): row for row in records["cycles"]}
-        recovered = rows["recover", "WARM_HEATING"]
-        self.assertTrue(recovered["accepted"])
-        self.assertEqual(recovered["quality_reason"], "ACCEPTED")
-        proof = recovered["analysis"]["sunrise_saving_migration"]
-        self.assertEqual(proof["schedule"], schedule)
-        self.assertEqual(proof["original"]["quality_reason"], "SUNRISE_SAVING")
-        self.assertEqual(rows["away", "WARM_HEATING"]["quality_reason"], "AWAY_CYCLE")
-        for result in cases:
-            if result.cycle_id not in ("recover", "away") or result.curve_type == "COOLING":
-                self.assertEqual(rows[result.cycle_id, result.curve_type]["quality_reason"], "SUNRISE_SAVING")
-        self.assertEqual(self.store.model.buckets["WARM_HEATING"], {0: (.1, 1), 1: (.1, 1)})
-        self.assertEqual(self.store.model.runtime_average_samples, [30])
-        self.assertEqual(len(self.store.model.peak_samples), 1)
-        self.assertEqual(self.store.control_feedback, [comparison])
-        self.assertEqual(records["accuracy"]["count"], 1)
-
-        hold = {"started_at": saving.started_at, "off_at": saving.off_at, "peak_at": saving.peak_at,
-                "ended_at": saving.ended_at, "completed": True, "exclusion_reason": None}
-        completed = replace(saving, cycle_id="completed-cooling", curve_type="COOLING",
-                            end_reason="TARGET_REACHED", buckets={0: -.1, 1: -.2},
-                            residual_rise=None, heating_hold=hold)
-        no_hold = replace(completed, cycle_id="missing-hold", heating_hold=None)
-        await self.store.save(completed)
-        await self.store.save(no_hold)
-        self.assertEqual(await self.store.migrate_sunrise_saving(window, schedule, cooling=True), 1)
-        await self.store.open()
-        self.assertEqual(await self.store.migrate_sunrise_saving(window, schedule, cooling=True), 0)
-        cooling = {row["id"]: row for row in (await self.store.read_cycles())["cycles"]
-                   if row["curve_type"] == "COOLING"}
-        self.assertTrue(cooling["completed-cooling"]["accepted"])
-        self.assertEqual(cooling["completed-cooling"]["analysis"]["sunrise_saving_migration"]
-                         ["original"]["quality_reason"], "SUNRISE_SAVING")
-        self.assertEqual(cooling["missing-hold"]["quality_reason"], "SUNRISE_SAVING")
-        self.assertEqual(cooling["recover"]["quality_reason"], "SUNRISE_SAVING")
-        self.assertEqual(self.store.model.buckets["COOLING"], {0: (-.1, 1), 1: (-.2, 1)})
-        self.assertEqual(self.store.model.runtime_average_samples, [30])
 
     # The window contains ten admitted records, not ten attempts; related: curve_storage.py.
     async def test_runtime_average_window_keeps_latest_ten_eligible_cycles(self):
@@ -212,6 +188,66 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hold["below_target_cooling"]["end_reason"], "LOWER_REACHED")
         self.assertEqual(hold["below_target_cooling"]["samples"][-1]["temperature"], 22.5)
         self.assertEqual(self.store.model.buckets["COOLING"], learned)
+        self.assertEqual(self.store.below_bins, {0: [(-.5, None)]})
+        await self.store.reset()
+        self.assertEqual(self.store.below_bins, {})
+
+    # Retain the ON snapshot independently of the raw cycle TTL. Related: start_learning.py.
+    async def test_start_minimum_restore_and_backfill(self):
+        now = datetime.now(UTC).timestamp() - 7200
+        result = CurveResult(
+            "on-test", "PREDICTIVE_WARM_HEATING", "PREDICTIVE_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "BALANCED", now, now+1800, now+2400, now+2700,
+            {0: -.1, 1: -.1, 2: 0, 3: .1, 4: .1, 5: .1, 6: .2, 7: .1}, .3, None,
+            start_temperature=22.7, off_temperature=22.8, peak_temperature=23.1,
+            start_request={"predicted_minimum": 22.4, "threshold": 22.5, "cooling_source": "global",
+                           "cooling_basis": "below_target", "response_delay_minutes": 20})
+        self.assertTrue((await self.store.save(result))[0])
+        self.assertFalse((await self.store.save(result))[0])
+        await self.store.open()
+        summary = self.store.start_summary
+        self.assertEqual(summary["comparisons"], 1)
+        self.assertAlmostEqual(summary["mae"], .1)
+        self.assertEqual(summary["last"]["actual_minimum"], 22.5)
+        self.assertEqual(summary["delay_mae_minutes"], 10)
+        self.assertEqual(summary["by_source"]["below_target_global"]["count"], 1)
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute("UPDATE cycles SET analysis_json=json_remove(analysis_json,'$.start_result')")
+        await self.store.open()
+        self.assertEqual(self.store.start_summary["comparisons"], 0)
+        self.assertEqual(self.store.start_records[0][1]["delay_minutes"], 10)
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute("DELETE FROM cycle_buckets")
+        await self.store.open()
+        self.assertEqual(self.store.start_summary["delay_samples"], 1)
+        await self.store.reset()
+        self.assertEqual(self.store.start_records, [])
+
+    def test_start_timing_requires_confirmed_rebound(self):
+        from custom_components.adaptive_floor_heating.start_learning import start_result
+        self.assertFalse(start_result(22, 15, enumerate([-.1, .1, 0])))
+        self.assertFalse(start_result(22, 15, [(0, -.1), (2, .1), (3, 0), (4, 0)]))
+        record = start_result(22, 12, enumerate([-.1, 0, -.1, .1, 0, .1]))
+        self.assertEqual((record["delay_minutes"], record["minimum_phase"]), (15, "after_off"))
+        self.assertEqual(record["rebound_phase"], "after_off")
+        self.assertEqual(start_result(21.70000076, 20, enumerate([0, .1, 0, 0]))["delay_minutes"], 0)
+
+    def test_start_cooling_weather_and_gaps(self):
+        from custom_components.adaptive_floor_heating.start_learning import below_prediction, cooling_bins
+        rows = [(-.1, 5)] * 4 + [(-.2, 6.5), (-.4, 10.1)]
+        bins = {0: rows, 1: rows}
+        self.assertIsNone(below_prediction(bins, 1, 10, 5))
+        result = below_prediction(bins, 0, 10, 5)
+        self.assertEqual(result["outdoor_radius"], 1.5)
+        self.assertAlmostEqual(result["cooling_delta"], -.24)
+        bins[1] = [(-.2, None)] * 3
+        self.assertEqual(below_prediction(bins, 0, 10, 5)["cooling_source"], "global")
+        self.assertEqual(below_prediction(bins, 0, 10, None)["outdoor_correction"], 0)
+        bins[1] = [(-.9, 5)]*3 + [(0, 11)]*10
+        self.assertAlmostEqual(below_prediction(bins, 5, 5, 5)["outdoor_correction"], -.3)
+        hold = {"completed": True, "below_target_cooling": {"end_reason": "NEXT_ON", "samples": [
+            {"seconds": 0, "temperature": 22}, {"seconds": 600, "temperature": 21.8}]}}
+        self.assertEqual(cooling_bins([hold]), {})
 
     # Quarantine a late peak through migration and admit it only after independent corroboration.
     async def test_control_learning_hold_survives_reopen_and_requires_repeated_late_peaks(self):
@@ -462,7 +498,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.store.save(over2)
         for reload in (False, True):
             if reload:
-                await self.store.cleanup(now=datetime.fromtimestamp(21000, UTC) + timedelta(days=8))
+                await self.store.cleanup(now=datetime.fromtimestamp(21000, UTC) + timedelta(days=15))
                 await self.store.open()
             with self.subTest(reload=reload):
                 model = self.store.model
@@ -512,7 +548,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.store.save(replace(base, cycle_id='wrong-round', ended_at=40002),
                               {"off_at": 9999, "actual_peak": 21.2, "predictions": {"curve": 99}})
         await self.store.save(replace(base, cycle_id='cooling', curve_type='COOLING', ended_at=40003))
-        await self.store.cleanup(now=datetime.fromtimestamp(40003, UTC) + timedelta(days=8))
+        await self.store.cleanup(now=datetime.fromtimestamp(40003, UTC) + timedelta(days=15))
         await self.store.open()
         response = await self.store.read_cycles(5, heating_only=True)
         self.assertEqual(len(response['cycles']), 5)
@@ -579,15 +615,10 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         await reopened.open()
         self.assertAlmostEqual(reopened.model.peak_samples[0]['minutes'], 30, places=5)
         self.assertIsNone(reopened.model.peak_samples[0]["outdoor"])
-        rows = await reopened.outdoor_migration_rows()
-        self.assertEqual(await reopened.save_outdoor_migration([(rows[0], -4, -10)]), 1)
-        self.assertEqual(await reopened.save_outdoor_migration([(rows[0], -4, -10)]), 0)
-        await reopened.open()
-        self.assertEqual(await reopened.outdoor_migration_rows(), [])
-        self.assertEqual(reopened.model.peak_samples[0]["outdoor"], -10)
-        self.assertEqual(reopened.model.runtime_sample_weather, {reopened.model.runtime_samples[0]: -4})
         cycle = (await reopened.read_cycles())["cycles"][0]
-        self.assertEqual((cycle["outdoor_temperature"], cycle["outdoor_mean"], cycle["outdoor_end"]), (-10, -4, -10))
+        self.assertEqual(cycle["outdoor_temperature"], -10)
+        self.assertIsNone(cycle["outdoor_mean"])
+        self.assertIsNone(cycle["outdoor_end"])
 
     # Schema 3 memory and schema 4 delayed profiles must coexist; related: curve_memory.py.
     async def test_delayed_profiles_survive_schema_three_migration_and_raw_cleanup(self):
@@ -617,7 +648,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(prediction.rise, 0.7)
         self.assertIn("long_term", self.store.model.prediction_source)
         with closing(sqlite3.connect(self.store.path)) as conn:
-            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '20')
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '21')
 
     async def asyncSetUp(self):
         self.folder = tempfile.TemporaryDirectory()
@@ -628,6 +659,74 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         self.folder.cleanup()
+
+    # Preserve only completed ON intervals across pruning, reopening, and reset; related: curve_api.py.
+    async def test_common_on_curve_bootstrap_deduplication_and_reset(self):
+        start = datetime.now(UTC).replace(microsecond=0).timestamp() - 7200
+        result = CurveResult(
+            "common-test", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "BALANCED", start, start + 1800, start + 2400, start + 2700,
+            {0: .1, 1: .2, 2: 0, 3: 0, 4: 0, 5: .1, 6: .9}, .4, None,
+            start_temperature=20, off_temperature=20.4, peak_temperature=20.8,
+        )
+        self.assertTrue((await self.store.save(result))[0])
+        self.assertEqual(len(self.store.common_on_curve), 6)
+        self.assertAlmostEqual(self.store.common_on_curve[-1]["observed_mean"], .4)
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+        self.assertFalse((await self.store.save(result))[0])
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+        # Emulate an upgrade: retained raw buckets bootstrap once into the new store.
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute("DELETE FROM common_on_buckets")
+            conn.execute("DELETE FROM common_on_cycles")
+            conn.execute("DELETE FROM schema_meta WHERE key='common_on_initialized'")
+        await self.store.open()
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+        await self.store.open()
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+        await self.store.cleanup(now=datetime.fromtimestamp(result.ended_at, UTC) + timedelta(days=15))
+        await self.store.open()
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+        await self.store.reset()
+        self.assertEqual(self.store.common_on_curve, [])
+        self.assertTrue((await self.store.save(replace(result, cycle_id="after-reset")))[0])
+        await self.store.open()
+        self.assertEqual(self.store.common_on_curve[-1]["samples"], 1)
+
+    # Keep the legacy seed distinct from independently measured ON evidence; related: curve_api.py.
+    async def test_common_on_seed_is_one_reference_not_a_sample(self):
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            conn.execute("DELETE FROM schema_meta WHERE key='common_on_initialized'")
+        rows = self.store._initialize_common_on_sync([(0, .4), (1, .5)])
+        self.assertEqual((rows[0]["seed_rise"], rows[0]["samples"], rows[0]["rise"]), (.4, 0, .4))
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            self.store._accumulate_common_on(conn, "new", 0, 600, [(0, .2), (1, .1), (2, 2)])
+        rows = self.store._common_on_snapshot_sync()
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(rows[0]["samples"], 1)
+        self.assertAlmostEqual(rows[0]["rise"], .3)
+        self.assertAlmostEqual(rows[1]["observed_mean"], .3)
+
+    # Keep raw evidence through day 14 and expire it afterward; related: curve_storage.py.
+    async def test_raw_buckets_expire_after_fourteen_days(self):
+        ended = datetime.now(UTC).replace(microsecond=0) - timedelta(days=13)
+        end = ended.timestamp()
+        result = CurveResult(
+            "retention", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "BALANCED", end - 5400, end - 3600, end - 1800, end,
+            {0: .1, 1: .1}, .4, None, start_temperature=20,
+            off_temperature=20.2, peak_temperature=20.6,
+        )
+        await self.store.save(result)
+        await self.store.cleanup(now=ended + timedelta(days=13))
+        before = (await self.store.read_cycles())["cycles"][0]
+        self.assertEqual(before["raw_status"], "available")
+        self.assertEqual(len(before["buckets"]), 2)
+        await self.store.cleanup(now=ended + timedelta(days=14, seconds=1))
+        after = (await self.store.read_cycles())["cycles"][0]
+        self.assertEqual(after["raw_status"], "expired")
+        self.assertEqual(after["buckets"], [])
+        self.assertEqual(after["id"], result.cycle_id)
 
     async def test_operation_history_import_is_idempotent_and_seeds_period(self):
         events = [("heater", 10, {"on": True}), ("heater", 20, {"on": None}),
@@ -658,7 +757,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             "outdoor", "COOLING", "THRESHOLD_START", "TARGET_REACHED",
             "NEXT_ON", "AUTO", 1, 601, 901, 1501,
             {0: -0.1, 1: -0.2}, None, None,
-            cooling_outdoor_groups={0: "NORMAL", 1: "COLD"},
+            cooling_outdoor_groups={0: "NORMAL", 1: "COLD"}, cooling_weather={0: 3.2, 1: -1.5},
         )
         self.assertTrue((await self.store.save(result))[0])
         self.assertFalse((await self.store.save(result))[0])
@@ -667,10 +766,12 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             ("NORMAL", 0): (-0.1, 1), ("COLD", 1): (-0.2, 1),
         })
         self.assertEqual(self.store.model.outdoor_cooling_memory["COLD"].current[1].samples, 1)
+        self.assertEqual(self.store.peak_bins, {0: [(-.1, 3.2)], 1: [(-.2, -1.5)]})
         await self.store.reset()
         await self.store.open()
         self.assertEqual(self.store.model.outdoor_cooling, {})
         self.assertEqual(self.store.model.outdoor_cooling_memory["COLD"].current, {})
+        self.assertEqual(self.store.peak_bins, {})
 
     async def test_legacy_hybrid_summary_migrates_once_and_keeps_measured_residuals(self):
         result = CurveResult(
@@ -707,7 +808,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(reopened.model.buckets["WARM_HEATING"][1], (0.2, 1))
         self.assertEqual(reopened.model.residual["WARM_HEATING"], (0.3, 1))
         self.assertEqual(reopened.model.peak_delay["WARM_HEATING"], (5.0, 1))
-        await reopened.cleanup(now=datetime.fromtimestamp(1501, UTC) + timedelta(days=8))
+        await reopened.cleanup(now=datetime.fromtimestamp(1501, UTC) + timedelta(days=15))
         with closing(sqlite3.connect(self.store.path)) as conn:
             self.assertEqual(conn.execute("SELECT count(*) FROM cycles").fetchone()[0], 1)
             self.assertEqual(conn.execute("SELECT count(*) FROM cycle_buckets").fetchone()[0], 0)
@@ -779,7 +880,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accepted["analysis"]["learning"]["before"]["current"], [])
         saved_promotion = learning["after"]["promotion"]
         self.assertEqual(saved_promotion["first_blocker"]["reasons"], ["INSUFFICIENT_SAMPLES"])
-        await self.store.cleanup(now=datetime.fromtimestamp(failed.ended_at, UTC) + timedelta(days=8))
+        await self.store.cleanup(now=datetime.fromtimestamp(failed.ended_at, UTC) + timedelta(days=15))
         cycle = (await self.store.read_cycles(1, accepted=False))["cycles"][0]
         self.assertEqual(cycle["raw_status"], "expired")
         self.assertEqual(cycle["bucket_count"], 3)
@@ -808,7 +909,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         excluded = replace(result, cycle_id="excluded", invalid_reason="RELOAD_OR_SHUTDOWN")
         self.assertFalse((await self.store.save(excluded))[0])
 
-        await self.store.cleanup(now=datetime.fromtimestamp(result.ended_at, UTC) + timedelta(days=8))
+        await self.store.cleanup(now=datetime.fromtimestamp(result.ended_at, UTC) + timedelta(days=15))
         await self.store.open()
         cycles = {row["id"]: row for row in (await self.store.read_cycles(curve_type="COOLING"))["cycles"]}
         self.assertEqual(cycles[result.cycle_id]["raw_status"], "expired")
@@ -890,7 +991,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
                              off_profile={"duration":30,"slope":.8,"rise":.6,"points":[[0,0],[225,.6]]})
         for index in range(8):
             self.assertTrue((await self.store.save(replace(result, cycle_id=f"late-{index}")))[0])
-        await self.store.cleanup(now=datetime.fromtimestamp(15900, UTC) + timedelta(days=8))
+        await self.store.cleanup(now=datetime.fromtimestamp(15900, UTC) + timedelta(days=15))
         await self.store.open()
         prediction = self.store.model.predict_off_response("WARM_HEATING", 30, .8, now=15900)
         self.assertIsNotNone(prediction)
@@ -912,7 +1013,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             await self.store.save(replace(result, cycle_id=f"off-{index}"))
         await self.store.save(replace(result, cycle_id="off-2"))
         self.assertEqual(len(self.store.model.off_profiles["WARM_HEATING"]), 3)
-        await self.store.cleanup(now=datetime.fromtimestamp(3900, UTC) + timedelta(days=8))
+        await self.store.cleanup(now=datetime.fromtimestamp(3900, UTC) + timedelta(days=15))
         await self.store.open()
         prediction = self.store.model.predict_off_response("WARM_HEATING", 30, 0.8, now=3900)
         self.assertAlmostEqual(prediction.rise, 0.6)
@@ -932,7 +1033,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.model.buckets["WARM_HEATING"][0], (0.1, 4))
         self.assertIsNone(self.store.model.predict_off_response("WARM_HEATING", 30, 0.8))
         with closing(sqlite3.connect(self.store.path)) as conn:
-            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '20')
+            self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key='version'").fetchone()[0], '21')
 
     async def test_profile_limit_and_corruption_are_isolated(self):
         result = CurveResult(

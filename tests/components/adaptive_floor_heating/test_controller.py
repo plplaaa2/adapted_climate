@@ -62,6 +62,22 @@ class ControllerTests(unittest.TestCase):
         model.report_temperature(23.5, 6)
         self.assertFalse(model.decide(7, True, 1).heating)
 
+    def test_stop_threshold_policies_match_original_mode_formulas(self):
+        model = ThermostatController(Settings(minimum_on_time=0, minimum_off_time=0,
+                                              hot_tolerance=0.4, heat_hot_tolerance=0.2))
+        model.target, model.startup_off_seen = 23.0, True
+        for mode, tolerance in (("heat", .2), ("auto", .4)):
+            with self.subTest(mode=mode):
+                model.mode = mode
+                self.assertEqual(model.stop_tolerance(), tolerance)
+                self.assertEqual(model.stop_target(), 23.0 + tolerance)
+                self.assertEqual(model.stop_target("auto"), 23.0 + .4)
+                self.assertEqual(model.stop_target("auto", sunrise=True), 23.0)
+                model.report_temperature(model.stop_target() - .01, 1)
+                self.assertTrue(model.decide(1, True, 0).heating)
+                model.report_temperature(model.stop_target(), 2)
+                self.assertFalse(model.decide(2, True, 0).heating)
+
     def test_band_retains_observed_state(self):
         model = self.model(23.0)
         self.assertTrue(model.decide(600, True, 0).heating)
@@ -98,10 +114,9 @@ class ControllerTests(unittest.TestCase):
         model.set_mode("heat", 1801, False, 1)
         self.assertFalse(model.faults)
 
-    # Restrict early AUTO selection to its recorded override; related: runtime.py, storage.py.
+    # Other faults and invalid sensors retain their recovery guards; related: runtime.py.
     def test_auto_recovery_still_checks_fault_origin_and_sensor(self):
         cases = (
-            (False, {"external_override"}, 22),
             (True, {"external_override", "overheat"}, 22),
             (True, {"external_override"}, None),
         )
@@ -115,6 +130,16 @@ class ControllerTests(unittest.TestCase):
                     model.set_mode("auto", 1, False, 0)
                 self.assertEqual(model.mode, "off")
                 self.assertEqual(model.faults, faults)
+
+    def test_external_override_recovery_for_auto_and_heat(self):
+        for mode in ("auto", "heat"):
+            with self.subTest(mode=mode):
+                model = self.model(22)
+                model.mode = "off"
+                model.faults = {"external_override"}
+                model.set_mode(mode, 1, False, 0)
+                self.assertFalse(model.faults)
+                self.assertEqual(model.decide(1, False, 0).state, "WAIT_MIN_OFF")
 
     def test_target_change_preserves_mode_and_minimum_time(self):
         model = self.model(23)

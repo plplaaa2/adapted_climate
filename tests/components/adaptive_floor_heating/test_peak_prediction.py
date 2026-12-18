@@ -14,12 +14,35 @@ def training(outdoors=True):
 
 
 def predict(rows=None, **changes):
-    args = dict(start=20, temperature=20.2, minutes=60, outdoor=0, now=1000, bias=0)
+    args = dict(start=20, temperature=20.2, minutes=60, outdoor=0, now=1000)
     args.update(changes)
     return forecast(training() if rows is None else rows, **args)
 
 
 class HybridPeakTests(unittest.TestCase):
+    # Check radius thresholds, missing readings and common fallback; related: peak_prediction.py.
+    def test_weather_neighborhood_thresholds_and_fallback(self):
+        select = peak_prediction.outdoor_neighborhood
+        for radius in (1, 1.5, 2.5):
+            rows = [radius] * 5 + [5.01, None]
+            self.assertEqual(select(rows, 0, lambda row: row), [radius] * 5)
+        self.assertEqual(select([5, 5, 5, 5.01, None], 0, lambda row: row), [5, 5, 5])
+        self.assertIsNone(select([5, 5, None], 0, lambda row: row))
+        self.assertIsNone(select([0] * 5, None, lambda row: row))
+
+    # Live residuals use the shared curve. Legacy records still decode. Related: peak_prediction.py.
+    def test_common_weather_fallback_and_legacy_weighted_record(self):
+        rows = [sample(20, 20.2, 21, minutes, 20, 100 + i)
+                for i, minutes in enumerate((55, 60, 65))]
+        common, distant = predict(rows, outdoor=None), predict(rows, outdoor=0)
+        self.assertAlmostEqual(common["predicted_peak"], distant["predicted_peak"])
+        self.assertEqual(common["nearby_samples"], 3)
+        self.assertIsNone(predict([rows[0]] * 5, minutes=55, outdoor=20))
+        saved = dict(kind="weighted_residual_v1", temperature=20.2, base_residual=.8,
+                     predicted_peak=21, sample_count=3, nearby_samples=3, weight_sum=2)
+        self.assertTrue(valid_forecast(saved))
+        self.assertFalse(valid_forecast(dict(saved, predicted_peak=22)))
+
     def test_calibration_reuses_unchanged_samples_and_matches_uncached_fit(self):
         rows = [sample(22, 22.1 + (i % 5) * .03, 22.8 + (i % 7) * .05,
                        25 + (i % 20) * 2, -5 + i % 16, 100 + i) for i in range(60)]
@@ -35,8 +58,8 @@ class HybridPeakTests(unittest.TestCase):
             self.assertEqual(fit.call_count, 2)
 
     def test_hybrid_interpolates_duration_specific_rise_and_refuses_short_extrapolation(self):
-        rows = [sample(22, 22, 22 + rise, minutes, None, 100)
-                for minutes, rise in ((20, .6), (30, .8), (40, 1.6))]
+        rows = [sample(22, 22, 22 + rise, minutes, None, 100 + i)
+                for i, (minutes, rise) in enumerate(((20, .6), (30, .8), (40, 1.6)))]
         hybrid = predict(rows, start=22, temperature=22, minutes=25)
         self.assertEqual(hybrid["kind"], "hybrid_v1")
         self.assertAlmostEqual(hybrid["base_residual"], .7)
@@ -52,36 +75,49 @@ class HybridPeakTests(unittest.TestCase):
         self.assertEqual(predict(rows+[sample(20, 20.2, 24, 60, -30, 2000)]), value)
         self.assertGreaterEqual(value['predicted_peak'], value['temperature'])
 
-    def test_weather_uses_five_degree_bands_and_falls_back_outside_learned_bands(self):
-        rows = [sample(20, 20.2, peak, minutes, outdoor, 100 + i)
+    # Verify adaptive boundaries and fallback to shared evidence; related: peak_prediction.py.
+    def test_weather_uses_nearest_supported_neighborhood(self):
+        rows = [sample(20, 20.2, peak, minutes, outdoor, 100 + i * 2 + j)
                 for i, minutes in enumerate((55, 60, 65))
-                for peak, outdoor in ((20.8, -0.1), (21.6, 0))]
+                for j, (peak, outdoor) in enumerate(((20.8, -0.1), (21.6, 0)))]
         cold, warm = predict(rows, outdoor=-0.01), predict(rows, outdoor=4.99)
-        self.assertLess(cold["outdoor_correction"], 0)
-        self.assertGreater(warm["outdoor_correction"], 0)
         self.assertEqual(cold["outdoor_status"], "learned")
-        self.assertEqual(predict(rows, outdoor=-5.01)["outdoor_correction"], 0)
-        self.assertEqual(predict(rows, outdoor=5)["outdoor_status"], "untrained")
+        self.assertEqual(predict(rows, outdoor=-5.11)["outdoor_correction"], 0)
+        self.assertEqual(warm["outdoor_status"], "learned")
+        # Separate selected rows from all outdoor records; related: peak_prediction.py, panel.js.
+        self.assertEqual((cold["outdoor_radius"], cold["outdoor_selected_samples"]), (1, 6))
+        self.assertEqual((warm["outdoor_radius"], warm["outdoor_selected_samples"], warm["outdoor_samples"]), (5, 3, 6))
+        self.assertTrue(valid_forecast(warm))
+        self.assertTrue(valid_forecast({k: v for k, v in warm.items() if k not in ("outdoor_radius", "outdoor_selected_samples")}))
+        self.assertEqual(predict(rows, outdoor=5.01)["outdoor_status"], "untrained")
         self.assertLessEqual(abs(cold["outdoor_correction"]), .3)
-        self.assertTrue(valid_forecast(predict(outdoor=-60, temperature=22, bias=.5)))
+        self.assertTrue(valid_forecast(predict(outdoor=-60, temperature=22)))
 
     def test_unknown_conditions_remain_unknown_and_insufficient_samples_fall_back(self):
         self.assertEqual(predict(outdoor=None)['outdoor_status'], 'missing')
         value = predict(training(False))
         self.assertEqual(value['outdoor_status'], 'untrained')
         self.assertEqual(value['outdoor_correction'], 0)
-        self.assertIsNone(predict(training()[:2]))
+        evidence = {}
+        self.assertIsNone(predict(training()[:2], evidence=evidence))
+        self.assertEqual(evidence["reason"], "TOO_FEW_CYCLES")
+        rows = [sample(20, 20.2, 21, 60, 5, i) for i in (10, 20, 30)]
+        self.assertIsNone(predict(rows, evidence=evidence))
+        self.assertEqual(evidence["reason"], "NO_DURATION_BRACKET")
         self.assertIsNone(predict(minutes=10))
         self.assertIsNone(predict(temperature=float('nan')))
 
     def test_correction_caps_and_durable_breakdown_reject_corruption(self):
-        value = predict(temperature=23, outdoor=-50, bias=.5)
+        value = predict(temperature=23, outdoor=-50)
         self.assertTrue(valid_forecast(value))
         self.assertLessEqual(abs(value['predicted_peak']-value['temperature']-value['base_residual']), .500001)
         saved = dict(off_at=1000, predictions={'curve': value['predicted_peak']}, confidences={'curve': None},
                      comparison_counts={'curve': 0}, selected_model='curve', peak_forecast=value)
         self.assertEqual(_decode_off_prediction(saved), saved)
-        legacy = {**saved, "off_model": "additive", "peak_forecast": {**value, "kind": "additive_v1"}}
+        self.assertNotIn("error_correction", value)
+        old = {**value, "error_correction": .2, "predicted_peak": value["predicted_peak"] + .2}
+        self.assertTrue(valid_forecast(old))
+        legacy = {**saved, "off_model": "additive", "peak_forecast": {**value, "kind": "additive_v1", "error_correction": 0}}
         self.assertEqual(_decode_off_prediction(legacy), legacy)
         corrupt = deepcopy(saved)
         corrupt['peak_forecast']['predicted_peak'] += 1
@@ -93,5 +129,7 @@ class HybridPeakTests(unittest.TestCase):
         restored = decode_state(state)
         self.assertEqual(restored['additive_feedback'], state['additive_feedback'])
         self.assertEqual(restored['prediction_bias']['curve'], 0)
+        state["hybrid_feedback"] = {"bias": .3, "errors": [.1]}
+        self.assertEqual(decode_state(state)["hybrid_feedback"], {"bias": 0, "errors": [.1]})
         state['additive_feedback']['bias'] = float('nan')
         self.assertEqual(decode_state(state)['additive_feedback'], {'bias': 0.0, 'errors': []})

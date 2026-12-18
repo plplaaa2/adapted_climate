@@ -98,3 +98,52 @@ class ActuatorTests(unittest.IsolatedAsyncioTestCase):
         await self.actor.wait()
         self.assertEqual(self.calls, [True, False])
         self.assertEqual(self.faults, ["actuation_fault"])
+
+    async def test_climate_stability_resets_on_reversed_response(self):
+        raw = [False, False]
+        confirmations = []
+        actor = SwitchActuator(
+            self.actor._send, lambda: None, self.faults.append, asyncio.get_running_loop().time,
+            timeout=.3, retry_delays=(), confirmed=lambda desired: raw[0] is desired,
+            command_confirmed=confirmations.append, stability_state=lambda: tuple(raw),
+            stability_seconds=.08,
+        )
+        async def send(_value):
+            pass
+        actor._send = send
+        actor.observe(False, initial=True)
+        actor.request(True)
+        await asyncio.sleep(.01)
+        raw[:] = [True, True]
+        actor.observe_raw(tuple(raw))
+        await asyncio.sleep(.05)
+        raw[:] = [False, False]
+        actor.observe_raw(tuple(raw))
+        await asyncio.sleep(.01)
+        raw[:] = [True, True]
+        actor.observe_raw(tuple(raw))
+        await asyncio.sleep(.04)
+        self.assertTrue(actor.busy)
+        self.assertIs(actor.observed, False)
+        await actor._task
+        self.assertEqual(confirmations, [True])
+        await actor.close()
+
+    async def test_climate_stability_timeout_is_not_extended_by_bounces(self):
+        raw = [False, False]
+        calls, faults = [], []
+        async def send(value):
+            calls.append(value)
+        actor = SwitchActuator(send, lambda: None, faults.append, asyncio.get_running_loop().time,
+                               timeout=.10, retry_delays=(), confirmed=lambda value: raw[0] is value,
+                               stability_state=lambda: tuple(raw), stability_seconds=.08)
+        actor.observe(False, initial=True)
+        actor.request(True)
+        for index in range(5):
+            await asyncio.sleep(.02)
+            raw[:] = [bool(index % 2), bool(index % 2)]
+            actor.observe_raw(tuple(raw))
+        await asyncio.sleep(.03)
+        self.assertIn("actuation_fault", faults)
+        self.assertEqual(calls[:2], [True, False])
+        await actor.close()

@@ -19,12 +19,18 @@ class SwitchActuator:
         confirmed: Callable[[bool], bool] | None = None,
         confirmation_delay: float = 0,
         command_confirmed: Callable[[bool], None] | None = None,
+        stability_state: Callable[[], tuple[bool | None, bool | None]] | None = None,
+        stability_seconds: float = 0,
     ) -> None:
         self._send, self._changed, self._fault, self._clock = send, changed, fault, clock
         self._timeout, self._retry_delays = timeout, retry_delays
         # Delay Climate confirmation without extending service execution. Related: runtime.py.
         self._confirmation_delay = confirmation_delay
         self._command_confirmed = command_confirmed
+        self._stability_state = stability_state
+        self._stability_seconds = stability_seconds
+        self._raw_state = None
+        self._raw_since = self._stable_since = None
         self.observed: bool | None = None
         # Climate commands confirm their target separately from actual heat. See runtime.py.
         self._confirmed = confirmed or (lambda heating: self.observed is heating)
@@ -50,6 +56,36 @@ class SwitchActuator:
             self.off_exhausted = False
         self._event.set()
         return unexpected
+
+    # Wake Climate confirmation without changing the confirmed actuator state; related: runtime.py.
+    def observe_raw(self, state: tuple[bool | None, bool | None]) -> None:
+        if state != self._raw_state:
+            self._raw_state = state
+            self._raw_since = self._clock()
+        self._event.set()
+
+    async def _wait_stable(self, heating: bool, sent_at: float) -> None:
+        """Wait within one fixed timeout for an unchanged expected Climate response."""
+        deadline = sent_at + max(self._timeout, self._confirmation_delay + self._stability_seconds)
+        async with asyncio.timeout(max(0, deadline - self._clock())):
+            while True:
+                self._event.clear()
+                state = self._stability_state()
+                if state != self._raw_state:
+                    self._raw_state, self._raw_since = state, self._clock()
+                if state[0] is heating and state[1] is not None:
+                    since = max(sent_at, self._raw_since)
+                    remaining = max(since + self._stability_seconds,
+                                    sent_at + self._confirmation_delay) - self._clock()
+                    if remaining <= 0:
+                        self._stable_since = since
+                        return
+                    try:
+                        await asyncio.wait_for(self._event.wait(), remaining)
+                    except TimeoutError:
+                        pass
+                else:
+                    await self._event.wait()
 
     @property
     def busy(self) -> bool:
@@ -82,6 +118,7 @@ class SwitchActuator:
             return
         self.predictive_start_requested = heating and predictive_start
         generation = self._generation
+        self._stable_since = None
         self.pending = heating
         self._task = asyncio.create_task(
             self._run(heating, generation), name="adaptive_floor_heating_switch"
@@ -99,11 +136,14 @@ class SwitchActuator:
                 try:
                     async with asyncio.timeout(self._timeout):
                         self._event.clear()
+                        sent_at = self._clock()
                         await self._send(heating)
-                        while not self._confirmation_delay and not self._confirmed(heating):
+                        while self._stability_state is None and not self._confirmation_delay and not self._confirmed(heating):
                             await self._event.wait()
                             self._event.clear()
-                    if self._confirmation_delay:
+                    if self._stability_state is not None:
+                        await self._wait_stable(heating, sent_at)
+                    elif self._confirmation_delay:
                         await asyncio.sleep(self._confirmation_delay)
                         if not self._confirmed(heating):
                             raise TimeoutError

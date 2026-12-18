@@ -48,7 +48,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await panel.locator('[data-learning-summary="accepted"]').textContent(),"난방 6회 · 냉각 6구간");
   assert.equal(await panel.locator('[data-learning-summary="outdoor-range"]').textContent(),"-5.0 ~ 10.0 °C");
   assert.equal(await panel.locator('[data-learning-summary="validation"]').textContent(),"2회 · 평균 절대오차 0.30 °C");
-  assert.match(await panel.locator('dt:has(+ [data-learning-summary="validation"])').textContent(),/최근 보정 비교/);
+  assert.match(await panel.locator('dt:has(+ [data-learning-summary="validation"])').textContent(),/최근 예측 비교/);
   assert.equal(await panel.locator(".sensor-roles>span.is-active").count(),0);
   assert.equal(await panel.locator('.sensor-roles>span[aria-current="step"]').count(),0);
   await page.evaluate(()=>{window.hass.states["sensor.prediction"].attributes.observation_status="idle";window.hass.states["sensor.prediction"].attributes.learning_status="applied";window.hass.states["sensor.prediction"].attributes.prediction_status="completed";window.panel.hass={...window.hass};});
@@ -87,8 +87,8 @@ const assert=require("node:assert/strict"),path=require("node:path");
     Object.assign(attrs,{off_model:"hybrid",active_off_model:"runtime",prediction_on:false,
       heating_prediction_info:{model:"runtime",planned_minutes:45,planned_off_at:1791002700},
       runtime_off_plan:{planned_minutes:45},
-      hybrid_control_support:{reason:"INSUFFICIENT_DURATION_SUPPORT",shorter_cycles:1,longer_cycles:2}});
-    Object.assign(attrs.off_prediction,{off_model:"runtime",required_heating_minutes:40,runtime_extrapolated:true});
+      hybrid_control_support:{reason:"INSUFFICIENT_DURATION_SUPPORT",early_minimum_minutes:39.5,shorter_cycles:1,longer_cycles:2}});
+    Object.assign(attrs.off_prediction,{off_model:"runtime",runtime_control_minimum:37,shortfall_minimum:42,required_heating_minutes:40,runtime_extrapolated:true});
     window.panel.hass={...window.hass};
   });
   await panel.getByRole("tab",{name:"예측 분석",exact:true}).click();
@@ -99,12 +99,13 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await panel.locator('[data-prediction-label="live-runtime"]').textContent(),"예상 총 가동시간");
   assert.notEqual(await field("planned-end").textContent(),"해당 없음");
   assert.equal(await panel.locator(".runtime-details").isVisible(),true);
+  assert.match(await panel.locator("[data-runtime-details]").textContent(),/예측 정지 최소 가동시간39\.5분 이후/);
   assert.equal(await panel.locator(".peak-details").isVisible(),false);
   assert.match(await panel.locator(".prediction-explanation").textContent(),/종료 예약은 유지/);
   await page.evaluate(()=>{
     const attrs=window.hass.states["climate.room"].attributes;
     attrs.active_off_model="hybrid";
-    const forecast={kind:"hybrid_v1",temperature:23,base_residual:1,outdoor_correction:-.2,reaction_correction:.1,error_correction:0,limit_correction:0,predicted_peak:23.9,sample_count:6,nearby_samples:3,outdoor_samples:4,outdoor_status:"extrapolated"};
+    const forecast={kind:"hybrid_v1",temperature:23,base_residual:1,outdoor_correction:-.2,reaction_correction:.1,limit_correction:0,predicted_peak:23.9,sample_count:6,nearby_samples:3,outdoor_samples:4,outdoor_status:"extrapolated"};
     attrs.off_prediction={model:"curve",off_model:"hybrid",predicted_peak:23.9,peak_forecast:forecast};
     window.panel.hass={...window.hass};
   });
@@ -127,6 +128,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.match(await sum.textContent(),/가동시간별 잔열/);
   assert.equal(await panel.locator("#prediction > article").first().getAttribute("class"),"box prediction-summary");
   assert.match(await sum.textContent(),/외기 보정/);
+  assert.doesNotMatch(await sum.textContent(),/최근 오차 보정/);
   assert.match(await sum.textContent(),/최종 예상 Peak23\.9 °C/);
   assert.match(await sum.textContent(),/해당 기온의 정확도는 미검증/);
   await page.evaluate(()=>{window.hass.config.unit_system.temperature="°F";window.panel.hass={...window.hass};});
@@ -165,8 +167,18 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await field("last-off-model").textContent(),"가동합산 모델");
   assert.equal(await field("last-off-decision").textContent(),"목표 23.5 °C · 예상 최고 23.9 °C · 초기 예약보다 1.5분 늦게 정지 요청");
   assert.equal(await field("comparison-count").textContent(),"4회");
+  // Verify initial and final deadlines independently; related: panel.js, runtime.py.
+  await page.evaluate(()=>{
+    const last=window.hass.states["climate.room"].attributes.last_off_prediction;
+    last.advance_minutes=1;
+    last.off_control={action:"early_off",forecast_available:true,comparable_cycles:4,original_planned_minutes:42,
+      planned_minutes:47,extension_minutes:5,extension_limit:8.4,extension_remaining:3.4};
+    window.panel.hass={...window.hass};
+  });
+  assert.match(await field("last-off-decision").textContent(),/초기 예약보다 4.0분 늦게.*최종 예약보다 1.0분 일찍.*잔여 3.40분/);
   await page.evaluate(()=>{
     const attrs=window.hass.states["climate.room"].attributes;
+    delete attrs.last_off_prediction.off_control;
     attrs.last_off_prediction.off_learning_source="long_term";
     attrs.start_prediction={status:"waiting",predicted_minimum:22.6,threshold:22.5,response_delay_minutes:15,
       cooling_delta:-.25,cooling_source:"outdoor",outdoor_group:"COLD",cooling_layers:["blended"]};
@@ -176,8 +188,19 @@ const assert=require("node:assert/strict"),path=require("node:path");
   const start = field("start-evidence");
   assert.match(await start.textContent(),/예상 최저 22\.60 °C · 시작 기준 22\.50 °C · 반응 지연 15분 · 외기별 냉각 \(추움\) · 장기\+최근 학습/);
   assert.equal(await panel.locator("#dashboard .start-prediction-info").textContent(),await start.textContent());
+  // Check that the panel distinguishes the ON basis from the peak graph. Related: panel.js.
   await page.evaluate(()=>{
     const attrs=window.hass.states["climate.room"].attributes;
+    Object.assign(attrs.start_prediction,{cooling_basis:"below_target",delay_source:"minimum",outdoor_radius:1.5,minimum_samples:5,cooling_layers:["below_target"]});
+    attrs.start_learning={comparisons:2,mae:.15,last:{actual_minimum:22.5,request:{predicted_minimum:22.4}}};
+    window.panel.hass={...window.hass};
+  });
+  assert.match(await start.textContent(),/최저점 도달 기준.*목표 이하 냉각.*±1.5 °C.*최소 5회.*22.40 °C → 22.50 °C.*0.15 °C/);
+  await page.evaluate(()=>{
+    const attrs=window.hass.states["climate.room"].attributes;
+    delete attrs.start_learning;
+    delete attrs.start_prediction.cooling_basis;
+    delete attrs.start_prediction.delay_source;
     Object.assign(attrs.start_prediction,{status:"no_cooling",cooling_delta:.1,cooling_source:"global",cooling_layers:["current","long_term"]});
     window.hass.config.unit_system.temperature="°F";
     window.panel.hass={...window.hass};
