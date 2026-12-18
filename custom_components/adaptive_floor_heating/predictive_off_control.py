@@ -15,6 +15,11 @@ _LOGGER = logging.getLogger(f"{__package__}.runtime")
 class PredictiveOffControl:
     """Implement OFF planning against the owning runtime state; related: runtime.py."""
 
+    # Use the same precision for extension and cutoff decisions. Related: runtime.py, test_runtime.py.
+    @staticmethod
+    def _plan_seconds_left(deadline: float, now: float) -> float:
+        return round(deadline - now, 2)
+
     # Apply the common duration curve and independent corrections; related: peak_prediction.py, runtime.py.
     def _hybrid_peak(self, now: float, *, evidence=None) -> tuple[dict | None, int]:
         """Estimate the hybrid peak from completed observations."""
@@ -73,7 +78,7 @@ class PredictiveOffControl:
             if (self._runtime_off_planned_at is not None and self.runtime_off_plan is not None
                     and self._runtime_off_started_at == self.actuator.changed_at):
                 self.heating_prediction_info = dict(self.runtime_off_plan)
-                if now < self._runtime_off_planned_at:
+                if self._plan_seconds_left(self._runtime_off_planned_at, now) > 0:
                     return Decision(True, "HEATING", self._runtime_off_planned_at)
                 if minimum_on:
                     return Decision(True, "WAIT_MIN_ON", self.actuator.changed_at + self.controller.settings.minimum_on_time)
@@ -91,7 +96,7 @@ class PredictiveOffControl:
         extra = 0.0
         if (plan and self._runtime_off_planned_at is not None
                 and self._runtime_off_started_at == self.actuator.changed_at
-                and -2 <= self._runtime_off_planned_at - now <= 300 and deficit
+                and -2 <= self._plan_seconds_left(self._runtime_off_planned_at, now) <= 300 and deficit
                 and self._predictive_stop is None and self.actuator.pending is not False):
             _, remaining = self._extension_budget(plan, deficit)
             check = round(time.time() + (self._next_sensor_check or now) - now)
@@ -129,6 +134,9 @@ class PredictiveOffControl:
             live_bracket = live_limits.get("long_term_bracket_minimum")
             live_learned = live_limits.get("minimum") if live_bracket is None else live_limits.get("average_floor")
             early_minimum = max(early_minimum, live_learned or 0, live_bracket or 0)
+        # Publish the actual midpoint and minimum ON gate. Related: frontend/panel.js, storage.py.
+        if plan:
+            control["early_minimum_minutes"] = max(early_minimum, self.controller.settings.minimum_on_time / 60)
         if forecast is None:
             control["reason"] = evidence.get("reason") or "INSUFFICIENT_HYBRID_EVIDENCE"
         elif plan is None:
@@ -282,7 +290,7 @@ class PredictiveOffControl:
                 "off_learning_source": self.runtime_off_plan.get("off_learning_source"),
                 "generated_at": time.time(), "temperature": temperature,
             }
-            if minimum_on and now >= self._runtime_off_planned_at:
+            if minimum_on and self._plan_seconds_left(self._runtime_off_planned_at, now) <= 0:
                 return Decision(True, "WAIT_MIN_ON", self.actuator.changed_at + self.controller.settings.minimum_on_time)
             return self._runtime_cutoff_decision(
                 decision, now, self.runtime_off_plan["planned_minutes"], 0, False,
@@ -499,7 +507,7 @@ class PredictiveOffControl:
             self.runtime_off_plan["off_learning_source"] = source
         self.heating_prediction_info = dict(self.runtime_off_plan)
         planned_off_at = self._runtime_off_planned_at
-        if now < planned_off_at:
+        if self._plan_seconds_left(planned_off_at, now) > 0:
             return Decision(True, "HEATING", planned_off_at)
         # Keep the consumed budget until confirmed OFF; related: runtime.py.
         return Decision(False, "PREDICTIVE_OFF")
