@@ -19,6 +19,14 @@ def hold(reason="LOWER_REACHED"):
 
 
 class DepartureCoolingTests(unittest.TestCase):
+    # Keep only the continuous pre-rise prefix. Related: start_learning.py.
+    def test_saved_sunrise_prefix(self):
+        row = dict(hold(), sunrise_saving=True, peak_confirmed=True)
+        self.assertEqual(set(cooling_bins([row])), {0})
+        self.assertEqual(analyze_hold(row).status, "rise")
+        row["possible_solar_gain"] = True
+        self.assertFalse(cooling_bins([row]))
+
     # Replay issued forecasts without replacing them; related: departure_cooling.py.
     def test_observation(self):
         observer = DepartureObserver()

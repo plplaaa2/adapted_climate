@@ -1140,7 +1140,8 @@ class HeatingRuntime(PredictiveOffControl):
         return (self.departure_time != ClockTime() and self.controller.mode == "auto"
                 and self.preset == "home" and self.actuator.observed is False
                 and not self.actuator.busy and not self._learning_reset_pending
-                and not self._curve_storage_failed and not self.sunrise_saving_active
+                and not self._curve_storage_failed
+                and getattr(self._solar_observation, "rise_started_at", None) is None
                 and not self.controller.faults and not self.controller.sensor_fault)
 
     def _report_learning_temperature(self, temperature: float | None, now: float,
@@ -1158,7 +1159,12 @@ class HeatingRuntime(PredictiveOffControl):
         self._update_sunrise_diagnostic(temperature, wall_now)
         # Include the real report ending a hold, but never open a plan on that edge.
         # Related: curve_tracker.py, departure_cooling.py.
-        if self._departure_allowed():
+        # Never score a rebound as a valid deadline sample. Related: curve_tracker.py.
+        if (before is not None and temperature is not None
+                and (before.sunrise_saving or self.sunrise_saving_active)
+                and temperature > before.minimum_temperature + 1e-6):
+            self.departure.cancel()
+        elif self._departure_allowed():
             try:
                 zone = getattr(getattr(self.hass, "config", None), "time_zone", None)
                 self.departure.report(
@@ -1376,11 +1382,18 @@ class HeatingRuntime(PredictiveOffControl):
                          else self.curve_tracker.last_off_at)
         heater_peak_at = heat_cycle.peak_at if heat_cycle is not None else None
         heater_peak_temperature = heat_cycle.peak_temperature if heat_cycle is not None else None
-        if observation.sample(
+        finished = observation.sample(
             wall_now, temperature, elevation, sunny, outdoor_temperature=outdoor_temperature,
             heater_off_at=heater_off_at, heater_peak_at=heater_peak_at,
             heater_peak_temperature=heater_peak_temperature,
-        ):
+        )
+        # Cut cooling at the first rising sample, not the end of solar observation.
+        # Related: curve_tracker.py, solar_observation.py.
+        if observation.rise_started_at is not None:
+            self.curve_tracker.stop_saving_cooling_at_rise(observation.rise_started_at)
+            self.departure.cancel()
+            self._queue_curve_results()
+        if finished:
             self._solar_finished = sunrise
             self._solar_observation = None
             result = observation.result(wall_now, self.controller.mode, self.preset)

@@ -230,6 +230,32 @@ class CurveLearningTests(unittest.TestCase):
                 self.assertEqual(record["minimum_temperature"], 22.7)
                 self.assertEqual(record["samples"][-1]["seconds"], 310)
 
+    # A saving hold must stop before the rising report. Related: curve_tracker.py.
+    def test_delayed_solar_cutoff_trims_saving_hold(self):
+        tracker = CurveTracker()
+        tracker.seed(False, 22, 0)
+        tracker.switch(True, 10, hold_settings={"target_temperature": 23, "cold_tolerance": .5})
+        tracker.report_temperature(23.2, 100)
+        tracker.switch(False, 200, response_observed=True, sunrise_saving=True)
+        for at, temp in [(600, 22.9), (900, 22.8), (1200, 22.7), (1500, 22.7)]:
+            tracker.report_temperature(temp, at)
+        tracker.stop_saving_cooling_at_rise(1200)
+        (_, record), = tracker.take_below_target_cooling()
+        self.assertEqual(record["minimum_temperature"], 22.8)
+        self.assertEqual(len(record["samples"]), 2)
+
+    def test_saving_below_target_stops_on_rise(self):
+        tracker = CurveTracker()
+        tracker.seed(False, 22, 0)
+        tracker.switch(True, 10, hold_settings={"target_temperature": 23, "cold_tolerance": .5})
+        tracker.report_temperature(23.2, 100)
+        tracker.switch(False, 200, response_observed=True, sunrise_saving=True)
+        for at, temp in [(600, 22.9), (900, 22.8), (1200, 22.7), (1500, 22.8)]:
+            tracker.report_temperature(temp, at)
+        (_, record), = tracker.take_below_target_cooling()
+        self.assertEqual(record["end_reason"], "COOLING_RISE")
+        self.assertEqual(record["samples"][-1]["temperature"], 22.7)
+
     def test_below_target_cooling_replays_crossings_before_peak_confirmation(self):
         tracker = CurveTracker()
         tracker.seed(False, 22, 0)

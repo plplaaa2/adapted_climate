@@ -2121,7 +2121,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       REBOUND_BEFORE_PEAK_CONFIRMATION:"2차 하강 전 재상승",
       NEXT_ON_BEFORE_PEAK:"최고점 확정 전에 다음 난방이 시작되었습니다.",NEXT_ON:"다음 난방이 시작되어 냉각 관측을 종료했습니다.",
       THREE_HOUR_TIMEOUT:"최고점 이후 180분 냉각 관측을 종료했습니다.",SUSTAINED_WARMING:"지속적인 재상승으로 냉각 관측을 종료했습니다.",
-      SUNRISE_SAVING:"일출 절약 운전은 기록에만 남기고 공통 학습에서 제외합니다.",
+      SUNRISE_SAVING:"일출 절약 난방은 별도로 학습하고 유효한 냉각 구간만 공통 학습에 사용합니다.",
+      COOLING_RISE:"온도가 다시 오르기 전까지 냉각을 관측했습니다.",
       SUNRISE_PEAK_EXCESS:"일출 종료: 최고점 확정 전에 일출 이후 온도가 예상 최고온도보다 0.5°C를 초과해 관측을 종료하고 난방 학습에서 제외합니다.",
       SUNRISE_COOLING_TARGET:"일출 절약 회차의 설정온도보다 0.5°C 낮아져 냉각 기록을 종료했습니다.",
       REPEATED_RISE:"실제 온도가 0.1°C 이상 두 번 상승해 냉각 관측을 종료했습니다.",
@@ -2249,8 +2250,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const metrics=node("dl",undefined,"analysis-evidence");
     if(cycle.analysis?.sunrise_saving){
       const prediction=cycle.analysis.sunrise_prediction;
-      metrics.append(node("dt","운전 유형"),node("dd","일출 절약 · 기록 전용"));
-      if(cycle.curve_type==="COOLING")metrics.append(node("dt","냉각 기록 종료 온도"),node("dd",value(numeric(cycle.target_peak_temperature)?cycle.target_peak_temperature-0.5:null,unit,true)));
+      metrics.append(node("dt","운전 유형"),node("dd",cycle.curve_type==="COOLING" && cycle.accepted
+        ? "일출 절약 · 공통 냉각 학습" : "일출 절약 · 기록 전용"));
+      if(cycle.end_reason==="SUNRISE_COOLING_TARGET")metrics.append(node("dt","냉각 기록 종료 온도"),node("dd",value(numeric(cycle.target_peak_temperature)?cycle.target_peak_temperature-0.5:null,unit,true)));
       else metrics.append(node("dt","예측 OFF 모델"),node("dd",AFH_OFF_MODEL_LABELS[prediction?.off_model]||"기록 없음"),
         node("dt","예측 최고온도"),node("dd",value(prediction?.predicted_peak,unit,true)));
     }

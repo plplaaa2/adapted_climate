@@ -19,7 +19,7 @@ class HoldResult:
 def analyze_hold(hold: dict) -> HoldResult:
     """Use elapsed seconds, independent of timestamp formatting in diagnostic exports."""
     if (not hold.get("completed") or hold.get("exclusion_reason")
-            or hold.get("preset") != "home" or hold.get("sunrise_saving")
+            or hold.get("preset") != "home"
             or hold.get("possible_solar_gain")):
         return HoldResult("excluded")
     total, on = hold.get("hold_seconds"), hold.get("boiler_on_seconds")
@@ -32,6 +32,7 @@ def analyze_hold(hold: dict) -> HoldResult:
     if not samples or not finite(lower):
         return HoldResult("missing", crossing)
     previous = None
+    previous_temperature = None
     for sample in samples:
         seconds = sample.get("seconds")
         temperature = sample.get("temperature")
@@ -39,8 +40,15 @@ def analyze_hold(hold: dict) -> HoldResult:
             return HoldResult("missing", crossing)
         if (seconds > 30 if previous is None else not 0 < seconds - previous <= 330):
             return HoldResult("gap", crossing)
+        # Historical saving traces must not cross a rebound. Related: start_learning.py.
+        if (hold.get("sunrise_saving") and previous_temperature is not None
+                and temperature > previous_temperature + 1e-6):
+            return HoldResult("rise", crossing)
+        previous_temperature = temperature
         previous = seconds
     reason = observation.get("end_reason")
+    if reason == "COOLING_RISE":
+        return HoldResult("rise", crossing)
     if reason == "LOWER_REACHED":
         if temperature > lower + 1e-5:
             return HoldResult("missing", crossing)

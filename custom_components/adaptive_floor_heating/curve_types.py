@@ -96,6 +96,8 @@ class BelowTargetCooling:
     lower_temperature: float
     minimum_temperature: float
     samples: list[dict] = field(default_factory=list)
+    # Keep the rise guard across reloads. Related: curve_tracker.py.
+    sunrise_saving: bool = False
 
     def report(self, now: float, temperature: float, outdoor_temperature: float | None) -> bool:
         seconds = now - self.started_at
@@ -116,6 +118,7 @@ class BelowTargetCooling:
             "lower_temperature": self.lower_temperature,
             "minimum_temperature": self.minimum_temperature,
             "samples": [dict(sample) for sample in self.samples],
+            "sunrise_saving": self.sunrise_saving,
         }
 
     @classmethod
@@ -145,6 +148,7 @@ class BelowTargetCooling:
         return cls(
             data["cycle_id"], float(data["started_at"]),
             float(data["lower_temperature"]), float(data["minimum_temperature"]), samples,
+            data.get("sunrise_saving") is True,
         )
 
 

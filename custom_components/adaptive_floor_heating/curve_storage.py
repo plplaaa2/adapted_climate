@@ -799,6 +799,11 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             # Persist with the owning curve transaction; related: curve_learning.py, curve_api.py.
             if result.heating_hold is not None:
                 hold = dict(result.heating_hold)
+                # Keep the original heating exclusions when restoring cooling bins.
+                # Related: start_learning.py, curve_tracker.py.
+                if result.sunrise_saving:
+                    hold["cooling_eligible"] = (result.invalid_reason is None and
+                        all(check["passed"] for check in result.heating_learning_checks))
                 for field in ("started_at", "off_at", "ended_at", "peak_at"):
                     if hold[field] is not None:
                         hold[field] = _stamp(hold[field])

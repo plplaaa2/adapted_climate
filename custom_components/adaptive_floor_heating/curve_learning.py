@@ -589,7 +589,11 @@ class CurveStandards:
 
     def assess(self, result: CurveResult) -> tuple[bool, str]:
         """Reject interrupted or strongly divergent cycles before 8:2 learning."""
-        if result.sunrise_saving:
+        # Only share verified post-peak cooling, never the heating response.
+        # Related: curve_tracker.py, curve_storage.py.
+        if result.sunrise_saving and (result.curve_type != "COOLING"
+                or result.peak_at is None or not result.heating_hold
+                or result.heating_hold.get("possible_solar_gain")):
             return False, "SUNRISE_SAVING"
         if result.invalid_reason:
             return False, result.invalid_reason
@@ -600,7 +604,8 @@ class CurveStandards:
             # Related: runtime.py preset handling, curve_storage.py hold diagnostics.
             if result.heating_hold is not None and not result.heating_hold["completed"]:
                 hold_exclusion = result.heating_hold["exclusion_reason"]
-                if hold_exclusion != "MANUAL_PRESET_CHANGE":
+                if hold_exclusion != "MANUAL_PRESET_CHANGE" and not (
+                        result.sunrise_saving and result.end_reason == hold_exclusion == "COOLING_RISE"):
                     return False, hold_exclusion
         if result.preset == "away":
             return False, "AWAY_CYCLE"

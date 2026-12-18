@@ -117,6 +117,14 @@ class CurveTracker:
             return
         if cycle.off_at is None:
             cycle.on_history.add(now, self.temperature)
+        # Stop before the first rebound, including before solar observation starts.
+        # Related: curve_learning.py, start_learning.py, solar_observation.py.
+        if (cycle.sunrise_saving and cycle.peak_at is not None
+                and cycle.cooling_previous_report_temperature is not None
+                and self.temperature > cycle.cooling_previous_report_temperature + 1e-6):
+            self._finish_cooling(now, "COOLING_RISE")
+            self.cycle = None
+            return
         if cycle.hold_maximum is not None and self.temperature > cycle.hold_maximum[1]:
             cycle.hold_maximum = (now, self.temperature)
         if cycle.off_at is not None and cycle.hold_settings is not None:
@@ -171,10 +179,24 @@ class CurveTracker:
                 cycle.cooling_previous_report_temperature = self.temperature
                 cycle.cooling_previous_report_at = now
                 self._finish_heating(now, "PEAK_CONFIRMED")
+                # Reject a rebound hidden in delayed peak confirmation. Related: curve_learning.py.
+                end_of_cooling = None
+                if cycle.sunrise_saving:
+                    previous = cycle.peak_temperature
+                    for at, value in cycle.off_reports:
+                        if at <= cycle.peak_at:
+                            continue
+                        if value > previous + 1e-6:
+                            end_of_cooling = at
+                            break
+                        previous = value
                 # Retroactive cooling ticks retain the old held value, not the later decline.
                 # Related: curve_storage.py; actual report timestamps must not be backdated.
                 # Rebuild cooling bins from held actual reports during confirmation, never backdate a drop.
                 end = cycle.hold_crossing[0] if cycle.hold_crossing else now
+                early_rise = end_of_cooling is not None and end_of_cooling <= end
+                if early_rise:
+                    end = end_of_cooling
                 if cycle.hold_settings is None:
                     end = min(end, cycle.peak_at + MAX_COOLING_SECONDS)
                 while cycle.cooling_next_tick <= end:
@@ -189,6 +211,10 @@ class CurveTracker:
                     cycle.cooling_last_temperature = held
                     cycle.cooling_last_tick = cycle.cooling_next_tick
                     cycle.cooling_next_tick += BUCKET_SECONDS
+                if early_rise:
+                    self._finish_cooling(end, "COOLING_RISE")
+                    self.cycle = None
+                    return
                 if self._finish_target_cooling(cycle, now, outdoor_temperature):
                     return
             if cycle.peak_tracker is not None:
@@ -508,6 +534,28 @@ class CurveTracker:
         return groups
 
     # Stop recording at the measured threshold tied to this OFF decision; related: runtime.py.
+    # A delayed solar confirmation owns its original onset, not detection time.
+    # Related: runtime.py, solar_observation.py, start_learning.py.
+    def stop_saving_cooling_at_rise(self, onset: float) -> None:
+        if self._cooling_tail is not None:
+            self._cooling_tail.stop_saving_cooling_at_rise(onset)
+            self._drain_cooling_tail()
+        cycle = self.cycle
+        if (cycle is not None and cycle.sunrise_saving and cycle.peak_at is not None
+                and onset >= cycle.peak_at):
+            cycle.cooling_buckets = {
+                i: delta for i, delta in cycle.cooling_buckets.items()
+                if cycle.peak_at + (i + 1) * BUCKET_SECONDS < onset
+            }
+            self._finish_cooling(onset, "COOLING_RISE")
+            self.cycle = None
+        below = self._below_target_cooling
+        if below is not None and below.sunrise_saving and onset >= below.started_at:
+            below.samples = [s for s in below.samples if below.started_at + s["seconds"] < onset]
+            if below.samples:
+                below.minimum_temperature = min(s["temperature"] for s in below.samples)
+            self._finish_below_target_cooling(onset, "COOLING_RISE")
+
     def _finish_sunrise_cooling(self, now: float, cycle: CurveCycle) -> bool:
         if (cycle.sunrise_saving and cycle.peak_at is not None and self.temperature is not None
                 and cycle.target_peak_temperature is not None
@@ -525,10 +573,12 @@ class CurveTracker:
         self._finish_cooling(crossing_at, "TARGET_REACHED")
         self.cycle = None
         tolerance = cycle.hold_settings.get("cold_tolerance")
-        if self.heater is False and cycle.invalid_reason is None and tolerance is not None:
+        if (self.heater is False and cycle.invalid_reason is None and tolerance is not None
+                and not (cycle.sunrise_saving and (cycle.sunrise_peak_excess or {}).get("first_at") is not None)):
             lower_temperature = cycle.hold_settings["target_temperature"] - tolerance
             self._below_target_cooling = BelowTargetCooling(
                 cycle.id, crossing_at, lower_temperature, crossing_temperature,
+                sunrise_saving=cycle.sunrise_saving,
             )
             self._report_below_target_cooling(crossing_at, crossing_temperature, crossing_outdoor)
             # Replay reports already received while waiting to confirm the peak; related: history.py.
@@ -547,6 +597,9 @@ class CurveTracker:
             return
         if temperature is None:
             self._finish_below_target_cooling(now, "SENSOR_UNAVAILABLE")
+        # Do not admit the rising sample into a saved cooling interval. Related: start_learning.py.
+        elif cooling.sunrise_saving and temperature > cooling.minimum_temperature + 1e-6:
+            self._finish_below_target_cooling(now, "COOLING_RISE")
         elif cooling.report(now, temperature, outdoor_temperature):
             self._finish_below_target_cooling(now, "LOWER_REACHED")
 

@@ -53,15 +53,24 @@ def start_result(baseline, minutes, buckets, request=None, started_at=None):
 def cooling_bins(holds):
     bins = defaultdict(list)
     for hold in holds:
-        if (not hold.get("completed") or hold.get("preset") == "away" or hold.get("sunrise_saving")
+        if (not hold.get("completed") or hold.get("preset") == "away"
                 or hold.get("possible_solar_gain") or hold.get("exclusion_reason")):
             continue
         observation = hold.get("below_target_cooling") or {}
-        if observation.get("end_reason") not in ("LOWER_REACHED", "NEXT_ON", "RELOAD_OR_SHUTDOWN"):
+        if observation.get("end_reason") not in ("LOWER_REACHED", "NEXT_ON", "RELOAD_OR_SHUTDOWN", "COOLING_RISE"):
             continue
         samples = observation.get("samples") or []
         seen = set()
         for left, right in zip(samples, samples[1:]):
+            # Historical saving holds must prove continuity up to the first rise.
+            # Related: curve_tracker.py, curve_storage.py.
+            if hold.get("sunrise_saving") and (
+                    not hold.get("peak_confirmed") or not hold.get("cooling_eligible", True)
+                    or not all(finite(row.get(key)) for row in (left, right) for key in ("seconds", "temperature"))
+                    or abs(left["seconds"] - len(seen) * 300) > 30
+                    or abs(right["seconds"] - left["seconds"] - 300) > 30
+                    or right["temperature"] > left["temperature"] + 1e-6):
+                break
             if not all(finite(row.get(key)) for row in (left, right) for key in ("seconds", "temperature")):
                 continue
             seconds = left["seconds"]

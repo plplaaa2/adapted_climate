@@ -113,11 +113,13 @@ Find the summary under **Learning Analysis → Cooling cycle → Sustained cooli
 
 Save a daily local departure time in prediction settings. Midnight disables observation by default. This feature leaves heating commands and HOME/AWAY selection unchanged.
 
-In AUTO at HOME, observation starts after the room cools below the setpoint with heating off. The first forecast requires at least five minutes remaining and three observations per five-minute interval through departure. Sunrise saving suspends observation. The panel distinguishes the predicted minimum from the predicted departure temperature.
+In AUTO at HOME, observation starts after the room cools below the setpoint with heating off, including during sunrise saving. The first forecast requires at least five minutes remaining and three observations per five-minute interval through departure. The panel distinguishes the predicted minimum from the predicted departure temperature.
 
 The first reading within 150 seconds of departure is compared with the forecast. Heating, gaps and restarts interrupt observation. The mean absolute error covers up to 30 completed comparisons and clears on learning reset.
 
 ## Sunrise saving
+
+Heating and residual rise retain their separate models. Valid post-peak and below-target intervals contribute to shared cooling until the first rebound. A later solar confirmation trims active observations to the original rise onset. Holds already flagged for possible solar gain remain excluded.
 
 Sunrise Saving becomes active after at least ten valid regular heating runtime samples and a supported predictive stop model are available. When a Sunrise Saving cycle stops predictively, ten usable regular heating response delays allow the integration to wait from the last confirmed start until their 75th percentile (the eighth value in ascending order). The configured minimum OFF time and the last confirmed runtime multiplied by the configured factor (default 2) still apply.
 

@@ -18,6 +18,25 @@ from custom_components.adaptive_floor_heating.curve_storage import (
 
 
 class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
+    # Verify saving cooling through real tracker and SQLite reload. Related: curve_tracker.py.
+    async def test_saving_cooling_before_rise(self):
+        t = datetime.now(UTC).timestamp() - 10000
+        tracker = CurveTracker()
+        tracker.seed(False, 22, t)
+        tracker.switch(True, t, hold_settings={"target_temperature": 23, "cold_tolerance": .5})
+        tracker.report_temperature(23.6, t+1800)
+        tracker.switch(False, t+1800, response_observed=True, sunrise_saving=True,
+                       target_peak_temperature=23)
+        for i, temp in enumerate((23.5, 23.4, 23.3, 23.2, 23.3), 1):
+            tracker.report_temperature(temp, t+1800+i*300)
+        result = tracker.take_results()[-1]
+        self.assertEqual(result.end_reason, "COOLING_RISE")
+        self.assertTrue(all(delta <= 0 for delta in result.buckets.values()))
+        self.assertTrue((await self.store.save(result))[0])
+        await self.store.open()
+        self.assertEqual(set(self.store.model.buckets["COOLING"]), set(result.buckets))
+        self.assertFalse(self.store.model.runtime_samples)
+
     # Curve-only target error survives reopening, including legacy missing targets.
     # Related: curve_learning.py, curve_storage.py.
     async def test_runtime_curve_target_weights_survive_reopen(self):
