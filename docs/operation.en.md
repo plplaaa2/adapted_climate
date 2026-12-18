@@ -10,7 +10,19 @@
 | HEAT | Uses the target, start/stop differentials and minimum ON/OFF times. |
 | AUTO | Adds learned predictive starts and stops to basic control. |
 
-HOME/AWAY changes the room target. Stable occupancy conditions help collect normal learning cycles. Changing the target during heating retains measured runtime and temperatures and recalculates the stop prediction for the new target. The cycle can be learned if it meets the other learning requirements. AWAY cycles are excluded from common learning. Mode or preset changes and external operation can interrupt a cycle and exclude it.
+**HOME** and **AWAY** change the target temperature. Use HOME for normal learning. AWAY cycles do not count toward the shared model.
+
+## What to expect in AUTO
+
+- **Heating starts early.** The system estimates how much the room will cool before the floor warms up.
+- **Heating stops below the target.** The floor continues to release heat after shutdown. Check the recorded peak to see how warm the room got.
+- **Heating runs longer than planned.** If the predicted peak is too low, AUTO can extend the run within its limit. It checks during the last five minutes.
+- **Predictions are missing.** Keep your usual schedule. Check the learning panel for excluded cycles. Changing the target during heating recalculates the stop prediction. Interrupting a cycle can exclude it from learning.
+
+The maximum run time applies in HEAT and AUTO. Two consecutive missed indoor temperature checks stop heating. A missing optional sensor only affects features that use it.
+
+<details>
+<summary>Runtime limits, thermostat commands and sensor outages</summary>
 
 ## Runtime limit and heater outages
 
@@ -23,6 +35,11 @@ Climate ON/OFF target commands have a configurable confirmation delay, defaultin
 Indoor/outdoor temperatures and the selected weather input are checked at startup and every five minutes. One missed check reuses the last valid value. After two consecutive misses, a missing indoor temperature stops heating and excludes the active cycle from learning. Optional sensors are omitted from learning and correction that depend on them. New overheating readings take effect at the next five-minute check.
 
 When the heater's state is temporarily unknown, the integration holds temperature reports during the configured learning grace period. If the heater returns in the same state within that period, the reports are processed in order. If the grace period expires or the heater returns in a different state, the active cycle is excluded with `HEATER_UNAVAILABLE`. Heating control continues to use its existing 10-second outage detection threshold.
+
+</details>
+
+<details>
+<summary>How predictions and early stops work</summary>
 
 ## Initial learning and predictive control
 
@@ -61,6 +78,11 @@ A floor set by a single shortfall can be reduced by up to two minutes after two 
 
 In **Prediction Analysis**, the stop error is the measured peak minus the stop target saved for that cycle. Errors within ±0.1°C are within range. Larger positive or negative errors are overshoots or undershoots. Retained cycles count when both the stop target and confirmed peak are available.
 
+</details>
+
+<details>
+<summary>How peak and cooling observations end</summary>
+
 ## Peak confirmation and observation termination
 
 A real sensor report must fall **at least 0.1°C below the maximum**, followed by another real report falling **at least 0.1°C from the previous report**. For `23.9 → 23.8 → 23.7°C`, 23.9°C becomes the confirmed Peak. Repeated low values or elapsed time alone do not confirm it. An actual heating response must also have been observed.
@@ -82,6 +104,11 @@ Each subsequent complete 15-minute window records the **cooling rate (°C/h)** a
 
 Find the summary under **Learning Analysis → Cooling cycle → Sustained cooling observations** or in the cycle's `analysis.cooling_decline` field in the learning JSON export. The summary remains available for the lifetime of the cycle record after the raw five-minute data expires. These diagnostics are collected for analysis. Cooling forecasts and heating control continue to use their existing calculations.
 
+</details>
+
+<details>
+<summary>How sunrise saving works</summary>
+
 ## Sunrise saving
 
 Sunrise Saving becomes active after at least ten valid regular heating runtime samples and a supported predictive stop model are available. When a Sunrise Saving cycle stops predictively, ten usable regular heating response delays allow the integration to wait from the last confirmed start until their 75th percentile (the eighth value in ascending order). The configured minimum OFF time and twice the last confirmed runtime still apply.
@@ -96,11 +123,18 @@ If heating stops briefly and starts again during Sunrise Saving, the first run m
 
 The **Solar gain** curve starts observing 60 minutes after Home Assistant's sunrise time. While the heater is off, it records indoor and outdoor temperatures, solar elevation, sunny conditions, and recent heater OFF and Peak context every five minutes. A rise is confirmed once a reading is at least 0.1°C above the lowest reading and ten minutes have elapsed. The first rising reading anchors the one-hour temperature window; collection does not wait for a physical Peak or decline. If no rise is detected, the configured observation limit ends the attempt. Once a rise is detected, the full hour is collected even if that extends beyond the no-rise limit. Heater activity or a sampling gap also ends it. These samples support Issue #31's analysis of solar rise amount and onset by outdoor temperature and weather, while retaining heater history to separate sunlight from residual heat.
 
+</details>
+
+<details>
+<summary>When learning is ready</summary>
+
 ## Learning readiness
 
 The Predictive ON and Sunrise Saving switches start off in new installations and can be enabled once ten qualifying regular heating runtime samples are available. Below ten, the dashboard shows the current sample count. Previously enabled settings persist and can still be turned off.
 
 The integration's device page in Home Assistant includes three diagnostic binary sensors named **Predictive OFF Ready**, **Predictive ON Ready**, and **Sunrise Saving Ready**. A sensor turns on when the corresponding feature has enough learned evidence to make a prediction. Feature enablement and current operation are reported separately. Sensor attributes show available models and why readiness conditions have yet to be met.
+
+</details>
 
 ## Reading the panel
 
