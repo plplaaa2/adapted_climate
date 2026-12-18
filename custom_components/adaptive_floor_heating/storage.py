@@ -407,6 +407,9 @@ def decode_state(
         "last_temperature_at": last_temperature_at,
         "operating_state": _decode_operating_state(data.get("operating_state")),
         "learning_reset_pending": data.get("learning_reset_pending") is True,
+        # Only completed comparisons survive reload. Related: departure_cooling.py.
+        "departure_time": _decode_sunrise_time(data.get("departure_time")) or "00:00:00",
+        "departure_history": data.get("departure_history"),
         # Older snapshots have no recorded AUTO origin; related: runtime.py, controller.py.
         "auto_external_override": (mode == "off" and "external_override" in faults
                                    and data.get("auto_external_override") is True),

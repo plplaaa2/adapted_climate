@@ -165,6 +165,7 @@
     },
     "time": {
       "sunrise_start": {"name": "Sunrise saving start"},
+      "departure_time": {"name": "Departure observation (00:00 off)"},
       "sunrise_end": {"name": "Sunrise saving end"}
     },
     "select": {

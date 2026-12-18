@@ -14,6 +14,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
     async_add_entities([
         SunriseTime(entry, entry.runtime_data, "start"),
         SunriseTime(entry, entry.runtime_data, "end"),
+        SunriseTime(entry, entry.runtime_data, "departure"),
     ])
 
 
@@ -27,7 +28,8 @@ class SunriseTime(TimeEntity):
     def __init__(self, entry, runtime, boundary: str) -> None:
         self._runtime = runtime
         self._boundary = boundary
-        key = f"sunrise_{boundary}"
+        # Independent observation clock. Related: runtime.py, frontend/panel.js.
+        key = "departure_time" if boundary == "departure" else f"sunrise_{boundary}"
         self._attr_translation_key = key
         self._attr_icon = "mdi:clock-start" if boundary == "start" else "mdi:clock-end"
         self._attr_unique_id = f"{entry.entry_id}_{key}"
@@ -44,7 +46,12 @@ class SunriseTime(TimeEntity):
 
     @property
     def native_value(self) -> time:
+        if self._boundary == "departure":
+            return self._runtime.departure_time
         return getattr(self._runtime, f"sunrise_{self._boundary}")
 
     async def async_set_value(self, value: time) -> None:
+        if self._boundary == "departure":
+            self._runtime.set_departure_time(value)
+            return
         self._runtime.set_sunrise_schedule(**{self._boundary: value})

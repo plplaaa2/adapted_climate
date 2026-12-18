@@ -571,6 +571,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
               </div>
             </div>
           </div>
+          <div class="sunrise-times departure-settings">
+            <div class="sunrise-time-row">
+              <label>출근 시각 <input type="time" step="1" data-sunrise-time="departure_time"></label>
+              <button type="button" data-save-sunrise="departure_time" aria-label="출근 시각 저장">저장</button>
+            </div>
+            <p class="departure-status"></p>
+          </div>
         </div><p class="start-prediction-info"></p>`);
     });
     this.shadowRoot.querySelectorAll("[data-selector]").forEach(select => select.addEventListener("change", () => {
@@ -2919,6 +2926,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   selector(kind) {
     const setting = {prediction_mode:["switch","prediction_on"],sunrise_saving:["switch","sunrise_saving"],
       sunrise_start:["time","sunrise_start"],sunrise_end:["time","sunrise_end"],
+      departure_time:["time","departure_time"],
       peak_limit:["number","peak_observation_hours"]};
     if (!Object.hasOwn(setting, kind)) return null;
     const [domain, key] = setting[kind];
@@ -3015,12 +3023,26 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       status.dataset.active = String(active);
       status.textContent = unavailable ? "확인 불가" : active ? "적용 중"
         : (savingSwitch ? savingSwitch.state.state === "on" : attrs.sunrise_saving_enabled) ? "예약 대기" : "꺼짐";
-      sunrise.querySelectorAll("[data-sunrise-time]").forEach(input => {
+      // Display observational results only. Related: climate.py, departure_cooling.py.
+      const observation = attrs.departure_observation;
+      const departure = controls.querySelector(".departure-settings");
+      departure.hidden = !observation || !this.selector("departure_time");
+      if (!departure.hidden) {
+        const f = observation.forecast, last = observation.last;
+        const label = {waiting:"냉각 대기", insufficient:"학습 근거 부족", interrupted:"관측 중단",
+          missed:"시각 일치 자료 없음", compared:"비교 완료", observing:"관찰 중"};
+        const off = /^00:00(:00)?$/.test(this.selector("departure_time").state.state);
+        departure.querySelector(".departure-status").textContent =
+          "관찰 전용 · 00:00 꺼짐 · " + (off ? "꺼짐" : label[observation.status] || "대기")
+          + (f ? ` · 최저 ${f.minimum.toFixed(2)}°C · 출근 예상 ${f.predicted.toFixed(2)}°C` : "")
+          + (last ? ` · 최근 예상 ${last.predicted.toFixed(2)}°C / 실측 ${last.actual.toFixed(2)}°C · 평균 절대오차 ${observation.mae}°C (${observation.count}회)` : "");
+      }
+      controls.querySelectorAll("[data-sunrise-time]").forEach(input => {
         const sibling = this.selector(input.dataset.sunriseTime);
         const value = sibling?.state.state || "";
         if (!input.dataset.dirty && input.value !== value) input.value = value;
         input.disabled = blocked || sibling?.domain !== "time";
-        sunrise.querySelector(`[data-save-sunrise="${input.dataset.sunriseTime}"]`).disabled = input.disabled;
+        controls.querySelector(`[data-save-sunrise="${input.dataset.sunriseTime}"]`).disabled = input.disabled;
       });
       // Omit the redundant disabled label below settings; related: climate.py start_prediction.
       const startInfo = controls.querySelector(".start-prediction-info");

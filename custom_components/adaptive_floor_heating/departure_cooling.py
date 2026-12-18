@@ -1,6 +1,7 @@
 """Offline morning cooling analysis. Related: curve_tracker.py, start_learning.py."""
 
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from math import isfinite
 from statistics import mean
 
@@ -78,3 +79,71 @@ def forecast_remaining(bins: dict, temperature: float, elapsed_minutes: float,
         minimum = min(minimum, temperature)
         position = stop
     return CoolingForecast(round(minimum, 4), round(temperature, 4), support)
+
+
+# Freeze one forecast per local deadline. Related: runtime.py, storage.py, climate.py.
+class DepartureObserver:
+    """Compare real cooling samples without scheduling heater commands."""
+
+    def __init__(self, history=None):
+        self.pending = None
+        self.status = "waiting"
+        self.history = []
+        fields = ("deadline", "issued", "minimum", "predicted", "actual_minimum", "actual", "measured_at")
+        if isinstance(history, list):
+            for row in history[-30:]:
+                if isinstance(row, dict) and all(finite(row.get(k)) for k in fields):
+                    self.history.append({k: row[k] for k in fields})
+
+    def cancel(self):
+        if self.pending:
+            self.status = "interrupted"
+            self.pending = None
+
+    def summary(self):
+        errors = [abs(r["actual"] - r["predicted"]) for r in self.history]
+        return dict(status=self.status, count=len(errors), last=self.history[-1] if errors else None,
+                    mae=round(mean(errors), 3) if errors else None,
+                    forecast=dict(self.pending) if self.pending else None)
+
+    def report(self, now, temperature, below, bins, clock, zone, target):
+        if not finite(temperature) or below is None:
+            self.cancel()
+            return
+        p = self.pending
+        if p:
+            if (p["cycle"] != below.cycle_id or p["target"] != target
+                    or not 0 <= now - p["last"] <= 330):
+                self.cancel()
+                return
+            p["last"] = now
+            p["actual_minimum"] = min(p["actual_minimum"], temperature)
+            # Accept a real reading within half a five-minute sampling interval.
+            if now >= p["deadline"] - 150:
+                self.pending = None
+                if now - p["deadline"] > 150:
+                    self.status = "missed"
+                    return
+                result = {k: p[k] for k in ("issued", "deadline", "minimum", "predicted", "actual_minimum")}
+                self.history = self.history[-29:] + [dict(result, actual=temperature, measured_at=now)]
+                self.status = "compared"
+            return
+        local = datetime.fromtimestamp(now, zone)
+        deadline = datetime.combine(local.date(), clock, zone)
+        if deadline.timestamp() <= now:
+            deadline += timedelta(days=1)
+        stamp = deadline.timestamp()
+        if self.history and self.history[-1]["deadline"] >= stamp:
+            return
+        remaining = (stamp - now) / 60
+        if remaining < 5 or remaining > 5 * len(bins):
+            self.status = "insufficient"
+            return
+        result = forecast_remaining(bins, temperature, (now - below.started_at) / 60, remaining)
+        if result is None:
+            self.status = "insufficient"
+            return
+        self.pending = dict(issued=now, last=now, deadline=stamp, cycle=below.cycle_id,
+                            target=target, actual_minimum=temperature, minimum=result.minimum,
+                            predicted=result.at_deadline, samples=result.minimum_samples)
+        self.status = "observing"

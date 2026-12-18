@@ -1,9 +1,11 @@
 """Check offline traces and deadline forecasts. Related: departure_cooling.py."""
 
 import unittest
+from datetime import UTC, time
+from types import SimpleNamespace
 
 from custom_components.adaptive_floor_heating.departure_cooling import (
-    CoolingForecast, HoldResult, analyze_hold, forecast_remaining,
+    CoolingForecast, DepartureObserver, HoldResult, analyze_hold, forecast_remaining,
 )
 from custom_components.adaptive_floor_heating.start_learning import cooling_bins
 
@@ -17,6 +19,30 @@ def hold(reason="LOWER_REACHED"):
 
 
 class DepartureCoolingTests(unittest.TestCase):
+    # Replay issued forecasts without replacing them; related: departure_cooling.py.
+    def test_observation(self):
+        observer = DepartureObserver()
+        bins = cooling_bins([hold() for _ in range(3)])
+        below = SimpleNamespace(cycle_id="first", started_at=0)
+        for now, temp in [(0, 23), (300, 22.6), (600, 22.9)]:
+            observer.report(now, temp, below, bins if not now else {}, time(0, 10), UTC, 23)
+        summary = observer.summary()
+        self.assertEqual(summary["mae"], 0.1)
+        self.assertEqual(summary["last"]["minimum"], 22.7)
+        self.assertEqual(summary["last"]["actual_minimum"], 22.6)
+        self.assertEqual(DepartureObserver(observer.history).summary()["last"], summary["last"])
+
+    def test_no_comparison_after_interruption(self):
+        bins = cooling_bins([hold() for _ in range(3)])
+        below = SimpleNamespace(cycle_id="first", started_at=0)
+        for now, current in [(600, below), (300, None),
+                             (300, SimpleNamespace(cycle_id="other", started_at=100))]:
+            observer = DepartureObserver()
+            observer.report(0, 23, below, bins, time(0, 10), UTC, 23)
+            observer.report(now, 22.6, current, bins, time(0, 10), UTC, 23)
+            self.assertEqual(observer.status, "interrupted")
+            self.assertFalse(observer.history)
+
     def test_duration_excludes_heating(self):
         self.assertEqual(analyze_hold(hold()), HoldResult("reached", 60, 75))
 

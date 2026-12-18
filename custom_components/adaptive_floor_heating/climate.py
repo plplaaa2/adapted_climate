@@ -137,6 +137,7 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
             # Selected prediction and independent result comparison; related: runtime.py.
             "off_prediction": runtime.off_prediction,
             "start_prediction": runtime.start_prediction,
+            "departure_observation": runtime.departure.summary(),
             # Completed predictive ON diagnostics. Related: start_learning.py, curve_storage.py.
             "start_learning": getattr(getattr(runtime, "curve_store", None), "start_summary", None),
             "heating_prediction_info": runtime.heating_prediction_info,

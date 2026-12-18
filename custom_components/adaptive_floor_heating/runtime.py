@@ -31,6 +31,7 @@ from .history import ThermalObservation
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
 from .start_learning import below_prediction, start_delay
+from .departure_cooling import DepartureObserver
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
@@ -112,6 +113,8 @@ class HeatingRuntime(PredictiveOffControl):
         self.preset = "home"
         self.prediction_mode = DEFAULT_PREDICTION_MODE
         self.sunrise_enabled = False
+        self.departure_time = ClockTime()
+        self.departure = DepartureObserver()
         self.sunrise_start = self.sunrise_end = ClockTime()
         self._sunrise_active = False
         self._sunrise_daylight = False
@@ -309,6 +312,8 @@ class HeatingRuntime(PredictiveOffControl):
         self.preset = data["preset"]
         self.prediction_mode = data["prediction_mode"]
         self.sunrise_enabled = data["sunrise_enabled"]
+        self.departure_time = ClockTime.fromisoformat(data.get("departure_time", "00:00:00"))
+        self.departure = DepartureObserver(data.get("departure_history"))
         self.sunrise_start = ClockTime.fromisoformat(data["sunrise_start"])
         self.sunrise_end = ClockTime.fromisoformat(data["sunrise_end"])
         self._predictive_stop = None
@@ -1124,9 +1129,24 @@ class HeatingRuntime(PredictiveOffControl):
         self.observation.invalidate_cycle(None)
         return False
 
+    # Keep observation independent of actuator decisions. Related: departure_cooling.py, time.py.
+    def set_departure_time(self, value):
+        self.departure_time = value.replace(microsecond=0, tzinfo=None)
+        self.departure.cancel()
+        self.store.schedule(self.snapshot())
+        self._notify()
+
+    def _departure_allowed(self):
+        return (self.departure_time != ClockTime() and self.controller.mode == "auto"
+                and self.preset == "home" and self.actuator.observed is False
+                and not self.actuator.busy and not self._learning_reset_pending
+                and not self._curve_storage_failed and not self.sunrise_saving_active
+                and not self.controller.faults and not self.controller.sensor_fault)
+
     def _report_learning_temperature(self, temperature: float | None, now: float,
                                      wall_now: float, outdoor: float | None) -> None:
         curve_cycle = self.curve_tracker.cycle
+        before = self.curve_tracker._below_target_cooling
         # Capture outdoor temperature at the same actual report; related: curve_learning.py.
         self.curve_tracker.report_temperature(
             temperature, wall_now, outdoor_temperature=outdoor
@@ -1136,6 +1156,19 @@ class HeatingRuntime(PredictiveOffControl):
             self.observation.invalidate_cycle(self.curve_tracker.heater)
         self._queue_curve_results()
         self._update_sunrise_diagnostic(temperature, wall_now)
+        # Include the real report ending a hold, but never open a plan on that edge.
+        # Related: curve_tracker.py, departure_cooling.py.
+        if self._departure_allowed():
+            try:
+                zone = getattr(getattr(self.hass, "config", None), "time_zone", None)
+                self.departure.report(
+                    wall_now, temperature, before if self.departure.pending else self.curve_tracker._below_target_cooling,
+                    getattr(self.curve_store, "below_bins", {}), self.departure_time,
+                    ZoneInfo(zone) if zone else UTC, self.controller.target,
+                )
+            except Exception:
+                self.departure.cancel()
+                _LOGGER.exception("Cooling observation failed")
         if temperature is None:
             self._off_predictions = {}
             self._off_peak_deadlines = {}
@@ -1854,6 +1887,10 @@ class HeatingRuntime(PredictiveOffControl):
                 deadlines.append(minimum_off_deadline)
         if deadlines:
             self._timer = self.hass.loop.call_later(max(0.001, min(deadlines) - now), self.evaluate)
+        if self.departure.pending and (not self._departure_allowed()
+                or self.curve_tracker._below_target_cooling is None
+                or self.departure.pending["target"] != self.controller.target):
+            self.departure.cancel()
         if not self._learning_reset_in_progress:
             self.store.schedule(self.snapshot())
         self._notify()
@@ -2401,6 +2438,8 @@ class HeatingRuntime(PredictiveOffControl):
             "preset": self.preset,
             "prediction_mode": self.prediction_mode,
             "sunrise_enabled": self.sunrise_enabled,
+            "departure_time": self.departure_time.isoformat(),
+            "departure_history": list(self.departure.history),
             "sunrise_start": self.sunrise_start.isoformat(),
             "sunrise_end": self.sunrise_end.isoformat(),
             "last_peak_comparison": self.last_peak_comparison,
@@ -2460,6 +2499,7 @@ class HeatingRuntime(PredictiveOffControl):
 
     async def _finish_learning_reset(self) -> None:
         """Resume idempotently after an interrupted reset; related: storage.py."""
+        self.departure = DepartureObserver()
         if self._curve_storage_failed and self.curve_store is None:
             raise OSError("Curve storage is unavailable")
         if self._curve_tasks:

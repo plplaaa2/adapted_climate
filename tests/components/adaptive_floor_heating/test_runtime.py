@@ -800,7 +800,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         times, switches = [], []
         await platform.async_setup_entry(self.hass, self.entry, times.extend)
         await switch_platform.async_setup_entry(self.hass, self.entry, switches.extend)
-        start, end = times
+        start, end, departure = times
+        self.assertEqual(departure.native_value, time())
+        await departure.async_set_value(time(8))
+        self.assertEqual(departure.native_value, time(8))
         saving = next(entity for entity in switches if isinstance(entity, switch_platform.SunriseSavingSwitch))
         self.assertFalse(saving.is_on)
         await start.async_set_value(time(23))
@@ -1010,6 +1013,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             runtime_data=None, async_on_unload=lambda fn: None,
             add_update_listener=lambda fn: (lambda: None),
         )
+
+    # Observation settings must never dispatch heating. Related: runtime.py, storage.py.
+    async def test_departure_clock_is_read_only_for_heating(self):
+        from datetime import time
+        from unittest.mock import patch
+        from custom_components.adaptive_floor_heating.storage import decode_state
+        runtime = self.make_runtime()
+        with patch.object(runtime.actuator, "request") as command:
+            runtime.set_departure_time(time(8, 15))
+            command.assert_not_called()
+        self.assertEqual(decode_state(runtime.snapshot())["departure_time"], "08:15:00")
 
     def make_runtime(self, settings=None):
         self.hass.saved.setdefault("adaptive_floor_heating.one.runtime", {
