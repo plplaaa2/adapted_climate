@@ -2814,6 +2814,82 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(remaining, expected - 5)
 
     # Exercise a real reservation, extension review and actuator gate. Related: predictive_off_control.py.
+    # Compare identical inputs through confirmed switch commands. Related: runtime.py,
+    # departure_cooling.py, predictive_off_control.py and actuator.py.
+    async def _run_morning_scenario(self, day, weather="sunny", planned=True):
+        from datetime import time as clock
+        from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
+        from custom_components.adaptive_floor_heating.peak_prediction import sample
+        r = self.runtime
+        wall = datetime(2026, 12, 18, 7, 15, tzinfo=UTC).timestamp()
+        r.workday_sensor = "binary_sensor.today" if planned else None
+        self.write("binary_sensor.today", day)
+        self.write("sensor.room", "22")
+        await r.async_start()
+        r.controller.settings = Settings(hot_tolerance=.5, minimum_on_time=600, minimum_off_time=0)
+        r.set_target(23)
+        r.set_mode("auto")
+        await self.settle()
+        self.assertTrue(r.actuator.observed)
+        self.assertEqual(self.calls[-1][1], "turn_on")
+        r.departure_time = clock(8)
+        r.prediction_mode = "balanced"
+        r.sunrise_weather_entity = "weather.test"
+        self.write("weather.test", weather)
+        r.outdoor_sensor = "sensor.outdoor"
+        self.write("sensor.outdoor", "4", {"device_class": "temperature", "unit_of_measurement": "°C"})
+        r._sensor_samples[r.outdoor_sensor] = self.states[r.outdoor_sensor]
+        r._solar_sunrise = wall - 2700
+        days = [r._solar_sunrise-i*86400 for i in range(1, 4)]
+        model = CurveStandards()
+        model.load_runtime_samples([(25, .9), (30, 1.2), (35, 1.6)] * 4)
+        model.peak_samples = [sample(22, 22.8, 23.2, m, 4, wall-86400-i)
+                              for i, m in enumerate((25, 27, 33, 35))]
+        r.curve_store = SimpleNamespace(model=model, save=AsyncMock(), solar_history=[
+            dict(solar_observation=dict(sunrise_at=d, rise_started_at=d+5400),
+                 solar_samples=[dict(at=d+5400, outdoor_temperature=4, sunny=1)]) for d in days],
+            morning_holds=[dict(completed=True, peak_confirmed=True, start=22, off=22.8,
+                                peak=23.3, lag=20, outdoor=4, cooling={}, target_temperature=23,
+                                boiler_on_seconds=m*60, hold_seconds=(m+60)*60) for m in (29, 30, 31)])
+        try:
+            r.actuator.changed_at = self.hass.loop.time() - 1800
+            cycle = r.curve_tracker.cycle
+            cycle.started_at = wall - 1800
+            cycle.last_tick, cycle.next_tick = wall, wall + 300
+            with patch("time.time", return_value=wall):
+                self.write("sensor.room", "22.8")
+                await self.settle()
+                r.evaluate()
+                await self.settle()
+            actions = [action for _, action, _ in self.calls]
+            if planned and weather == "sunny":
+                self.assertEqual(actions[-2:], ["turn_on", "turn_off"])
+                self.assertFalse(r.actuator.observed)
+                self.assertEqual(r.last_off_prediction["decision_target"], 22.9)
+                self.assertEqual(r.controller.target, 23)
+                self.assertEqual(r.preset, "home")
+            else:
+                self.assertTrue(r.actuator.observed)
+                self.assertEqual(actions[-1], "turn_on")
+                self.assertGreater(r.runtime_off_plan["extension_minutes"], 0)
+                # 33.75 minutes from the measured segment plus the first five-minute extension.
+                self.assertAlmostEqual(r.runtime_off_plan["original_planned_minutes"], 33.75)
+                self.assertAlmostEqual(r.runtime_off_plan["planned_minutes"], 38.75)
+        finally:
+            r.curve_store = None
+
+    async def test_morning_integration_observation_only(self):
+        await self._run_morning_scenario("on", planned=False)
+
+    async def test_morning_integration_workday(self):
+        await self._run_morning_scenario("on")
+
+    async def test_morning_integration_holiday(self):
+        await self._run_morning_scenario("off")
+
+    async def test_morning_integration_cloudy_holiday(self):
+        await self._run_morning_scenario("off", "cloudy")
+
     async def test_morning_off_reduces_final_run_only_with_matching_history(self):
         import time
         from datetime import time as clock
@@ -3156,6 +3232,45 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     # Full below-target coverage wins over the old peak path. Related: start_learning.py.
     # Verify actual actuator dispatch and fallback. Related: runtime.py, departure_cooling.py.
+    # Exercise deferral expiry with a real mock switch and no manual actuator overrides.
+    # Related: runtime.py, departure_cooling.py, actuator.py.
+    async def test_morning_integration_deadline_restores_start(self):
+        from datetime import time as clock
+        from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
+        from custom_components.adaptive_floor_heating.curve_types import BelowTargetCooling
+        r = self.runtime
+        r.workday_sensor = "binary_sensor.today"
+        self.write(r.workday_sensor, "on")
+        self.write("sensor.room", "22.68")
+        await r.async_start()
+        r.set_target(23)
+        r.set_mode("auto")
+        await self.settle()
+        wall = datetime(2026, 12, 18, 7, 55, tzinfo=UTC).timestamp()
+        model = CurveStandards()
+        model.load_runtime_samples([(30, .4, 10)] * 10)
+        r.curve_store = SimpleNamespace(model=model, save=AsyncMock(), save_below_target_cooling=AsyncMock(),
+            start_records=[(wall-i, {"delay_minutes": 10}) for i in range(3)],
+            below_bins={i: [(-.1, None)]*3 for i in range(4)})
+        r.prediction_mode = "balanced"
+        r.actuator.changed_at = self.hass.loop.time() - 3600
+        r.curve_tracker._below_target_cooling = BelowTargetCooling(
+            "current", wall, 22.5, 22.68, [{"seconds": 0, "temperature": 22.68}])
+        try:
+            with patch("time.time", return_value=wall) as current:
+                r.set_departure_time(clock(8))
+                await self.settle()
+                self.assertEqual(r.morning_plan["status"], "deferred")
+                self.assertFalse(r.actuator.observed)
+                current.return_value += 300
+                r.evaluate()
+                await self.settle()
+                self.assertTrue(r.actuator.observed)
+                self.assertEqual(r.curve_tracker.cycle.start_reason, "PREDICTIVE_START")
+                self.assertEqual(sum(action == "turn_on" for _, action, _ in self.calls), 1)
+        finally:
+            r.curve_store = None
+
     async def test_workday_defers_only_predictive_start(self):
         from datetime import time as clock
         from custom_components.adaptive_floor_heating.curve_learning import CurveStandards

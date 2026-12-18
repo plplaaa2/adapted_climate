@@ -19,6 +19,22 @@ def hold(reason="LOWER_REACHED"):
 
 
 class DepartureCoolingTests(unittest.TestCase):
+    # Guard against future-data leakage and censored readings. Related: tests/morning_replay.py.
+    def test_walk_forward_comparison(self):
+        from tests.morning_replay import replay
+        rows = [dict(hold(), target_temperature=23, cold_tolerance=.5) for _ in range(5)]
+        for i, row in enumerate(rows):
+            row["below_target_cooling"].update(started_at=f"2026-01-0{i+1}T00:00:00+00:00",
+                                                ended_at=f"2026-01-0{i+1}T00:15:00+00:00")
+        rows[-1]["below_target_cooling"]["samples"].pop()
+        result = replay(rows[::-1], 15)
+        self.assertEqual((result["forecasts"], result["observed"], result["compared"]), (2, 4, 1))
+        self.assertEqual(result["mae"], 0)
+        self.assertEqual(replay(rows, 15, trim_training=True)["compared"], 0)
+        self.assertEqual(replay(rows, 15), result)
+        rows[1]["below_target_cooling"]["ended_at"] = "2026-01-06T00:00:00+00:00"
+        self.assertEqual(replay(rows, 15)["compared"], 0)
+
     # Use each candidate's own duration support. Related: predictive_off_control.py.
     def test_morning_off_rejects_missing_or_short_cooling(self):
         rows = [dict(hold(), peak_confirmed=True, start=22, off=22.8, peak=23.3, lag=20,
