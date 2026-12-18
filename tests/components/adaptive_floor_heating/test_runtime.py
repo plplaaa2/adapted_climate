@@ -2700,8 +2700,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
              patch("custom_components.adaptive_floor_heating.predictive_off_control.time.time", return_value=wall) as clock:
             self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now)
             self.assertNotIn("extension_minutes", self.runtime.runtime_off_plan)
+            # Check both sides of the rounded 300.00 s gate. Related: predictive_off_control.py.
+            self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now + 0.994)
+            self.assertNotIn("extension_minutes", self.runtime.runtime_off_plan)
             clock.return_value = wall + 1
-            self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now + 1)
+            self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now + 0.996)
             self.assertEqual(self.runtime.runtime_off_plan["extension_minutes"], 5)
             self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now + 1)
             self.assertEqual(self.runtime.runtime_off_plan["extension_minutes"], 5)

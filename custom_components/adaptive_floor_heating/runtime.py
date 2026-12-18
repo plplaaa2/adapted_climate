@@ -1515,7 +1515,7 @@ class HeatingRuntime(PredictiveOffControl):
         if (not self._ha_started and self.controller.mode != "off"
                 and not self.controller.faults and not self.controller.sensor_fault and not pending_due
                 and not (self.actuator.observed is True and (
-                    (self._runtime_off_planned_at is not None and now >= self._runtime_off_planned_at)
+                    (self._runtime_off_planned_at is not None and self._plan_seconds_left(self._runtime_off_planned_at, now) <= 0)
                     or (self._maximum_on_deadline is not None and now >= self._maximum_on_deadline)))):
             self._read_current_temperature(now)
             if not self.controller.faults and not self.controller.sensor_fault:
@@ -1677,7 +1677,7 @@ class HeatingRuntime(PredictiveOffControl):
                 and self.actuator.observed is True and decision.state in ("HEATING", "STARTUP_HOLD")):
             # Preserve the committed cutoff after restart without rerunning forecast aggregation.
             # Related: storage.py, controller.py, test_restart_resume.py.
-            if now >= self._runtime_off_planned_at:
+            if self._plan_seconds_left(self._runtime_off_planned_at, now) <= 0:
                 decision = Decision(False, "PREDICTIVE_OFF")
             else:
                 decision = Decision(True, decision.state, self._runtime_off_planned_at)
@@ -1688,7 +1688,7 @@ class HeatingRuntime(PredictiveOffControl):
                 if (self.runtime_off_plan and self._runtime_off_started_at == self.actuator.changed_at
                         and self.actuator.observed is True and decision.state == "HEATING"):
                     deadline = self._runtime_off_planned_at
-                    decision = (Decision(True, "HEATING", deadline) if now < deadline
+                    decision = (Decision(True, "HEATING", deadline) if self._plan_seconds_left(deadline, now) > 0
                                 else Decision(False, "PREDICTIVE_OFF"))
                 if self._curve_storage_failed:
                     self.curve_fallback_reason = "CURVE_STORAGE_ERROR"
