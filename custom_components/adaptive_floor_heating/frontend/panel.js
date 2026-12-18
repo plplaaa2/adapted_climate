@@ -3041,6 +3041,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           sunrise_fallback:"학습 근거 부족 · 일출 절약",saving_off:"마지막 난방 단축"}[plan.status];
         const schedule = detail ? [day, detail, plan.local_time,
           plan.priority === "automatic" ? "자동 난방 절약 우선" : "",
+          plan.review ? `총 ${plan.review.minutes.toFixed(1)}분에 정지 재검토 · 필요 최고 ${plan.review.required_peak.toFixed(1)}°C` : "",
           Number.isFinite(plan.minimum) ? `예상 최저 ${plan.minimum.toFixed(2)}°C` : ""].filter(Boolean).join(" · ") : "관찰 전용";
         departure.querySelector(".departure-status").textContent =
           (off ? "꺼짐" : schedule + " · " + (label[observation.status] || "대기")) + " · 00:00 꺼짐"

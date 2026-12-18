@@ -32,7 +32,7 @@ from .history import ThermalObservation
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
 from .start_learning import below_prediction, start_delay
-from .departure_cooling import DepartureObserver, regular_coverage, safe_until, solar_deadline
+from .departure_cooling import DepartureObserver, morning_runtime, regular_coverage, safe_until, solar_deadline
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
@@ -1180,8 +1180,26 @@ class HeatingRuntime(PredictiveOffControl):
                         and below_prediction(getattr(self.curve_store, "below_bins", {}),
                                              (wall_now - below.started_at) / 60, remaining, outdoor)):
                     return True
-        return regular_coverage(getattr(self.curve_store, "morning_holds", ()), self.curve_store.model,
-                                start, self.controller.stop_target("auto"), outdoor, remaining, elapsed)
+        # Reserve a live review, never a blind OFF. Related: predictive_off_control.py, panel.js.
+        holds = getattr(self.curve_store, "morning_holds", ())
+        if not holds:
+            return False
+        model = self.curve_store.model
+        target = self.controller.stop_target("auto")
+        limits = model.runtime_shutdown_limits(outdoor, start, target)
+        if limits["minimum"] is not None:
+            minimum = max(limits["minimum"], self.controller.settings.minimum_on_time / 60)
+            if self.actuator.observed:
+                failure = model.shortfall_minimum(start, target, self.curve_tracker.heating_weather(wall_now),
+                                                  wall_now, started_at=cycle.started_at)
+                minimum = max(minimum, failure or 0)
+            floor = self.controller.target - min(.5, self.controller.settings.cold_tolerance)
+            review = morning_runtime(holds, model, start, target, outdoor, remaining, elapsed, floor, minimum)
+            if review:
+                if self.actuator.observed:
+                    self.morning_plan.update(review=review, floor=floor)
+                return True
+        return regular_coverage(holds, model, start, target, outdoor, remaining, elapsed)
 
     # Resolve the local date before choosing a workday clock or a learned sunny rise.
     # Related: departure_cooling.py, solar_observation.py, climate.py.
@@ -1780,12 +1798,14 @@ class HeatingRuntime(PredictiveOffControl):
         previous_priority = self.morning_plan.get("priority")
         try:
             self.morning_plan = self._morning_plan(wall_now)
-            if (sunrise_ready and self.morning_plan.get("status") == "ready"
+            if (self.morning_plan.get("status") == "ready" and self.curve_store is not None
+                    and not self._curve_storage_failed and not self._learning_reset_pending
                     and self.controller.mode == "auto" and self.preset == "home" and self.prediction_mode != "eco"):
-                if self._morning_supported(now, wall_now):
+                supported = self._morning_supported(now, wall_now)
+                if sunrise_ready and supported:
                     self.morning_plan["priority"] = "automatic"
                     self._sunrise_active = self._sunrise_daylight = False
-                else:
+                elif sunrise_ready:
                     self.morning_plan.update(status="sunrise_fallback", priority="sunrise")
         except (ValueError, KeyError, TypeError, OverflowError, OSError, AttributeError):
             self.morning_plan = {"status": "unknown_day"}
@@ -1957,6 +1977,11 @@ class HeatingRuntime(PredictiveOffControl):
             self._timer.cancel()
             self._timer = None
         deadlines = [self._next_sensor_check]
+        # Recheck the live residual forecast at the calculated runtime. Related: departure_cooling.py.
+        if self.actuator.observed and (review := self.morning_plan.get("review")):
+            review_at = self.actuator.changed_at + review["minutes"] * 60
+            if review_at > now + .01:
+                deadlines.append(review_at)
         if self.morning_plan.get("status") == "deferred" or self.morning_plan.get("priority") == "automatic":
             deadlines.append(now + max(.01, self.morning_plan["deadline"] - time.time()))
         if self._startup_settle_until is not None and now < self._startup_settle_until:

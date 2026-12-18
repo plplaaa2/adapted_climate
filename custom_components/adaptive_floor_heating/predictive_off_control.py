@@ -45,7 +45,13 @@ class PredictiveOffControl:
     # Related: departure_cooling.py, runtime.py, curve_storage.py.
     def _morning_cutoff(self, now, cycle, plan, forecast, temperature):
         morning = self.morning_plan
-        if (morning.get("status") != "ready" or not plan or not forecast
+        # Allow a measured shorter run even if the upper target has no reservation.
+        # Related: departure_cooling.py, runtime.py.
+        review = morning.get("review")
+        elapsed = (now - self.actuator.changed_at) / 60
+        standalone = (not plan and review and elapsed >= review["minutes"]
+                      and not self.sunrise_saving_active and self._runtime_off_planned_at is None)
+        if (morning.get("status") != "ready" or not (plan or standalone) or not forecast
                 or self.controller.mode != "auto" or self.controller.faults or self.controller.sensor_fault
                 or self.actuator.observed is not True or cycle.off_at is not None
                 or (self.observation.temperature_slope or 0) < 0
@@ -54,15 +60,14 @@ class PredictiveOffControl:
                 or cycle.invalid_reason or cycle.preset != "home" or cycle.hold_exclusion
                 or self.actuator.busy or self.actuator.pending is not None or self._predictive_stop
                 or self._sensor_misses.get(self.sensor) or self._learning_outage_deadline is not None
-                or self._runtime_off_started_at != self.actuator.changed_at
-                or self._runtime_off_planned_at is None or self._runtime_off_planned_at < now
-                or plan.get("off_learning_source") != "global"):
+                or (not standalone and (self._runtime_off_started_at != self.actuator.changed_at
+                    or self._runtime_off_planned_at is None or self._runtime_off_planned_at < now
+                    or plan.get("off_learning_source") != "global"))):
             return None
-        limits = plan.get("runtime_shutdown_limits") or {}
+        limits = (plan or {}).get("runtime_shutdown_limits") or {}
         sunrise = self.sunrise_saving_active
-        if limits.get("prediction_source") != ("sunrise_runtime" if sunrise else "regular_runtime"):
+        if not standalone and limits.get("prediction_source") != ("sunrise_runtime" if sunrise else "regular_runtime"):
             return None
-        elapsed = (now - self.actuator.changed_at) / 60
         if elapsed < max(limits.get("applied_minimum") or 0, self.controller.settings.minimum_on_time / 60):
             return None
         model = self.curve_store.sunrise_runtime_model if sunrise else self.curve_store.model
@@ -80,7 +85,7 @@ class PredictiveOffControl:
 
         floor = self.controller.target - min(.5, self.controller.settings.cold_tolerance)
         result = last_run(getattr(self.curve_store, "morning_holds", ()),
-                          elapsed=elapsed, planned=plan["planned_minutes"],
+                          elapsed=elapsed, planned=elapsed if standalone else plan["planned_minutes"],
                           remaining=(morning["deadline"] - time.time()) / 60,
                           temperature=temperature, start=cycle.baseline, outdoor=outdoor,
                           floor=floor, peak=forecast["predicted_peak"], peak_at=peak_at, sunrise=sunrise)
@@ -146,7 +151,7 @@ class PredictiveOffControl:
         # Keep ordinary control intact when the additional forecast is unsupported.
         # Related: departure_cooling.py, runtime.py.
         morning_target = None
-        if deficit and not minimum_on:
+        if (deficit or (not plan and self.morning_plan.get("review"))) and not minimum_on:
             try:
                 morning_target = self._morning_cutoff(now, cycle, plan, forecast, temperature)
             except Exception as err:
@@ -199,7 +204,7 @@ class PredictiveOffControl:
             control["early_minimum_minutes"] = max(early_minimum, self.controller.settings.minimum_on_time / 60)
         if forecast is None:
             control["reason"] = evidence.get("reason") or "INSUFFICIENT_HYBRID_EVIDENCE"
-        elif plan is None:
+        elif plan is None and morning_target is None:
             control["reason"] = "NO_RUNTIME_PLAN"
         elif extra:
             control["reason"] = "BELOW_TARGET"
@@ -215,13 +220,13 @@ class PredictiveOffControl:
                 "predicted_peak": forecast["predicted_peak"], "confidence": confidence,
                 "comparison_count": count, "peak_forecast": forecast, "generated_at": time.time(),
                 "runtime_extrapolated": False,
-                "advance_minutes": (self._runtime_off_planned_at - now) / 60,
+                "advance_minutes": (self._runtime_off_planned_at - now) / 60 if plan else 0,
             }
             self.off_prediction.pop("off_learning_source", None)
             self.heating_prediction_info = {"model": "hybrid"}
             runtime_decision = Decision(False, "PREDICTIVE_OFF")
 
-        if (morning_target is not None and plan and runtime_decision is not None
+        if (morning_target is not None and runtime_decision is not None
                 and runtime_decision.state == "PREDICTIVE_OFF" and self.off_prediction is not None):
             self.off_prediction["decision_target"] = morning_target
             self.morning_plan.update(status="saving_off", decision_target=morning_target)

@@ -191,6 +191,46 @@ def _comparable(h, start, outdoor, sunrise):
             and (not finite(outdoor) or (finite(h.get("outdoor")) and abs(h["outdoor"] - outdoor) <= 5)))
 
 
+# Search observed durations and five-minute steps before the normal cutoff.
+# Related: runtime.py, predictive_off_control.py. Only last_run may authorize early OFF.
+def morning_runtime(holds, model, start, target, outdoor, remaining, elapsed, floor, minimum):
+    points = model._runtime_curve(outdoor)
+    if not points or not model.runtime_samples or start >= target or remaining <= 0:
+        return None
+    lower = max(minimum, elapsed, min(row[0] for row in model.runtime_samples))
+    upper = min(points[-1][0], elapsed + remaining)
+    if lower > upper:
+        return None
+    peers = [h for h in holds if _comparable(h, start, outdoor, False)]
+    if len(peers) < 3:
+        return None
+    choices = {lower, upper, *(h["boiler_on_seconds"] / 60 for h in peers)}
+    choices.update(range(ceil(lower / 5) * 5, int(upper) + 1, 5))
+    for minutes in sorted(m for m in choices if lower <= m <= upper):
+        horizon = remaining - (minutes - elapsed)
+        peak = model.predicted_peak(start, minutes, outdoor, points=points)
+        if not finite(peak) or peak > target + 1e-6 or horizon <= 0:
+            continue
+        runs, losses = [], []
+        for h in peers:
+            run = h["boiler_on_seconds"] / 60
+            if abs(run - minutes) > max(5, minutes * .2) or abs(h["peak"] - peak) > .5:
+                continue
+            loss = _loss_until(h, horizon)
+            if loss is None:
+                runs.clear()
+                break
+            runs.append(run)
+            losses.append(loss)
+        if len(runs) < 3 or not min(runs) <= minutes <= max(runs):
+            continue
+        required = ceil((floor + .05 + max(losses)) * 10 - 1e-6) / 10
+        if peak >= required:
+            return dict(minutes=minutes, required_peak=required, predicted_peak=round(peak, 3),
+                        minimum=round(peak - max(losses), 3), samples=len(runs))
+    return None
+
+
 # Check coverage before warm-up. Only last_run may authorize early OFF.
 # Related: runtime.py, curve_learning.py.
 def regular_coverage(holds, model, start, target, outdoor, remaining, elapsed):

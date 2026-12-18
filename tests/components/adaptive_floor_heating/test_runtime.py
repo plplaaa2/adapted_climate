@@ -2813,6 +2813,63 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(cap, expected)
             self.assertAlmostEqual(remaining, expected - 5)
 
+    # Verify a shorter measured run without upper-target support. Related: predictive_off_control.py.
+    async def test_morning_inverse_review_without_upper_target(self):
+        from datetime import time as clock
+        from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
+        r = self.runtime
+        wall = datetime(2026, 12, 18, 5, tzinfo=UTC).timestamp()
+        self.write("sensor.room", "22.5")
+        self.write("binary_sensor.today", "on")
+        await r.async_start()
+        r.controller.settings = Settings(hot_tolerance=.5, cold_tolerance=.5, minimum_off_time=0)
+        r.set_target(23)
+        r.set_mode("auto")
+        await self.settle()
+        r.workday_sensor, r.departure_time = "binary_sensor.today", clock(8)
+        r.prediction_mode = "balanced"
+        r.sunrise_enabled = True
+        r.sunrise_start, r.sunrise_end = clock(3), clock(7)
+        model = CurveStandards()
+        model.load_runtime_samples([(15, .3), (30, .7), (35, .8)] * 4)
+        holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.2,
+                      lag=60, outdoor=4, cooling={}, target_temperature=23,
+                      boiler_on_seconds=m*60, hold_seconds=(m+180)*60) for m in (29, 30, 31)]
+        r.curve_store = SimpleNamespace(model=model, save=AsyncMock(), morning_holds=holds)
+        try:
+            cycle = r.curve_tracker.cycle
+            cycle.started_at = wall
+            cycle.last_tick, cycle.next_tick = wall, wall + 300
+            with patch("time.time", return_value=wall) as current:
+                r.departure_time = clock(10)
+                r.evaluate()
+                self.assertEqual(r.morning_plan["status"], "sunrise_fallback")
+                self.assertNotIn("review", r.morning_plan)
+                r.departure_time = clock(8)
+                r.evaluate()
+                self.assertEqual(r.morning_plan["priority"], "automatic")
+                self.assertEqual(r.morning_plan["review"]["minutes"], 29)
+                self.assertEqual(r.morning_plan["review"]["required_peak"], 22.8)
+                self.assertIsNone(r.runtime_off_plan)
+                current.return_value += 1800
+                cycle.last_tick, cycle.next_tick = wall + 1800, wall + 2100
+                r.actuator.changed_at = self.hass.loop.time() - 1800
+                self.write("sensor.room", "22.9")
+                await self.settle()
+                r.evaluate()
+                self.assertTrue(r.actuator.observed)
+                with patch.object(r, "_hybrid_peak", return_value=({"predicted_peak": 22.7}, 3)):
+                    r.evaluate()
+                    await self.settle()
+                    self.assertTrue(r.actuator.observed)
+                with patch.object(r, "_hybrid_peak", return_value=({"predicted_peak": 23.1}, 3)):
+                    r.evaluate()
+                    self.assertEqual(r.morning_plan["status"], "saving_off")
+                    await self.settle()
+                    self.assertFalse(r.actuator.observed)
+        finally:
+            r.curve_store = None
+
     # Cover a five-hour workday horizon and both caps. Related: runtime.py, departure_cooling.py.
     async def test_morning_priority_over_sunrise(self):
         from datetime import time as clock

@@ -119,7 +119,11 @@ Only predictive ON in AUTO at HOME can be deferred. The deadline must be closer 
 
 ### Overlap with sunrise saving
 
-Automatic saving takes priority when the regular heating curve covers the stop target and at least three comparable regular runs cover cooling through departure or the expected holiday solar rise. Near a predictive start, continuous below-setpoint observations can also establish coverage. Insufficient evidence leaves sunrise saving in effect.
+At heating start, the controller subtracts each candidate's remaining runtime from the time to departure or the expected holiday solar rise. It checks comparable runtimes, five-minute steps and the bounds of the measured range. At least three comparable regular runs must cover a candidate. The required peak is the floor plus 0.05°C plus the largest observed cooling loss, rounded up to 0.1°C.
+
+The panel shows the shortest supported candidate meeting that requirement and its required peak. At that runtime the controller checks live temperature and residual heat again. Insufficient live evidence leaves ordinary control in charge. The original cutoff and protection limits remain in effect.
+
+Automatic saving takes priority even when only a shorter candidate has support. Coverage of the regular stop target and subsequent cooling can also establish priority. Near a predictive start, continuous below-setpoint observations can establish coverage. Insufficient evidence leaves sunrise saving in effect.
 
 For example, with a 03:00 window start, 08:00 departure, 23°C setpoint and ±0.5°C tolerances, automatic saving allows a 23.5°C stop target. It can stop earlier if the forecast clears the 22.5°C floor with the required margin. While automatic saving takes priority, the scheduled and daylight caps, sunrise-specific runtime floor and extra restart delay are not newly applied. Normal protection limits still apply.
 
