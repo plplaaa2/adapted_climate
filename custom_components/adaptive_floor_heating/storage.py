@@ -390,7 +390,7 @@ def decode_state(
     return {
         "schema_version": 1, "target": float(target), "mode": mode,
         "additive_feedback": _decode_residual_feedback(data.get("additive_feedback")),
-        "hybrid_feedback": _decode_residual_feedback(data.get("hybrid_feedback")),
+        "hybrid_feedback": {**_decode_residual_feedback(data.get("hybrid_feedback")), "bias": 0.0},
         "preset": preset, "preset_temperature": configured_preset_temperature,
         "prediction_mode": prediction_mode,
         "sunrise_enabled": data.get("sunrise_enabled") is True and sunrise_start is not None and sunrise_end is not None,

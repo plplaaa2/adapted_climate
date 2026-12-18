@@ -1926,8 +1926,8 @@ class HeatingRuntime(PredictiveOffControl):
                 feedback = (self.hybrid_feedback if self._feedback_model(model, off_prediction["peak_forecast"]) == "hybrid"
                             else self.additive_feedback)
                 feedback["errors"] = (feedback["errors"]+[error])[-20:]
-                # Increment by remaining corrected error, rather than shrinking the existing correction twice.
-                feedback["bias"] = max(-.5, min(.5, feedback["bias"]-.2*error))
+                if feedback is self.additive_feedback:
+                    feedback["bias"] = max(-.5, min(.5, feedback["bias"]-.2*error))
                 continue
             if model in self.prediction_bias:
                 self.prediction_errors[model].append(error)
@@ -2001,7 +2001,8 @@ class HeatingRuntime(PredictiveOffControl):
             if comparison.get("forecast_kind") == WEIGHTED_VERSION:
                 continue
             if comparison.get("off_model") == "hybrid" and comparison.get("forecast_kind") == HYBRID_VERSION:
-                feedback = self.hybrid_feedback
+                self.hybrid_feedback["errors"] = (self.hybrid_feedback["errors"] + [error])[-20:]
+                continue
             elif comparison.get("off_model") == "hybrid":
                 continue
             else:

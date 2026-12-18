@@ -900,7 +900,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             if excluded:
                 self.assertEqual(after["hybrid_feedback"], before["hybrid_feedback"])
             else:
-                self.assertAlmostEqual(after["hybrid_feedback"]["bias"], .02)
+                self.assertAlmostEqual(after["hybrid_feedback"]["bias"], 0)
         self.runtime.curve_store = None
 
     # A model transition must not reset the extension budget; related: runtime.py.
@@ -2813,6 +2813,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(missing["outdoor_correction"], 0)
             restored_weather, _ = self.runtime._hybrid_peak(now)
             self.assertEqual(restored_weather["outdoor_status"], "learned")
+            for bias in (-.5, 0, .5):
+                self.runtime.hybrid_feedback = {"bias": bias, "errors": [.2]}
+                self.assertEqual(self.runtime._hybrid_peak(now)[0], restored_weather)
+            self.runtime.hybrid_feedback = {"bias": 0., "errors": []}
             decision = self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now)
             self.assertEqual(decision.state, "PREDICTIVE_OFF")
             self.assertEqual(self.runtime.off_prediction["off_model"], "hybrid")
@@ -2865,11 +2869,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                             "off_control": control,
                                             "selected_model": "curve", "confidences": {"curve": None}}
         self.runtime._record_peak_comparison(forecast["predicted_peak"]-.2, wall, wall + 600)
-        self.assertAlmostEqual(self.runtime.hybrid_feedback["bias"], -.04)
+        self.assertAlmostEqual(self.runtime.hybrid_feedback["bias"], 0)
         self.assertEqual(self.runtime.additive_feedback["errors"], [])
         self.assertEqual(self.runtime.last_peak_comparison["off_model"], "hybrid")
         restored = await self.runtime.store.load()
-        self.assertAlmostEqual(restored["hybrid_feedback"]["bias"], -.04)
+        self.assertAlmostEqual(restored["hybrid_feedback"]["bias"], 0)
         self.assertEqual(restored["last_off_prediction"]["off_model"], "hybrid")
         self.assertEqual(restored["last_off_prediction"]["peak_forecast"], forecast)
         self.assertEqual(restored["last_peak_comparison"]["off_control"], control)
@@ -2884,7 +2888,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         ])
         self.runtime._restore_control_feedback()
         self.assertEqual(self.runtime.hybrid_feedback["errors"], [-.2])
-        self.assertAlmostEqual(self.runtime.hybrid_feedback["bias"], .04)
+        self.assertAlmostEqual(self.runtime.hybrid_feedback["bias"], 0)
         self.assertEqual(self.runtime.prediction_errors["curve"], [.3])
         self.runtime.curve_store = None
 

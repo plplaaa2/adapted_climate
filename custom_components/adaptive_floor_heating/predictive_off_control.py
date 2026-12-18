@@ -28,7 +28,6 @@ class PredictiveOffControl:
                 start=cycle.baseline,
                 minutes=max(0, (wall_now - cycle.started_at) / 60),
                 outdoor=self._optional_temperature(self.outdoor_sensor, now), now=wall_now,
-                bias=self.hybrid_feedback["bias"] if self.hybrid_feedback["errors"] else 0,
                 calibration=self._hybrid_calibration, evidence=evidence,
             )
             return result, result["nearby_samples"] if result else 0

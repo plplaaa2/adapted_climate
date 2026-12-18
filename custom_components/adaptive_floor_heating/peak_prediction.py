@@ -142,7 +142,7 @@ def _fit_calibration(rows, now):
                 continue
             residual = row["peak"]-row["off"]-expected
             pairs.append((x, residual, row.get("outcome_weight", 1.0)))
-    # Center residuals: the independently validated feedback term owns the persistent offset.
+    # Center residuals to isolate response from systematic offsets.
     mean = sum(weight * y for _, y, weight in pairs) / sum(weight for _, _, weight in pairs) if pairs else 0
     a = 10 + sum(weight * x[0]**2 for x, _, weight in pairs)
     b = sum(weight * x[0]*x[1] for x, _, weight in pairs)
@@ -187,7 +187,7 @@ def outdoor_neighborhood(rows, outdoor, weather, comparable=lambda row: True, id
 
 
 # Predict from measured duration and supported outdoor neighborhoods; related: curve_learning.py.
-def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
+def forecast(rows, *, start, temperature, minutes, outdoor, now,
              calibration: ForecastCalibration | None = None, evidence=None):
     """One final Peak for control and OFF comparison; train only on earlier completed normal cycles."""
     # Distinguish missing samples from unavailable interpolation; related: predictive_off_control.py.
@@ -195,7 +195,7 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
         evidence = {}
     evidence["reason"] = "INVALID_DURATION_OR_INPUT"
     if any(isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v)
-           for v in (start, temperature, minutes, now, bias)) or not 10 <= minutes <= 1440:
+           for v in (start, temperature, minutes, now)) or not 10 <= minutes <= 1440:
         return None
     if outdoor is not None and (isinstance(outdoor, bool) or not isinstance(outdoor, (int, float)) or not isfinite(outdoor)):
         outdoor = None
@@ -229,14 +229,13 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now, bias=0,
     calibrated = pair_count >= 4
     weather = max(-TERM_LIMIT, min(TERM_LIMIT, local_base - base)) if local_base is not None else 0
     reaction = max(-TERM_LIMIT, min(TERM_LIMIT, features[1]*reaction_beta)) if calibrated else 0
-    error = max(-.5, min(.5, bias))
-    correction = max(-TOTAL_LIMIT, min(TOTAL_LIMIT, weather+reaction+error))
+    correction = max(-TOTAL_LIMIT, min(TOTAL_LIMIT, weather+reaction))
     peak = temperature + max(0, min(5, base+correction))
     outdoor_status = ("missing" if group is None else
                       "untrained" if local_base is None else "learned")
     return {"kind": HYBRID_VERSION, "temperature": temperature, "base_residual": base,
-            "outdoor_correction": weather, "reaction_correction": reaction, "error_correction": error,
-            "limit_correction": peak-(temperature+base+weather+reaction+error),
+            "outdoor_correction": weather, "reaction_correction": reaction,
+            "limit_correction": peak-(temperature+base+weather+reaction),
             "predicted_peak": peak, "sample_count": len(rows), "nearby_samples": nearby,
             "outdoor_samples": outdoor_count, "calibration_samples": pair_count,
             "outdoor_status": outdoor_status,
@@ -300,6 +299,9 @@ def valid_forecast(value):
         return False
     numeric = ("temperature", "base_residual", "outdoor_correction", "reaction_correction",
                "error_correction", "limit_correction", "predicted_peak")
+    # Historical hybrid forecasts retain their original signed correction.
+    if value["kind"] == HYBRID_VERSION and "error_correction" not in value:
+        numeric = tuple(key for key in numeric if key != "error_correction")
     counts = ("sample_count", "nearby_samples", "outdoor_samples", "calibration_samples")
     # Read old records without selection fields; related: storage.py.
     selection = {"outdoor_radius", "outdoor_selected_samples"}
