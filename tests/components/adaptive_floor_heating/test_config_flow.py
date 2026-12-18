@@ -269,7 +269,11 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fields, {
             "outdoor_temperature_sensor": {"domain": "sensor", "device_class": "temperature"},
             "sunrise_weather_entity": {"domain": "weather"},
+            "workday_sensor": {"domain": "binary_sensor"},
+            "tomorrow_workday_sensor": {"domain": "binary_sensor"},
         })
+        invalid = await self.flow.async_step_optional_sensors({"workday_sensor": "sensor.room_3"})
+        self.assertEqual(invalid["errors"], {"workday_sensor": "invalid_entity"})
         wrong_domain = await self.flow.async_step_optional_sensors({"sunrise_weather_entity": "sensor.room_3"})
         self.assertEqual(wrong_domain["errors"], {"sunrise_weather_entity": "invalid_entity"})
         self.states["sensor.room_3"].attributes["device_class"] = "humidity"

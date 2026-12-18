@@ -59,6 +59,8 @@ const fs = require("node:fs");
       window.hass.states["switch.bedroom_policy"]={state:"on",attributes:{}};
       window.hass.states["switch.bedroom_saving"]={state:"off",attributes:{}};
       window.hass.states["time.departure"]={state:"08:00:00",attributes:{}};
+      window.hass.states["climate.custom_bedroom"].attributes.morning_saving={
+        kind:"holiday",status:"deferred",local_time:"09:20",minimum:22.56};
       window.hass.states["climate.custom_bedroom"].attributes.departure_observation={
         status:"observing",forecast:{minimum:22.5,predicted:22.6}};
       window.hass.states["time.bedroom_start"]={state:"23:30:00",attributes:{}};
@@ -167,6 +169,7 @@ const fs = require("node:fs");
     const end = controls.getByLabel("종료 시각",{exact:true});
     const savingStatus = controls.locator(".sunrise-status");
     assert.match(await controls.locator(".departure-status").textContent(), /22\.60/);
+    assert.match(await controls.locator(".departure-status").textContent(), /휴일 · 예측 ON 보류 · 09:20/);
     assert.equal(await controls.locator('[data-sunrise-time="departure_time"]').inputValue(), "08:00:00");
     assert.equal(await savingStatus.textContent(),"꺼짐");
     await page.evaluate(() => {

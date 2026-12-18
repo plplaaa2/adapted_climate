@@ -138,6 +138,7 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
             "off_prediction": runtime.off_prediction,
             "start_prediction": runtime.start_prediction,
             "departure_observation": runtime.departure.summary(),
+            "morning_saving": dict(runtime.morning_plan),
             # Completed predictive ON diagnostics. Related: start_learning.py, curve_storage.py.
             "start_learning": getattr(getattr(runtime, "curve_store", None), "start_summary", None),
             "heating_prediction_info": runtime.heating_prediction_info,

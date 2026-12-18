@@ -116,6 +116,7 @@ class CurveStore:
         self.start_summary = start_summary([])
         self.peak_bins = {}
         self.below_bins = {}
+        self.solar_history = []
 
     # Summarize committed heating history; related: sensor.py and runtime.py.
     def _read_heating_metrics(self, conn: sqlite3.Connection | None = None) -> dict:
@@ -582,6 +583,14 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         with closing(self._connect()) as conn, conn:
             return load_starts(conn, backfill=backfill)
 
+    # Keep DB reads out of live start decisions. Related: departure_cooling.py, solar_observation.py.
+    def _read_solar_history(self):
+        with closing(self._connect()) as conn:
+            rows = conn.execute("""SELECT analysis_json FROM cycles
+                WHERE curve_type='SOLAR_GAIN' AND accepted=1 AND preset='home'
+                AND json_valid(analysis_json) ORDER BY ended_at DESC LIMIT 30""")
+            return [json.loads(row[0]) for row in rows]
+
     def _read_below_bins(self):
         with closing(self._connect()) as conn:
             rows = conn.execute("""SELECT payload FROM heating_holds WHERE json_valid(payload)
@@ -599,6 +608,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         self.heating_metrics = await asyncio.to_thread(self._read_heating_metrics)
         await self._refresh_starts(backfill=True)
         self.below_bins = await asyncio.to_thread(self._read_below_bins)
+        self.solar_history = await asyncio.to_thread(self._read_solar_history)
         self.peak_bins = {}
         self.model = CurveStandards(self.max_peak_wait_minutes)
         self.model.load(rows)
@@ -1040,6 +1050,8 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             if inserted:
                 if peak_bins is not None:
                     self.peak_bins = peak_bins
+                if accepted and result.curve_type == "SOLAR_GAIN":
+                    self.solar_history = await asyncio.to_thread(self._read_solar_history)
                 if accepted and result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING"):
                     self.common_on_curve = await asyncio.to_thread(self._common_on_snapshot_sync)
                     await self._refresh_starts()
@@ -1282,6 +1294,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             self.start_summary = start_summary([])
             self.below_bins = {}
             self.peak_bins = {}
+            self.solar_history = []
 
     async def remove(self) -> None:
         """Delete this entry's private database only after config entry removal."""

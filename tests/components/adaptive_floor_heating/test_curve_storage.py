@@ -352,6 +352,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.model.accepted[kind], 1)
         row, = (await self.store.read_cycles(curve_type="SOLAR_GAIN"))["cycles"]
         self.assertEqual(len(row["analysis"]["solar_samples"]), 14)
+        self.assertEqual(self.store.solar_history[0]["solar_observation"], row["analysis"]["solar_observation"])
         self.assertEqual(len(row["buckets"]), 12)
 
     # Exercise all persisted learning paths, including rebuilding samples on reopen; related: runtime.py.

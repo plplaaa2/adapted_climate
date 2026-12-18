@@ -37,6 +37,7 @@ from .const import (
     CONF_MIN_ON,
     CONF_OUTDOOR_TEMPERATURE_SENSOR,
     CONF_SUNRISE_WEATHER_ENTITY,
+    CONF_WORKDAY, CONF_TOMORROW,
     CONF_SENSOR_TIMEOUT,
     CONF_HEATER_UNAVAILABLE_GRACE, MAX_HEATER_UNAVAILABLE_GRACE,
     CONF_INITIAL_MAX_ON_MINUTES, MIN_INITIAL_MAX_ON_MINUTES, MAX_INITIAL_MAX_ON_MINUTES,
@@ -642,6 +643,8 @@ _PRESET_FIELDS = (
 _OPTIONAL_SENSOR_FIELDS = {
     CONF_OUTDOOR_TEMPERATURE_SENSOR: {"domain": "sensor", "device_class": "temperature"},
     CONF_SUNRISE_WEATHER_ENTITY: {"domain": "weather"},
+    CONF_WORKDAY: {"domain": "binary_sensor"},
+    CONF_TOMORROW: {"domain": "binary_sensor"},
 }
 
 
@@ -722,6 +725,15 @@ def _validate_optional_sensors(hass, data):
         not isinstance(weather, str) or not weather.startswith("weather.") or hass.states.get(weather) is None
     ):
         errors[CONF_SUNRISE_WEATHER_ENTITY] = "invalid_entity"
+    # Never reuse today's flag for a different local date. Related: runtime.py.
+    for key in (CONF_WORKDAY, CONF_TOMORROW):
+        entity = data.get(key)
+        if entity and (not isinstance(entity, str) or not entity.startswith("binary_sensor.")
+                       or hass.states.get(entity) is None):
+            errors[key] = "invalid_entity"
+    if data.get(CONF_TOMORROW) and (not data.get(CONF_WORKDAY)
+                                   or data[CONF_TOMORROW] == data[CONF_WORKDAY]):
+        errors[CONF_TOMORROW] = "invalid_entity"
     return errors
 
 

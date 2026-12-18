@@ -3025,7 +3025,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       status.dataset.active = String(active);
       status.textContent = unavailable ? "확인 불가" : active ? "적용 중"
         : (savingSwitch ? savingSwitch.state.state === "on" : attrs.sunrise_saving_enabled) ? "예약 대기" : "꺼짐";
-      // Display observational results only. Related: climate.py, departure_cooling.py.
+      // Separate the live start decision from the frozen forecast. Related: climate.py, departure_cooling.py.
       const observation = attrs.departure_observation;
       const departure = controls.querySelector(".departure-settings");
       departure.hidden = !observation || !this.selector("departure_time");
@@ -3034,9 +3034,15 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         const label = {waiting:"냉각 대기", insufficient:"학습 근거 부족", interrupted:"관측 중단",
           missed:"시각 일치 자료 없음", compared:"비교 완료", observing:"관찰 중"};
         const off = /^00:00(:00)?$/.test(this.selector("departure_time").state.state);
+        const plan = attrs.morning_saving || {};
+        const day = {workday:"출근일", holiday:"휴일"}[plan.kind] || "";
+        const detail = {unknown_day:"일정 확인 불가",solar_unavailable:"자연 상승 근거 부족",
+          ready:"기준 시각",ended:"시간 종료",deferred:"예측 ON 보류",normal_start:"기존 예측 ON"}[plan.status];
+        const schedule = detail ? [day, detail, plan.local_time,
+          Number.isFinite(plan.minimum) ? `예상 최저 ${plan.minimum.toFixed(2)}°C` : ""].filter(Boolean).join(" · ") : "관찰 전용";
         departure.querySelector(".departure-status").textContent =
-          "관찰 전용 · 00:00 꺼짐 · " + (off ? "꺼짐" : label[observation.status] || "대기")
-          + (f ? ` · 최저 ${f.minimum.toFixed(2)}°C · 출근 예상 ${f.predicted.toFixed(2)}°C` : "")
+          (off ? "꺼짐" : schedule + " · " + (label[observation.status] || "대기")) + " · 00:00 꺼짐"
+          + (f ? ` · 관찰 최저 ${f.minimum.toFixed(2)}°C · 기준 시각 예상 ${f.predicted.toFixed(2)}°C` : "")
           + (last ? ` · 최근 예상 ${last.predicted.toFixed(2)}°C / 실측 ${last.actual.toFixed(2)}°C · 평균 절대오차 ${observation.mae}°C (${observation.count}회)` : "");
       }
       controls.querySelectorAll("[data-sunrise-time]").forEach(input => {

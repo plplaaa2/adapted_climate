@@ -15,6 +15,7 @@ from .actuator import SwitchActuator
 from .const import (
     CONF_CLIMATE_HIGH, CONF_CLIMATE_LOW, CONF_HEATER, CONF_MODE, CONF_OUTDOOR_TEMPERATURE_SENSOR,
     CONF_SUNRISE_WEATHER_ENTITY, CONF_TEMPERATURE_SENSOR, CONF_ZONES,
+    CONF_WORKDAY, CONF_TOMORROW,
     MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS,
     MODE_MULTI_ZONE_INTEGRATED, DEFAULT_PREDICTION_MODE, DOMAIN,
     HEATER_RECOVERY_OVERRIDE_GRACE, HEATER_UNAVAILABLE_DELAY, PREDICTION_MODES, OFF_MODELS,
@@ -31,7 +32,7 @@ from .history import ThermalObservation
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
 from .start_learning import below_prediction, start_delay
-from .departure_cooling import DepartureObserver
+from .departure_cooling import DepartureObserver, safe_until, solar_deadline
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
@@ -89,6 +90,9 @@ class HeatingRuntime(PredictiveOffControl):
         options = entry.options
         self.outdoor_sensor = options.get(CONF_OUTDOOR_TEMPERATURE_SENSOR)
         self.sunrise_weather_entity = options.get(CONF_SUNRISE_WEATHER_ENTITY)
+        self.workday_sensor = options.get(CONF_WORKDAY)
+        self.tomorrow_workday_sensor = options.get(CONF_TOMORROW)
+        self.morning_plan = {}
         self._solar_observation: SolarGainObservation | None = None
         self._solar_sunrise: float | None = None
         self._solar_finished: float | None = None
@@ -396,15 +400,21 @@ class HeatingRuntime(PredictiveOffControl):
         self._next_learning_sample = now + BUCKET_SECONDS
         self._read_current_temperature(now, learn=False)
 
+        # Re-evaluate a held start when the schedule or weather changes. Related: config_flow.py.
+        schedule_entities = {"sun.sun"}
+        if self.workday_sensor:
+            schedule_entities.update(x for x in (self.workday_sensor, self.tomorrow_workday_sensor,
+                                                   self.sunrise_weather_entity) if x)
+
         @callback
         def event_filter(data):
-            if data.get("entity_id") == "sun.sun":
+            if data.get("entity_id") in schedule_entities:
                 return getattr(data.get("new_state"), "state", None) != getattr(data.get("old_state"), "state", None)
             return data.get("entity_id") in self.heaters
 
         @callback
         def event_received(event):
-            if event.data.get("entity_id") == "sun.sun":
+            if event.data.get("entity_id") in schedule_entities:
                 self.evaluate()
             else:
                 self._state_event(event.data)
@@ -1133,8 +1143,48 @@ class HeatingRuntime(PredictiveOffControl):
     def set_departure_time(self, value):
         self.departure_time = value.replace(microsecond=0, tzinfo=None)
         self.departure.cancel()
+        if self.workday_sensor and self.started:
+            self.evaluate()
+            return
         self.store.schedule(self.snapshot())
         self._notify()
+
+    # Resolve the local date before choosing a workday clock or a learned sunny rise.
+    # Related: departure_cooling.py, solar_observation.py, climate.py.
+    def _morning_plan(self, wall_now):
+        if not self.workday_sensor or self.departure_time == ClockTime():
+            return {}
+        zone = getattr(getattr(self.hass, "config", None), "time_zone", None)
+        zone = ZoneInfo(zone) if zone else UTC
+        local = datetime.fromtimestamp(wall_now, zone)
+        for offset, sensor in enumerate((self.workday_sensor, self.tomorrow_workday_sensor)):
+            if not sensor:
+                break
+            day = local.date() + timedelta(days=offset)
+            state = getattr(self.hass.states.get(sensor), "state", None)
+            if state not in ("on", "off"):
+                return {"status": "unknown_day"}
+            if state == "on":
+                deadline = datetime.combine(day, self.departure_time, zone).timestamp()
+                kind = "workday"
+            else:
+                kind = "holiday"
+                sunrise = self._solar_sunrise
+                weather = self.hass.states.get(self.sunrise_weather_entity) if self.sunrise_weather_entity else None
+                if (not sunrise or datetime.fromtimestamp(sunrise, zone).date() != day
+                        or self._sensor_misses.get(self.outdoor_sensor, 0)
+                        or getattr(weather, "state", None) != "sunny"
+                        or self._solar_finished == sunrise
+                        or getattr(self._solar_observation, "rise_started_at", None) is not None):
+                    return {"kind": kind, "status": "solar_unavailable"}
+                deadline = solar_deadline(getattr(self.curve_store, "solar_history", ()), sunrise,
+                                          self._optional_temperature(self.outdoor_sensor, self.hass.loop.time()))
+                if deadline is None or datetime.fromtimestamp(deadline, zone).date() != day:
+                    return {"kind": kind, "status": "solar_unavailable"}
+            if deadline > wall_now:
+                return {"kind": kind, "status": "ready", "deadline": deadline,
+                        "local_time": datetime.fromtimestamp(deadline, zone).strftime("%H:%M")}
+        return {"status": "ended"}
 
     def _departure_allowed(self):
         return (self.departure_time != ClockTime() and self.controller.mode == "auto"
@@ -1167,11 +1217,20 @@ class HeatingRuntime(PredictiveOffControl):
         elif self._departure_allowed():
             try:
                 zone = getattr(getattr(self.hass, "config", None), "time_zone", None)
-                self.departure.report(
-                    wall_now, temperature, before if self.departure.pending else self.curve_tracker._below_target_cooling,
-                    getattr(self.curve_store, "below_bins", {}), self.departure_time,
-                    ZoneInfo(zone) if zone else UTC, self.controller.target,
-                )
+                # Track the same deadline as the plan, including the last sample after expiry.
+                # Related: departure_cooling.py, climate.py.
+                plan = self._morning_plan(wall_now)
+                pending = self.departure.pending
+                due = pending and 0 <= wall_now - pending["deadline"] <= 150
+                if self.workday_sensor and not due and (
+                        not plan.get("deadline") or (pending and pending["deadline"] != plan["deadline"])):
+                    self.departure.cancel()
+                else:
+                    self.departure.report(
+                        wall_now, temperature, before if pending else self.curve_tracker._below_target_cooling,
+                        getattr(self.curve_store, "below_bins", {}), self.departure_time,
+                        ZoneInfo(zone) if zone else UTC, self.controller.target, planned_at=plan.get("deadline"),
+                    )
             except Exception:
                 self.departure.cancel()
                 _LOGGER.exception("Cooling observation failed")
@@ -1684,6 +1743,10 @@ class HeatingRuntime(PredictiveOffControl):
         self._queue_curve_results()
         wall_now = time.time()
         solar_deadline = self._observe_solar_gain(now, wall_now)
+        try:
+            self.morning_plan = self._morning_plan(wall_now)
+        except (ValueError, KeyError, TypeError, OverflowError, OSError, AttributeError):
+            self.morning_plan = {"status": "unknown_day"}
         startup_hold = self._can_startup_hold(now, wall_now)
         decision = self.controller.decide(
             now, self.actuator.observed, self.actuator.changed_at,
@@ -1842,6 +1905,8 @@ class HeatingRuntime(PredictiveOffControl):
             self._timer.cancel()
             self._timer = None
         deadlines = [self._next_sensor_check]
+        if self.morning_plan.get("status") == "deferred":
+            deadlines.append(now + max(.01, self.morning_plan["deadline"] - time.time()))
         if self._startup_settle_until is not None and now < self._startup_settle_until:
             deadlines.append(self._startup_settle_until)
             if self._startup_heater_waiting(now):
@@ -2345,6 +2410,20 @@ class HeatingRuntime(PredictiveOffControl):
         info.update(predicted_minimum=minimum, cooling_delta=delta, cooling_source=source,
                     cooling_layers=list(layers), curve_weights=curve_weights,
                     status="no_cooling" if delta >= 0 else "start" if start else "waiting")
+        # Only shorten the predictive horizon. Never suppress a thermostat request.
+        # Related: departure_cooling.py, controller.py, frontend/panel.js.
+        if (start and self.morning_plan.get("status") == "ready" and self._departure_allowed()
+                and not self._sensor_misses.get(self.sensor, 0)
+                and self.actuator.pending is None and self._learning_outage_deadline is None):
+            plan = self.morning_plan
+            evidence = safe_until(getattr(self.curve_store, "below_bins", {}), below, wall_now,
+                                  plan["deadline"], self.controller.temperature, self.controller.target,
+                                  threshold, delay, self.observation.temperature_slope, outdoor)
+            if evidence:
+                plan.update(status="deferred", **evidence)
+                info.update(status="waiting", reason="morning_saving")
+                return decision
+            plan["status"] = "normal_start"
         return Decision(True, "PREDICTIVE_ON") if start else decision
 
     def prediction_readiness(self, key: str) -> tuple[bool, dict]:

@@ -1,11 +1,60 @@
-"""Offline morning cooling analysis. Related: curve_tracker.py, start_learning.py."""
+"""Morning cooling analysis and start deferral. Related: runtime.py, start_learning.py."""
 
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from math import isfinite
 from statistics import mean
 
-from .start_learning import finite
+from .start_learning import below_prediction, finite
+
+
+# Match recorded sunny mornings. Use the latest observed delay to cover a late rise.
+# Related: solar_observation.py, curve_storage.py.
+def solar_deadline(history, sunrise, outdoor):
+    if not finite(sunrise) or not finite(outdoor):
+        return None
+    delays = {}
+    for record in history:
+        obs = record.get("solar_observation") or {}
+        day, rise = obs.get("sunrise_at"), obs.get("rise_started_at")
+        if not finite(day) or not finite(rise) or not 0 < sunrise - day <= 90 * 86400:
+            continue
+        if not 3600 <= rise - day <= 8 * 3600:
+            continue
+        sample = next((s for s in record.get("solar_samples", ()) if s.get("at") == rise), {})
+        temp = sample.get("outdoor_temperature")
+        peak, off = sample.get("heater_peak_at"), sample.get("heater_off_at")
+        if (sample.get("sunny") != 1 or not finite(temp) or abs(temp - outdoor) > 5
+                or (finite(off) and off > day and (not finite(peak) or peak < off or peak >= rise))):
+            continue
+        delays[day] = rise - day
+    if len(delays) < 3:
+        return None
+    return sunrise + max(delays.values())
+
+
+# Only a pending predictive start can be deferred. Related: runtime.py, controller.py.
+def safe_until(bins, below, now, deadline, temperature, target, threshold, delay, slope, outdoor):
+    remaining = (deadline - now) / 60
+    floor = max(target - .5, threshold)
+    if (below is None or not 0 < remaining < delay or temperature <= floor
+            or abs(below.lower_temperature - threshold) > 1e-5 or not below.samples
+            or not 0 <= now - below.started_at - below.samples[-1]["seconds"] <= 330):
+        return None
+    elapsed = (now - below.started_at) / 60
+    forecast = forecast_remaining(bins, temperature, elapsed, remaining)
+    if forecast is None:
+        return None
+    corrected = below_prediction(bins, elapsed, remaining, outdoor)
+    if corrected is None:
+        return None
+    minimum = min(forecast.minimum, temperature + corrected["cooling_delta"])
+    if finite(slope):
+        minimum = min(minimum, temperature + slope * remaining / 60)
+    if minimum < floor + .05 - 1e-6:
+        return None
+    return dict(minimum=round(minimum, 3), at_deadline=forecast.at_deadline,
+                samples=forecast.minimum_samples, floor=floor)
 
 
 @dataclass(frozen=True)
@@ -114,7 +163,7 @@ class DepartureObserver:
                     mae=round(mean(errors), 3) if errors else None,
                     forecast=dict(self.pending) if self.pending else None)
 
-    def report(self, now, temperature, below, bins, clock, zone, target):
+    def report(self, now, temperature, below, bins, clock, zone, target, *, planned_at=None):
         if not finite(temperature) or below is None:
             self.cancel()
             return
@@ -140,7 +189,7 @@ class DepartureObserver:
         deadline = datetime.combine(local.date(), clock, zone)
         if deadline.timestamp() <= now:
             deadline += timedelta(days=1)
-        stamp = deadline.timestamp()
+        stamp = deadline.timestamp() if planned_at is None else planned_at
         if self.history and self.history[-1]["deadline"] >= stamp:
             return
         remaining = (stamp - now) / 60
