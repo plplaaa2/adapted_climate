@@ -117,6 +117,12 @@ On workdays (on), the deadline is departure. On holidays (off), sunny weather, o
 
 Only predictive ON in AUTO at HOME can be deferred. The deadline must be closer than the response delay. The projected minimum must clear both the normal start threshold and setpoint minus 0.5°C by at least 0.05°C. Regular starts and HOME/AWAY selection remain unchanged.
 
+### Overlap with sunrise saving
+
+Automatic saving takes priority when the regular heating curve covers the stop target and at least three comparable regular runs cover cooling through departure or the expected holiday solar rise. Near a predictive start, continuous below-setpoint observations can also establish coverage. Insufficient evidence leaves sunrise saving in effect.
+
+For example, with a 03:00 window start, 08:00 departure, 23°C setpoint and ±0.5°C tolerances, automatic saving allows a 23.5°C stop target. It can stop earlier if the forecast clears the 22.5°C floor with the required margin. While automatic saving takes priority, the scheduled and daylight caps, sunrise-specific runtime floor and extra restart delay are not newly applied. Normal protection limits still apply.
+
 ### Final heating run
 
 The same settings enable evaluation of stopping now, waiting up to five minutes, or keeping the scheduled cutoff. The panel shows supported total runtimes, projected minima and sample counts. Future options are reassessed on the next evaluation.

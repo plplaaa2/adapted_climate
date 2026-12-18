@@ -180,6 +180,38 @@ def _loss_until(hold, minutes):
     return None
 
 
+# Share comparable histories between policy selection and actual cutoff.
+# Related: runtime.py, predictive_off_control.py, curve_storage.py.
+def _comparable(h, start, outdoor, sunrise):
+    return (h.get("completed") and h.get("peak_confirmed") and not h.get("possible_solar_gain")
+            and not h.get("exclusion_reason") and bool(h.get("sunrise_saving")) == sunrise
+            and all(finite(h.get(k)) for k in ("start", "off", "peak", "lag",
+                    "hold_seconds", "boiler_on_seconds", "target_temperature"))
+            and abs(h["start"] - start) <= .5
+            and (not finite(outdoor) or (finite(h.get("outdoor")) and abs(h["outdoor"] - outdoor) <= 5)))
+
+
+# Check coverage before warm-up. Only last_run may authorize early OFF.
+# Related: runtime.py, curve_learning.py.
+def regular_coverage(holds, model, start, target, outdoor, remaining, elapsed):
+    points = model._runtime_curve(outdoor)
+    if not points or not 0 < target - start <= points[-1][1]:
+        return False
+    duration = model.required_heating_minutes(start, target, outdoor, points=points)
+    if not finite(duration):
+        return False
+    horizon = remaining - max(0, duration - elapsed)
+    matches = 0
+    for h in holds:
+        if (_comparable(h, start, outdoor, False) and abs(h["peak"] - target) <= .5
+                and abs(h["boiler_on_seconds"] / 60 - duration) <= max(5, duration * .2)
+                and _loss_until(h, horizon) is not None):
+            matches += 1
+            if matches >= 3:
+                return True
+    return False
+
+
 # Compare now, the next five-minute review and the intact reservation.
 # Future candidates are advisory only. Related: predictive_off_control.py.
 def last_run(holds, *, elapsed, planned, remaining, temperature, start, outdoor,
@@ -199,15 +231,11 @@ def last_run(holds, *, elapsed, planned, remaining, temperature, start, outdoor,
         estimate = min(peak, baseline) + projected - baseline
         losses, runtimes = [], []
         for h in holds:
-            if (not h.get("completed") or not h.get("peak_confirmed") or h.get("possible_solar_gain")
-                    or h.get("exclusion_reason") or bool(h.get("sunrise_saving")) != sunrise
-                    or not all(finite(h.get(k)) for k in ("start", "off", "peak", "lag",
-                               "hold_seconds", "boiler_on_seconds", "target_temperature"))):
+            if not _comparable(h, start, outdoor, sunrise):
                 continue
             run = h["boiler_on_seconds"] / 60
-            if (abs(run - duration) > max(5, duration * .2) or abs(h["start"] - start) > .5
-                    or abs(h["off"] - temperature) > .5 or abs(h["peak"] - estimate) > .5
-                    or (finite(outdoor) and (not finite(h.get("outdoor")) or abs(h["outdoor"] - outdoor) > 5))):
+            if (abs(run - duration) > max(5, duration * .2)
+                    or abs(h["off"] - temperature) > .5 or abs(h["peak"] - estimate) > .5):
                 continue
             loss = _loss_until(h, horizon)
             if loss is None:

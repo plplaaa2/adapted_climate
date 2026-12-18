@@ -32,7 +32,7 @@ from .history import ThermalObservation
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
 from .start_learning import below_prediction, start_delay
-from .departure_cooling import DepartureObserver, safe_until, solar_deadline
+from .departure_cooling import DepartureObserver, regular_coverage, safe_until, solar_deadline
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
@@ -1149,6 +1149,40 @@ class HeatingRuntime(PredictiveOffControl):
         self.store.schedule(self.snapshot())
         self._notify()
 
+    # Select one policy for both the manual window and daylight cap.
+    # Related: departure_cooling.py, predictive_off_control.py, frontend/panel.js.
+    def _morning_supported(self, now, wall_now):
+        room = self.controller.temperature
+        outdoor = self._optional_temperature(self.outdoor_sensor, now)
+        if (room is None or self.controller.faults or self.controller.sensor_fault
+                or self._sensor_misses.get(self.sensor) or self._learning_outage_deadline is not None
+                or self.actuator.observed is None or self._recovery_overrides
+                or (self.outdoor_sensor and (outdoor is None or self._sensor_misses.get(self.outdoor_sensor)))):
+            return False
+        remaining = (self.morning_plan["deadline"] - wall_now) / 60
+        cycle = self.curve_tracker.cycle
+        if self.actuator.observed:
+            if (not cycle or cycle.off_at is not None or cycle.baseline is None or cycle.invalid_reason
+                    or cycle.preset != "home" or cycle.hold_exclusion):
+                return False
+            start = cycle.baseline
+            elapsed = (now - self.actuator.changed_at) / 60
+        else:
+            start, elapsed = room, 0
+            below = self.curve_tracker._below_target_cooling
+            threshold = self.controller.target - self.controller.settings.cold_tolerance
+            if (below and cycle is None and threshold < room < self.controller.target
+                    and abs(below.lower_temperature - threshold) < 1e-5):
+                delay, _ = start_delay(self.curve_store, wall_now)
+                # A supported forecast may call for ON as well as deferral. Related: start_learning.py.
+                if (delay and 0 < remaining < delay and below.samples
+                        and 0 <= wall_now - below.started_at - below.samples[-1]["seconds"] <= 330
+                        and below_prediction(getattr(self.curve_store, "below_bins", {}),
+                                             (wall_now - below.started_at) / 60, remaining, outdoor)):
+                    return True
+        return regular_coverage(getattr(self.curve_store, "morning_holds", ()), self.curve_store.model,
+                                start, self.controller.stop_target("auto"), outdoor, remaining, elapsed)
+
     # Resolve the local date before choosing a workday clock or a learned sunny rise.
     # Related: departure_cooling.py, solar_observation.py, climate.py.
     def _morning_plan(self, wall_now):
@@ -1743,8 +1777,16 @@ class HeatingRuntime(PredictiveOffControl):
         self._queue_curve_results()
         wall_now = time.time()
         solar_deadline = self._observe_solar_gain(now, wall_now)
+        previous_priority = self.morning_plan.get("priority")
         try:
             self.morning_plan = self._morning_plan(wall_now)
+            if (sunrise_ready and self.morning_plan.get("status") == "ready"
+                    and self.controller.mode == "auto" and self.preset == "home" and self.prediction_mode != "eco"):
+                if self._morning_supported(now, wall_now):
+                    self.morning_plan["priority"] = "automatic"
+                    self._sunrise_active = self._sunrise_daylight = False
+                else:
+                    self.morning_plan.update(status="sunrise_fallback", priority="sunrise")
         except (ValueError, KeyError, TypeError, OverflowError, OSError, AttributeError):
             self.morning_plan = {"status": "unknown_day"}
         startup_hold = self._can_startup_hold(now, wall_now)
@@ -1784,6 +1826,15 @@ class HeatingRuntime(PredictiveOffControl):
                 and restored_cycle.baseline is not None
                 and restored_cycle.invalid_reason in (None, "AWAY_CYCLE")):
             self._restored_runtime_off_plan = False
+        # Reprice only unissued reservations affected by morning policy changes.
+        # Related: predictive_off_control.py, storage.py, actuator.py.
+        priority = self.morning_plan.get("priority")
+        limits = (self.runtime_off_plan or {}).get("runtime_shutdown_limits") or {}
+        if (decision.state == "HEATING" and not self._restored_runtime_off_plan
+                and not self._predictive_stop and self.actuator.pending is None and not waiting_for_climate_off
+                and (priority or previous_priority == "automatic") and limits.get("mode")
+                and (limits["mode"] == "sunrise_saving") != self.sunrise_saving_active):
+            self._clear_runtime_off_schedule()
         if (self._restored_runtime_off_plan and self._runtime_off_planned_at is not None
                 and self.actuator.observed is True and decision.state in ("HEATING", "STARTUP_HOLD")):
             # Preserve the committed cutoff after restart without rerunning forecast aggregation.
@@ -1906,7 +1957,7 @@ class HeatingRuntime(PredictiveOffControl):
             self._timer.cancel()
             self._timer = None
         deadlines = [self._next_sensor_check]
-        if self.morning_plan.get("status") == "deferred":
+        if self.morning_plan.get("status") == "deferred" or self.morning_plan.get("priority") == "automatic":
             deadlines.append(now + max(.01, self.morning_plan["deadline"] - time.time()))
         if self._startup_settle_until is not None and now < self._startup_settle_until:
             deadlines.append(self._startup_settle_until)

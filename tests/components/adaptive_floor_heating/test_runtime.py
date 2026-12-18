@@ -2813,10 +2813,55 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(cap, expected)
             self.assertAlmostEqual(remaining, expected - 5)
 
+    # Cover a five-hour workday horizon and both caps. Related: runtime.py, departure_cooling.py.
+    async def test_morning_priority_over_sunrise(self):
+        from datetime import time as clock
+        from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
+        r = self.runtime
+        wall = datetime(2026, 12, 18, 3, tzinfo=UTC).timestamp()
+        self.write("sensor.room", "22.5")
+        self.write("binary_sensor.today", "on")
+        await r.async_start()
+        r.controller.settings = Settings(hot_tolerance=.5, cold_tolerance=.5, minimum_off_time=0)
+        r.set_target(23)
+        r.set_mode("auto")
+        await self.settle()
+        r.workday_sensor, r.departure_time = "binary_sensor.today", clock(8)
+        r.prediction_mode = "balanced"
+        r.sunrise_enabled = True
+        r.sunrise_start, r.sunrise_end = clock(3), clock(7)
+        model = CurveStandards()
+        model.load_runtime_samples([(20, .5), (40, 1)] * 5)
+        holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.5,
+                      lag=90, outdoor=4, cooling={}, target_temperature=23,
+                      boiler_on_seconds=m*60, hold_seconds=(m+300)*60) for m in (39, 40, 41)]
+        r.curve_store = SimpleNamespace(model=model, save=AsyncMock(), morning_holds=holds)
+        try:
+            with patch("time.time", return_value=wall):
+                holds[-1]["hold_seconds"] = 180*60
+                r.evaluate()
+                self.assertEqual(r.morning_plan["status"], "sunrise_fallback")
+                self.assertEqual(r._predictive_off_target(), 23)
+                holds[-1]["hold_seconds"] = 341*60
+                r.evaluate()
+                self.assertEqual(r.morning_plan["priority"], "automatic")
+                self.assertEqual(r._predictive_off_target(), 23.5)
+                self.assertEqual(r.runtime_off_plan["planned_minutes"], 40)
+                self.write("sun.sun", "above_horizon")
+                r.sunrise_start = clock(4)
+                r.evaluate()
+                self.assertFalse(r.sunrise_saving_active)
+                holds[-1]["possible_solar_gain"] = True
+                r.evaluate()
+                self.assertTrue(r.sunrise_saving_active)
+                self.assertEqual(r.runtime_off_plan["runtime_shutdown_limits"]["mode"], "sunrise_saving")
+        finally:
+            r.curve_store = None
+
     # Exercise a real reservation, extension review and actuator gate. Related: predictive_off_control.py.
     # Compare identical inputs through confirmed switch commands. Related: runtime.py,
     # departure_cooling.py, predictive_off_control.py and actuator.py.
-    async def _run_morning_scenario(self, day, weather="sunny", planned=True):
+    async def _run_morning_scenario(self, day, weather="sunny", planned=True, overlap=False):
         from datetime import time as clock
         from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
         from custom_components.adaptive_floor_heating.peak_prediction import sample
@@ -2857,6 +2902,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             cycle.started_at = wall - 1800
             cycle.last_tick, cycle.next_tick = wall, wall + 300
             with patch("time.time", return_value=wall):
+                if overlap:
+                    r.sunrise_enabled = True
+                    r.sunrise_start, r.sunrise_end = clock(3), clock(8)
                 self.write("sensor.room", "22.8")
                 await self.settle()
                 r.evaluate()
@@ -2886,6 +2934,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_morning_integration_holiday(self):
         await self._run_morning_scenario("off")
+
+    # A learned holiday deadline also takes precedence. Related: runtime.py.
+    async def test_morning_holiday_sunrise_overlap(self):
+        await self._run_morning_scenario("off", overlap=True)
 
     async def test_morning_integration_cloudy_holiday(self):
         await self._run_morning_scenario("off", "cloudy")
@@ -3260,6 +3312,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             with patch("time.time", return_value=wall) as current:
                 r.set_departure_time(clock(8))
                 await self.settle()
+                self.assertEqual(r.morning_plan["status"], "deferred")
+                # Cover below-target evidence independently of heating holds. Related: runtime.py.
+                r.sunrise_enabled = True
+                r.sunrise_start, r.sunrise_end = clock(3), clock(8)
+                r.evaluate()
+                self.assertEqual(r.morning_plan["priority"], "automatic")
                 self.assertEqual(r.morning_plan["status"], "deferred")
                 self.assertFalse(r.actuator.observed)
                 current.return_value += 300

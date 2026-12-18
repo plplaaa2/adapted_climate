@@ -3038,8 +3038,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         const day = {workday:"출근일", holiday:"휴일"}[plan.kind] || "";
         const detail = {unknown_day:"일정 확인 불가",solar_unavailable:"자연 상승 근거 부족",
           ready:"기준 시각",ended:"시간 종료",deferred:"예측 ON 보류",normal_start:"기존 예측 ON",
-          saving_off:"마지막 난방 단축"}[plan.status];
+          sunrise_fallback:"학습 근거 부족 · 일출 절약",saving_off:"마지막 난방 단축"}[plan.status];
         const schedule = detail ? [day, detail, plan.local_time,
+          plan.priority === "automatic" ? "자동 난방 절약 우선" : "",
           Number.isFinite(plan.minimum) ? `예상 최저 ${plan.minimum.toFixed(2)}°C` : ""].filter(Boolean).join(" · ") : "관찰 전용";
         departure.querySelector(".departure-status").textContent =
           (off ? "꺼짐" : schedule + " · " + (label[observation.status] || "대기")) + " · 00:00 꺼짐"
