@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from math import isfinite
 import time
 
 from .controller import Decision
@@ -20,6 +21,33 @@ class PredictiveOffControl:
     @staticmethod
     def _plan_seconds_left(deadline: float, now: float) -> float:
         return round(deadline - now, 2)
+
+    # Compare two completed ON intervals with measured means, excluding legacy seeds.
+    # Related: curve_tracker.py, curve_storage.py, runtime.py.
+    def _common_lag(self, cycle, temperature):
+        if (temperature >= self.controller.target or cycle.invalid_reason or cycle.off_at is not None
+                or self.temperature_last_reported is None or self._maximum_on_deadline is None):
+            return None
+        report = self.temperature_last_reported.timestamp()
+        wall = time.time()
+        buckets = cycle.heating_buckets
+        n = len(buckets)
+        if (n < 2 or not 0 <= round(wall - report, 3) < 300 or report <= cycle.started_at + (n - 1) * 300
+                or not 0 <= wall - (cycle.started_at + n * 300) <= 300
+                or any(i not in buckets for i in range(n))):
+            return None
+        means = {p["index"]: p["observed_mean"] for p in getattr(self.curve_store, "common_on_curve", ())
+                 if p["samples"] >= 3 and p["observed_mean"] is not None}
+        previous = sum(buckets[i] for i in range(n - 1))
+        current = previous + buckets[n - 1]
+        if n - 2 not in means or n - 1 not in means:
+            return None
+        gap = means[n - 1] - current
+        if (all(isfinite(v) for v in (gap, previous, means[n - 2]))
+                and min(means[n - 2] - previous, gap) >= .2 - 1e-8
+                and current <= previous and temperature <= cycle.baseline + current + 1e-6):
+            return report, n, round(gap, 3)
+        return None
 
     # Apply the common duration curve and independent corrections; related: peak_prediction.py, runtime.py.
     def _hybrid_peak(self, now: float, *, evidence=None) -> tuple[dict | None, int]:
@@ -142,7 +170,7 @@ class PredictiveOffControl:
         target = self._predictive_off_target()
         if cycle.invalid_reason not in (None, "AWAY_CYCLE"):
             return None
-        # Budget only the final peak deficit against the first reservation.
+        # Keep the hybrid budget separate from fresh common-curve reviews.
         # Related: storage.py, runtime.py, frontend/panel.js.
         evidence = {}
         forecast, comparable = self._hybrid_peak(now, evidence=evidence)
@@ -159,14 +187,28 @@ class PredictiveOffControl:
         if morning_target is not None:
             deficit = 0.0
         extra = 0.0
+        # Renew only at cutoff, once per new report and completed bucket. Never stack grants.
+        # Related: storage.py, runtime.py, frontend/panel.js.
+        lag = None
         if (plan and self._runtime_off_planned_at is not None
                 and self._runtime_off_started_at == self.actuator.changed_at
-                and -2 <= self._plan_seconds_left(self._runtime_off_planned_at, now) <= 300 and deficit
+                and -2 <= self._plan_seconds_left(self._runtime_off_planned_at, now) <= 300
                 and self._predictive_stop is None and self.actuator.pending is not False):
-            _, remaining = self._extension_budget(plan, deficit)
+            if (self._plan_seconds_left(self._runtime_off_planned_at, now) <= 0
+                    and morning_target is None and (forecast is None or deficit)):
+                lag = self._common_lag(cycle, temperature)
+            if lag and (lag[0] <= plan.get("common_report", 0) or lag[1] <= plan.get("common_bucket", 0)):
+                lag = None
+            remaining = self._extension_budget(plan, deficit)[1] if deficit else 0
+            if lag:
+                remaining = min(plan["planned_minutes"] * .2, 720 - plan["planned_minutes"],
+                                (self._maximum_on_deadline - self._runtime_off_planned_at) / 60)
             check = round(time.time() + (self._next_sensor_check or now) - now)
             if remaining > 1e-8 and plan.get("extension_check") != check:
                 extra = min(5.0, remaining)
+                if lag:
+                    plan.update(common_report=lag[0], common_bucket=lag[1], common_gap=lag[2],
+                                common_extension=plan.get("common_extension", 0) + extra)
                 plan.setdefault("original_planned_minutes", plan["planned_minutes"])
                 plan["extension_minutes"] = plan.get("extension_minutes", 0.0) + extra
                 plan["extension_check"] = check
@@ -274,6 +316,9 @@ class PredictiveOffControl:
                    "forecast_available": False}
         if plan:
             cap, remaining = self._extension_budget(plan, deficit)
+            if "common_extension" in plan:
+                control.update(common_extension=plan["common_extension"], common_gap=plan["common_gap"])
+                cap = plan["extension_minutes"] + remaining
             control.update(extension_limit=cap, extension_remaining=remaining,
                            original_planned_minutes=plan.get("original_planned_minutes", plan["planned_minutes"]),
                            extension_minutes=plan.get("extension_minutes", 0.0))

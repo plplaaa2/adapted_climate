@@ -2,7 +2,7 @@
 export default {
   "공통 난방 곡선": "Common heating curve",
   "장기 곡선 참고값은 초기값 하나로 평균에 반영하며 ON 관측 횟수에는 포함하지 않습니다.": "The long-term reference contributes one initial value to the average and is not counted as an ON observation.",
-  "난방 예측이나 정지 제어에는 사용하지 않습니다.": "Not used for heating forecasts or shutdown control.",
+  "실측 평균보다 난방 반응이 늦으면 예약 종료 시 연장을 검토합니다.": "At the scheduled cutoff, a slower response than the measured average can trigger an extension.",
   "공통 난방 곡선의 관측 자료가 없습니다.": "No common heating curve observations are available.",
   "가동 시간": "Heating time",
   "공통 변화량": "Common change",

@@ -49,7 +49,7 @@ def _valid_off_control(value) -> bool:
     optional = {"runtime_shutdown_limits", "reserved_runtime_shutdown_limits"}
     # Optional for older stop records. Related: predictive_off_control.py.
     extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining",
-                 "peak_deficit", "early_minimum_minutes"}
+                 "peak_deficit", "early_minimum_minutes", "common_gap", "common_extension"}
     return (isinstance(value, dict)
             and required <= set(value) <= required | optional | extension
             and all(type(value[key]) in (int, float) and isfinite(value[key]) and value[key] >= 0
@@ -211,7 +211,10 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     allowed = {"model", "planned_minutes", "planned_off_at", "off_learning_source",
                "outdoor_temperature", "runtime_shutdown_limits", "original_planned_minutes",
                "extension_minutes", "extension_check"}
-    if not set(data).issubset(allowed):
+    # Validate renewed ON-curve grants separately from the original hybrid cap.
+    # Related: predictive_off_control.py, runtime.py.
+    common = {"common_report", "common_bucket", "common_gap", "common_extension"}
+    if not set(data).issubset(allowed | common):
         return None
     if data.get("model") != "runtime":
         return None
@@ -230,13 +233,23 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
                                          or not isfinite(outdoor) or not -80 <= outdoor <= 80))
             or (limits is not None and not _valid_runtime_limits(limits))):
         return None
+    renewed = 0
+    if common & data.keys():
+        if (not common <= data.keys() or not _valid_wall_time(data["common_report"])
+                or type(data["common_bucket"]) is not int or not 2 <= data["common_bucket"] <= minutes / 5
+                or any(type(data[k]) not in (int, float) or not isfinite(data[k])
+                       for k in ("common_gap", "common_extension"))
+                or data["common_gap"] < .2 or type(extension) not in (int, float)
+                or not 0 < data["common_extension"] <= min(extension, (data["common_bucket"] - 1) * 5)):
+            return None
+        renewed = data["common_extension"]
     if original is not None or extension is not None or check is not None:
         count = (limits or {}).get("accepted_cycles") or 0
         # Accept prior plans and the maximum deficit allowance; related: predictive_off_control.py.
         cap = .2 if count < 10 else .15
         if (type(original) not in (int, float) or not isfinite(original) or not 0 < original <= minutes
                 or type(extension) not in (int, float) or not isfinite(extension) or extension < 0
-                or extension > original * cap + 1e-6 or abs(original + extension - minutes) > 1e-6
+                or extension - renewed > original * cap + 1e-6 or abs(original + extension - minutes) > 1e-6
                 or (check is not None and not _valid_wall_time(check))):
             return None
     restored = {
@@ -251,6 +264,8 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     if original is not None:
         restored.update(original_planned_minutes=float(original), extension_minutes=float(extension),
                         extension_check=check)
+        if renewed:
+            restored.update({k: data[k] for k in common})
     return restored
 
 

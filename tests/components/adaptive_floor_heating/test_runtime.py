@@ -2664,6 +2664,93 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await switch.async_turn_off()
         self.assertFalse(switch.is_on)
 
+    # Exercise renewed cutoff grants with a simulated sensor. Related: predictive_off_control.py, storage.py.
+    async def test_common_lag_renews_only_with_fresh_measurements(self):
+        import time
+        from datetime import datetime, timezone
+        from custom_components.adaptive_floor_heating.controller import Decision
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+        from custom_components.adaptive_floor_heating.storage import _decode_runtime_off_plan
+
+        await self.runtime.async_start()
+        now, wall = self.hass.loop.time(), time.time()
+        self.runtime.controller.target = 23
+        self.runtime.controller.temperature = 22
+        self.runtime.controller.settings = Settings(minimum_on_time=0, minimum_off_time=0)
+        self.runtime.actuator.observed = True
+        self.runtime.actuator.changed_at = now - 33 * 60
+        model = CurveStandards()
+        model.load_runtime_samples([(25, .7), (28, 1.2), (33, 1.6)])
+        self.runtime.curve_store = SimpleNamespace(model=model)
+        self.runtime.curve_tracker.cycle = CurveCycle(
+            "active", wall - 1980, "THRESHOLD_START", "BALANCED", "WARM_HEATING",
+            22.6, 22, wall, wall + 300,
+        )
+        self.runtime._runtime_off_started_at = self.runtime.actuator.changed_at
+        self.runtime._runtime_off_planned_at = now
+        self.runtime._next_sensor_check = now + 300
+        self.runtime.runtime_off_plan = {
+            "model": "runtime", "planned_minutes": 33, "planned_off_at": wall,
+            "off_learning_source": "global", "outdoor_temperature": None,
+            "runtime_shutdown_limits": {"mode": "regular", "source": "regular",
+                "prediction_source": "regular_runtime", "binding_minimum": "configured_minimum",
+                "planned_by": "model", "accepted_cycles": 10, "correction_reduction": .05},
+        }
+        r = self.runtime
+        cycle = r.curve_tracker.cycle
+        cycle.heating_buckets = dict.fromkeys(range(6), -.1)
+        r.curve_store.common_on_curve = [
+            {"index": i, "samples": 3, "observed_mean": 0} for i in range(9)]
+        r._maximum_on_deadline = now + 660
+        r.temperature_last_reported = datetime.fromtimestamp(wall, timezone.utc)
+        r.curve_store.common_on_curve[5]["samples"] = 2
+        self.assertIsNone(r._common_lag(cycle, 22))
+        r.curve_store.common_on_curve[5]["samples"] = 3
+        self.assertIsNone(r._common_lag(cycle, 23))
+        self.assertIsNone(r._common_lag(cycle, 22.1))
+        with patch.object(r, "_hybrid_peak", return_value=(None, 4)):
+            for step, expected in enumerate((5, 10, 11)):
+                offset = step * 300
+                with patch.object(time, "time", return_value=wall + offset):
+                    if step:
+                        cycle.heating_buckets[5 + step] = 0
+                        self.assertIsNone(r._common_lag(cycle, 22))
+                    r.temperature_last_reported = datetime.fromtimestamp(wall + offset, timezone.utc)
+                    r._next_sensor_check = now + offset + 300
+                    for _ in range(2):
+                        r._apply_curve_prediction(Decision(True, "HEATING"), now + offset)
+                    plan = r.runtime_off_plan
+                    self.assertEqual(plan["common_extension"], expected)
+                    self.assertEqual(plan["planned_minutes"], 33 + expected)
+                    self.assertEqual(_decode_runtime_off_plan(plan)["original_planned_minutes"], 33)
+                    self.assertIsNone(_decode_runtime_off_plan(dict(plan, common_gap=-1)))
+
+        # A 21-minute plan grants 4.2 minutes first, then 5 at the next observed cutoff.
+        # Related: predictive_off_control.py, curve_tracker.py.
+        r.actuator.changed_at = r._runtime_off_started_at = now - 1260
+        r._runtime_off_planned_at = now
+        short_plan = {"model": "runtime", "planned_minutes": 21, "planned_off_at": wall,
+                      "off_learning_source": "global", "outdoor_temperature": None}
+        r.runtime_off_plan = short_plan.copy()
+        cycle.started_at = wall - 1260
+        cycle.heating_buckets = dict.fromkeys(range(4), -.15)
+        r.temperature_last_reported = datetime.fromtimestamp(wall, timezone.utc)
+        r._next_sensor_check = now + 300
+        with patch.object(r, "_hybrid_peak", return_value=({"predicted_peak": 24}, 4)):
+            r._apply_curve_prediction(Decision(True, "HEATING"), now)
+            self.assertNotIn("common_extension", r.runtime_off_plan or {})
+        r._runtime_off_planned_at = now
+        r.runtime_off_plan = short_plan.copy()
+        with patch.object(r, "_hybrid_peak", return_value=(None, 4)):
+            r._apply_curve_prediction(Decision(True, "HEATING"), now)
+            self.assertAlmostEqual(r.runtime_off_plan["common_extension"], 4.2)
+            with patch.object(time, "time", return_value=wall + 252):
+                cycle.heating_buckets[4] = 0
+                r.temperature_last_reported = datetime.fromtimestamp(wall + 252, timezone.utc)
+                r._next_sensor_check += 300
+                r._apply_curve_prediction(Decision(True, "HEATING"), now + 252)
+                self.assertAlmostEqual(r.runtime_off_plan["common_extension"], 9.2)
+
     # Verify bounded hybrid extensions and duplicate sensor checks; related: predictive_off_control.py, storage.py.
     async def test_hybrid_extension_is_bounded_and_survives_curve_end(self):
         import time

@@ -32,6 +32,10 @@ function afhOffControlText(control, english) {
     const budget = [control.extension_minutes, control.extension_limit, control.extension_remaining].map(n => n.toFixed(2));
     parts.push(english ? `Accepted cycles ${countText} · extension ${budget[0]} / ${budget[1]} min · remaining ${budget[2]} min`
       : `누적 학습 ${countText}회 · 연장 ${budget[0]} / 한도 ${budget[1]}분 · 잔여 ${budget[2]}분`);
+    // Explain measured lag separately from peak deficits. Related: predictive_off_control.py, storage.py.
+    if (Number.isFinite(control.common_gap)) parts.push(english
+      ? `Common curve lag ${control.common_gap.toFixed(2)}°C · extended ${control.common_extension.toFixed(2)} min`
+      : `공통곡선 대비 ${control.common_gap.toFixed(2)}°C 부족 · 누적 ${control.common_extension.toFixed(2)}분 연장`);
     if (Number.isFinite(control.peak_deficit)) parts.push((english ? "Peak deficit " : "예상 미달 ") + control.peak_deficit.toFixed(2) + "°C");
     if (control.extension_minutes > 0) parts.push((english ? "Final plan " : "연장 후 예약 ") + control.planned_minutes.toFixed(2) + (english ? " min" : "분"));
   }
@@ -653,7 +657,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     });
     learningRoot.querySelector(".analysis-workspace").before(curveBox);
     // Present the ON-only aggregate without changing prediction or control; related: curve_api.py.
-    curveBox.insertAdjacentHTML("afterend", '<article class="box common-on"><details><summary><h2>공통 난방 곡선</h2></summary><p>장기 곡선 참고값은 초기값 하나로 평균에 반영하며 ON 관측 횟수에는 포함하지 않습니다.</p><p>난방 예측이나 정지 제어에는 사용하지 않습니다.</p><div class="common-on-content"></div></details></article>');
+    curveBox.insertAdjacentHTML("afterend", '<article class="box common-on"><details><summary><h2>공통 난방 곡선</h2></summary><p>장기 곡선 참고값은 초기값 하나로 평균에 반영하며 ON 관측 횟수에는 포함하지 않습니다.</p><p>실측 평균보다 난방 반응이 늦으면 예약 종료 시 연장을 검토합니다.</p><div class="common-on-content"></div></details></article>');
     // Keep the regular actions together and expose retries only on query failures.
     // Related: refreshVisibleLearning, loadCycles and test_learning_frontend.cjs.
     const actions = learningRoot.querySelector(".analysis-intro>div:last-child");
@@ -1057,6 +1061,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const runtimeRows = current ? [
       ["현재까지 가동시간", numeric(current.elapsed_heating_minutes) ? `${current.elapsed_heating_minutes.toFixed(0)}분` : "정보 없음"],
       // Distinguish the fixed original reservation from hybrid extensions; related: predictive_off_control.py, storage.py.
+      ...(numeric(activeReservation?.common_gap) ? [[english ? "Common curve lag" : "공통곡선 대비 부족", `${activeReservation.common_gap.toFixed(2)}°C`]] : []),
       ...(numeric(activeReservation?.extension_minutes) ? [[english ? "Forecast shortfall extension" : "예측 미달 연장", english
         ? `${activeReservation.extension_minutes.toFixed(2)} min · initial plan ${activeReservation.original_planned_minutes.toFixed(1)} min`
         : `${activeReservation.extension_minutes.toFixed(2)}분 · 최초 예약 ${activeReservation.original_planned_minutes.toFixed(1)}분`]] : []),
