@@ -9,7 +9,7 @@ import time
 from .controller import Decision
 from .departure_cooling import last_run
 from .curve_learning import MIN_RUNTIME_SAMPLES, CurveCycle, CurveStandards
-from .peak_prediction import forecast, heating_outdoor_bucket
+from .peak_prediction import forecast_with_sunrise, heating_outdoor_bucket
 
 _LOGGER = logging.getLogger(f"{__package__}.runtime")
 
@@ -57,8 +57,11 @@ class PredictiveOffControl:
             return None, 0
         wall_now = time.time()
         try:
-            result = forecast(
-                self.curve_store.model.peak_samples, temperature=self.controller.temperature,
+            # Prefer regular observations before consulting sunrise peaks. Related: curve_storage.py.
+            sunrise = getattr(self.curve_store, "sunrise_runtime_model", None)
+            result = forecast_with_sunrise(
+                self.curve_store.model.peak_samples, getattr(sunrise, "peak_samples", ()),
+                temperature=self.controller.temperature,
                 start=cycle.baseline,
                 minutes=max(0, (wall_now - cycle.started_at) / 60),
                 outdoor=self._optional_temperature(self.outdoor_sensor, now), now=wall_now,

@@ -449,13 +449,20 @@ class CurveStore:
         rows = conn.execute("""SELECT heating_duration_minutes, peak_temperature-start_temperature,
                    heating_lag_minutes, outdoor_mean, CAST(strftime('%s',ended_at) AS REAL), outcome_weight,
                    CASE WHEN target_peak_temperature IS NOT NULL AND peak_temperature IS NOT NULL
-                        THEN max(0.1, 1.0-abs(target_peak_temperature-peak_temperature)) END
+                        THEN max(0.1, 1.0-abs(target_peak_temperature-peak_temperature)) END,
+                   start_temperature, off_temperature, peak_temperature, outdoor_end
             FROM cycles WHERE accepted=1 AND preset!='away' AND control_learning_hold IS NULL
             AND heating_duration_minutes>0 AND """
             + _SUNRISE_RUNTIME_FILTER + " ORDER BY ended_at,rowid").fetchall()
         state = self._runtime_average_state(conn, sunrise=True)
         model = CurveStandards(self.max_peak_wait_minutes)
-        model.load_runtime_samples(rows)
+        # Keep qualified sunrise peaks separate for short-duration fallback only.
+        # Related: peak_prediction.py, predictive_off_control.py, curve_learning.py.
+        model.load_runtime_samples([row[:7] for row in rows])
+        for row in rows[-200:]:
+            item = peak_sample(row[7], row[8], row[9], row[0], row[10], row[4], row[5])
+            if item is not None:
+                model.peak_samples.append(item)
         model.runtime_average_samples = state["samples"]
         model.runtime_accepted_cycles = state["accepted_cycles"]
         return model

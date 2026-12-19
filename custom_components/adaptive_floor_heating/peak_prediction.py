@@ -175,9 +175,35 @@ def outdoor_neighborhood(rows, outdoor, weather, comparable=lambda row: True, id
 
 
 # Predict from measured duration and supported outdoor neighborhoods; related: curve_learning.py.
+# Retry unsupported short runs with independently screened sunrise observations.
+# Related: curve_storage.py, predictive_off_control.py, test_peak_prediction.py.
+def forecast_with_sunrise(rows, sunrise_rows, *, evidence=None, **inputs):
+    support = {} if evidence is None else evidence
+    result = forecast(rows, evidence=support, **inputs)
+    if result is not None or not sunrise_rows or support.get("reason") not in (
+            "NO_DURATION_BRACKET", "NO_NEARBY_CYCLES", "TOO_FEW_CYCLES"):
+        return result
+    now = inputs["now"]
+    regular = [r for r in rows if r["completed"] < now][-60:]
+    if not regular:
+        return None
+    floor_minutes = min(r["minutes"] for r in regular)
+    if inputs["minutes"] >= floor_minutes:
+        return None
+    short = [r for r in sunrise_rows if r["completed"] < now and r["minutes"] < floor_minutes]
+    if not short:
+        return None
+    combined = sorted(regular + short, key=lambda r: r["completed"])
+    retry = {}
+    result = forecast(combined, evidence=retry, **inputs)
+    if result is not None:
+        support.update(retry)
+    return result
+
+
 def forecast(rows, *, start, temperature, minutes, outdoor, now,
              calibration: ForecastCalibration | None = None, evidence=None):
-    """One final Peak for control and OFF comparison; train only on earlier completed normal cycles."""
+    """Estimate a final peak from prior completed observations without extrapolation."""
     # Distinguish missing samples from unavailable interpolation; related: predictive_off_control.py.
     if evidence is None:
         evidence = {}

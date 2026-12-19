@@ -130,11 +130,15 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.model.runtime_average_samples, [])
         model = self.store.sunrise_runtime_model
         self.assertEqual(len(model.runtime_samples), 1)
+        # Daylight peaks must never enter the fallback. Related: curve_storage.py.
+        self.assertEqual([r["minutes"] for r in model.peak_samples], [20])
+        self.assertEqual(self.store.model.peak_samples, [])
         self.assertEqual(model.runtime_average_samples, [20])
         self.assertEqual(model.runtime_accepted_cycles, 1)
         await self.store.reset()
         await self.store.open()
         self.assertEqual(self.store.sunrise_runtime_model.runtime_samples, [])
+        self.assertEqual(self.store.sunrise_runtime_model.peak_samples, [])
         self.assertEqual(self.store.sunrise_runtime_model.runtime_average_samples, [])
 
     # The window contains ten admitted records, not ten attempts; related: curve_storage.py.

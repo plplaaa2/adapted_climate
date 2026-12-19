@@ -20,6 +20,26 @@ def predict(rows=None, **changes):
 
 
 class HybridPeakTests(unittest.TestCase):
+    # Preserve ordinary control and reject future or unbracketed peaks. Related: peak_prediction.py.
+    def test_short_sunrise_fallback(self):
+        rows = [sample(22.7, 22.2, 22.8, m, 1, i + 10) for i, m in enumerate((30.42, 35, 40))]
+        short = [sample(22.6, 22.6, 22.8, 25, 6, 20), sample(22.7, 22.6, 23.3, 30, 8, 21)]
+        args = dict(start=22.7, temperature=22.2, outdoor=1, now=100, minutes=26.13)
+        evidence = {}
+        run = peak_prediction.forecast_with_sunrise
+        self.assertIsNone(run(rows, [], evidence=evidence, **args))
+        self.assertEqual(evidence["reason"], "NO_DURATION_BRACKET")
+        self.assertIsNone(run(rows, [dict(short[0], completed=101), short[1]], **args))
+        result = run(rows, short, evidence=evidence, **args)
+        self.assertIsNone(evidence["reason"])
+        self.assertEqual(result, forecast(rows + short, **args))
+        self.assertLess(result["predicted_peak"], 23)
+        self.assertIsNone(run(rows, short, **dict(args, minutes=24)))
+        self.assertIsNone(run(rows, short, **dict(args, minutes=41)))
+        self.assertIsNone(run([], short, **args))
+        args["minutes"] = 33
+        self.assertEqual(run(rows, short, **args), forecast(rows, **args))
+
     # Check radius thresholds, missing readings and common fallback; related: peak_prediction.py.
     def test_weather_neighborhood_thresholds_and_fallback(self):
         select = peak_prediction.outdoor_neighborhood
