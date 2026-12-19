@@ -36,36 +36,24 @@ class PeakTrackerTests(unittest.TestCase):
         self.assertEqual(tracker.peak_temperature, 23.8999996185303)
 
     # Validate genuine consecutive falling reports, not timers or repeated cached values; related: curve_learning.py.
-    def test_jitter_and_repeated_low_values_wait_for_additional_drop(self):
-        tracker = PeakTracker(0, 0, 26.6, 26.0, True)
-        for at, temperature in ((1,26.55),(2,26.5),(3,26.5),(4,26.5)):
-            self.assertFalse(tracker.report(temperature, at))
-        self.assertTrue(tracker.report(26.4, 5))
-        self.assertEqual(tracker.peak_temperature, 26.6)
-        self.assertEqual(tracker.peak_at, 0)
-        self.assertAlmostEqual(tracker.confirmation_extra_drop, .1)
-
-    def test_duplicate_and_out_of_order_reports_cannot_confirm(self):
-        tracker = PeakTracker(0, 0, 26.6, 26.0, True)
-        self.assertFalse(tracker.report(26.3, 10))
-        self.assertFalse(tracker.report(26.2, 10))
-        self.assertFalse(tracker.report(26.2, 9))
-        self.assertTrue(tracker.report(26.2, 11))
-
-    def test_rebound_above_threshold_and_new_peak_reset_confirmation(self):
-        tracker = PeakTracker(0, 0, 26.6, 26.0, True)
-        for at, temperature in ((1,26.4),(2,26.55),(3,26.4),(4,26.7),(5,26.5)):
-            self.assertFalse(tracker.report(temperature, at))
-        self.assertTrue(tracker.report(26.4, 6))
-        self.assertEqual(tracker.peak_at, 4)
-        self.assertEqual(tracker.peak_temperature, 26.7)
-
-    def test_two_small_falls_do_not_accumulate_into_next_report_threshold(self):
-        tracker = PeakTracker(0, 0, 26.6, 26.0, True)
-        self.assertFalse(tracker.report(26.3, 1))
-        self.assertFalse(tracker.report(26.25, 2))
-        self.assertFalse(tracker.report(26.2, 3))
-        self.assertTrue(tracker.report(26.1, 4))
+    def test_peak_confirmation_report_sequences(self):
+        cases = {
+            "jitter_and_repeated_lows": ([(1, 26.55), (2, 26.5), (3, 26.5), (4, 26.5), (5, 26.4)], 0, 26.6),
+            "duplicate_and_out_of_order": ([(10, 26.3), (10, 26.2), (9, 26.2), (11, 26.2)], 0, 26.6),
+            "rebound_and_new_peak": ([(1, 26.4), (2, 26.55), (3, 26.4), (4, 26.7), (5, 26.5), (6, 26.4)], 4, 26.7),
+            "small_falls_do_not_accumulate": ([(1, 26.3), (2, 26.25), (3, 26.2), (4, 26.1)], 0, 26.6),
+        }
+        for name, (reports, peak_at, peak_temperature) in cases.items():
+            with self.subTest(sequence=name):
+                tracker = PeakTracker(0, 0, 26.6, 26.0, True)
+                for at, temperature in reports[:-1]:
+                    self.assertFalse(tracker.report(temperature, at), (at, temperature))
+                at, temperature = reports[-1]
+                self.assertTrue(tracker.report(temperature, at))
+                self.assertEqual(tracker.peak_at, peak_at)
+                self.assertEqual(tracker.peak_temperature, peak_temperature)
+                if name == "jitter_and_repeated_lows":
+                    self.assertAlmostEqual(tracker.confirmation_extra_drop, .1)
 
     def test_invalid_report_and_unobserved_response_cannot_confirm(self):
         tracker = PeakTracker(0, 0, 26.6, 26.6, False)

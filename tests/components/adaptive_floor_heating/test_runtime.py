@@ -382,6 +382,18 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         cls.module_patch.stop()
 
     async def asyncSetUp(self):
+        self._init_fixture()
+
+    # Give each parameter set fresh HA state, listeners and timers. Related: runtime.py, actuator.py.
+    async def _run_cases(self, check, cases):
+        for index, (name, options) in enumerate(cases.items()):
+            if index:
+                await self._close_fixture()
+                self._init_fixture()
+            with self.subTest(case=name, **options):
+                await check(**options)
+
+    def _init_fixture(self):
         self.states, self.calls, self.entities, self.sensor_entities, self.buttons = {}, [], [], [], []
         self.binary_sensor_entities = []
         self.report_time = datetime(2026, 1, 1, tzinfo=UTC)
@@ -861,11 +873,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(decide.call_args.kwargs["heating_stop_target"])
 
     # Drive confirmed OFF through the real actuator callback after the window closes; related: runtime.py.
-    async def test_sunrise_off_confirmation_preserves_goal_and_excludes_feedback(self):
-        await self._check_sunrise_off_confirmation(0, excluded=True)
-
-    async def test_sunrise_off_keeps_feedback_for_cycle_started_before_window(self):
-        await self._check_sunrise_off_confirmation(30, excluded=False)
+    async def test_sunrise_off_confirmation_by_start_time(self):
+        await self._run_cases(self._check_sunrise_off_confirmation, {
+            "inside_window": dict(start_minute=0, excluded=True),
+            "before_window": dict(start_minute=30, excluded=False),
+        })
 
     # Exercise both ON times with the same saving OFF decision; related: runtime.py, curve_learning.py.
     async def _check_sunrise_off_confirmation(self, start_minute, *, excluded):
@@ -1129,6 +1141,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         return True
 
     async def asyncTearDown(self):
+        await self._close_fixture()
+
+    # Stop the active fixture between cases and at teardown. Related: runtime.py.
+    async def _close_fixture(self):
         self.confirm_commands = True
         runtimes = {self.runtime}
         if self.entry.runtime_data:
@@ -3066,21 +3082,15 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         finally:
             r.curve_store = None
 
-    async def test_morning_integration_observation_only(self):
-        await self._run_morning_scenario("on", planned=False)
-
-    async def test_morning_integration_workday(self):
-        await self._run_morning_scenario("on")
-
-    async def test_morning_integration_holiday(self):
-        await self._run_morning_scenario("off")
-
-    # A learned holiday deadline also takes precedence. Related: runtime.py.
-    async def test_morning_holiday_sunrise_overlap(self):
-        await self._run_morning_scenario("off", overlap=True)
-
-    async def test_morning_integration_cloudy_holiday(self):
-        await self._run_morning_scenario("off", "cloudy")
+    # Cover scheduling and sunrise overlap with isolated room state. Related: runtime.py.
+    async def test_morning_integration_scenarios(self):
+        await self._run_cases(self._run_morning_scenario, {
+            "observation_only": dict(day="on", planned=False),
+            "workday": dict(day="on"),
+            "holiday": dict(day="off"),
+            "holiday_sunrise_overlap": dict(day="off", overlap=True),
+            "cloudy_holiday": dict(day="off", weather="cloudy"),
+        })
 
     async def test_morning_off_reduces_final_run_only_with_matching_history(self):
         import time
@@ -3435,14 +3445,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                          "PREDICTIVE_WARM_HEATING" if predictive else "WARM_HEATING")
         self.runtime.curve_store = None
 
-    async def test_home_preset_below_start_threshold_uses_normal_heating(self):
-        await self._check_home_start_classification(22.4, False)
-
-    async def test_home_preset_at_start_threshold_uses_normal_heating(self):
-        await self._check_home_start_classification(22.5, False)
-
-    async def test_home_preset_above_start_threshold_can_use_predictive_on(self):
-        await self._check_home_start_classification(22.6, True)
+    # Distinguish thermostat starts from predictive starts. Related: runtime.py, controller.py.
+    async def test_home_preset_start_threshold(self):
+        await self._run_cases(self._check_home_start_classification, {
+            "below": dict(temperature=22.4, predictive=False),
+            "at_threshold": dict(temperature=22.5, predictive=False),
+            "above": dict(temperature=22.6, predictive=True),
+        })
 
     # Full below-target coverage wins over the old peak path. Related: start_learning.py.
     # Verify actual actuator dispatch and fallback. Related: runtime.py, departure_cooling.py.
