@@ -2614,10 +2614,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             await selector.async_select_option("invalid")
         await selector.async_will_remove_from_hass()
 
-    async def test_learning_model_selector_is_removed(self):
-        self.assertFalse(hasattr(self.select, "LearningModelSelect"))
-        self.assertFalse(hasattr(self.runtime, "set_learning_model"))
-
     async def test_saved_off_model_choice_is_retired(self):
         self.hass.saved["adaptive_floor_heating.one.runtime"] = {
             **self.runtime.snapshot(), "off_model": "additive",

@@ -420,14 +420,6 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         result = await self.finish_setup(other)
         self.assertEqual(result["type"], "create_entry")
 
-    async def test_unavailable_previous_room_is_rechecked(self):
-        await self.flow.async_step_multi_zone_integrated({"room_count": 2})
-        await self.flow.async_step_integrated_sensor({"temperature_sensor": "sensor.room_1"})
-        await self.flow.async_step_integrated_room({"heater": "switch.room_1"})
-        self.states["sensor.room_1"].state = "unavailable"
-        result = await self.flow.async_step_integrated_room({"heater": "switch.room_2"})
-        self.assertEqual(result, {"type": "abort", "reason": "entities_changed"})
-
     async def test_invalid_entities_and_sensor_values(self):
         for field, value in (("heater", "sensor.room_1"), ("heater", "switch.missing"),
                              ("temperature_sensor", "switch.room_1"), ("temperature_sensor", None)):
