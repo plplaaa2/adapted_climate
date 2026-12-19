@@ -3271,6 +3271,28 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                              "predictions": {"curve": 23.5}})
         self.runtime.curve_store = None
 
+    # Capture only the matching OFF snapshot before the next run. Related: curve_storage.py.
+    async def test_unconfirmed_off_history_snapshot(self):
+        from custom_components.adaptive_floor_heating.curve_learning import CurveResult
+        result = CurveResult("history", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+                             "NEXT_ON_BEFORE_PEAK", "COMFORT", 100, 700, None, 1500,
+                             {0: 0, 1: -.2}, None, "INCOMPLETE_PEAK")
+        save = AsyncMock()
+        self.runtime.curve_store = SimpleNamespace(save=save)
+        for off in (700, 100):
+            self.runtime.last_off_prediction = {"off_at": off, "predictions": {"curve": 23.05}}
+            with patch.object(self.runtime.curve_tracker, "take_results", return_value=[result]):
+                self.runtime._queue_curve_results()
+            self.runtime.last_off_prediction["predictions"]["curve"] = 99
+            await asyncio.gather(*list(self.runtime._curve_tasks))
+            if off == 700:
+                save.assert_awaited_once_with(result, {"off_at": off, "off_snapshot": {
+                    "off_at": off, "predictions": {"curve": 23.05}}})
+            else:
+                save.assert_awaited_once_with(result)
+            save.reset_mock()
+        self.runtime.curve_store = None
+
     async def test_curve_storage_error_uses_existing_auto_estimator(self):
         """An SQLite error does not change heater safety or availability."""
         from custom_components.adaptive_floor_heating.curve_learning import CurveResult, CurveStandards

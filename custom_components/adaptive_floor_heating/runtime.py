@@ -2058,6 +2058,15 @@ class HeatingRuntime(PredictiveOffControl):
             return
         comparisons = {}
         for result in results:
+            # Freeze OFF evidence before a restart replaces it, even without a confirmed peak.
+            # Related: curve_storage.py, frontend/panel.js.
+            saved_off = self.last_off_prediction or {}
+            if (result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING")
+                    and result.off_at is not None and isinstance(saved_off.get("off_at"), (int, float))
+                    and abs(saved_off["off_at"] - result.off_at) <= 30):
+                comparisons[result.cycle_id, result.curve_type] = {
+                    "off_at": saved_off["off_at"], "off_snapshot": deepcopy(saved_off),
+                }
             if (result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING") and result.off_at is not None
                     and result.peak_at is not None and result.peak_temperature is not None
                     and all(check["passed"] for check in result.heating_learning_checks)

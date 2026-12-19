@@ -43,6 +43,29 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await dashboard("peak").textContent(),"23.2 °C");
   assert.equal(await dashboard("difference").textContent(),"-0.30 °C");
   assert.equal(await dashboard("residual").textContent(),"0.45 °C");
+  // Rejected runs stay visible without replacing measured accuracy. Related: panel.js, curve_storage.py.
+  await page.evaluate(()=>{
+    window.panel.predictionHistory.cycles.push({
+      accepted:false, quality_reason:"INCOMPLETE_PEAK", end_reason:"NEXT_ON_BEFORE_PEAK",
+      started_at:"2026-12-19T07:53:48Z",off_at:"2026-12-19T08:19:56Z",
+      heating_duration_minutes:26.13,start_temperature:22.7,off_temperature:22.2,
+      analysis:{off_snapshot:{predictions:{curve:23.05}}}
+    });
+    window.panel.drawPredictionHistory();
+  });
+  assert.equal(await dashboard("duration").textContent(),"26.1분");
+  assert.equal(await dashboard("peak").textContent(),"미확정");
+  assert.match(await dashboard("change").textContent(),/22.7 °C → 22.2 °C \(-0.5 °C\)/);
+  assert.match(await dashboard("result").textContent(),/제외 · 최고점 확인 전 재난방/);
+  assert.match(await panel.locator(".prediction-history-rows summary").first().textContent(),/예상 23.1 °C → 실제 미확정.*최고점 확인 전 재난방/);
+  assert.match(await panel.locator('[data-cycle-chart="duration"]').textContent(),/26\.1/);
+  await page.evaluate(()=>{
+    window.panel.predictionHistory.cycles.at(-1).analysis={sunrise_peak_excess:{predicted_peak:23.049044}};
+    window.panel.drawPredictionHistory();
+  });
+  assert.equal(await dashboard("forecast").textContent(),"23.0 °C");
+  assert.equal(await dashboard("peak").textContent(),"미확정");
+  await page.evaluate(()=>{window.panel.predictionHistory.cycles.pop();window.panel.drawPredictionHistory();});
   await panel.getByRole("tab",{name:"예측 분석",exact:true}).click();
   // Count prediction rounds separately from the dashboard's 20-cycle learning query; related: loadPredictionHistory.
   assert.equal(await page.evaluate(()=>window.historyQueries.filter(query=>query.accepted!==true).length),1);

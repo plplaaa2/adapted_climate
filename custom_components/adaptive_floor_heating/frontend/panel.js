@@ -438,7 +438,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         <section id="dashboard" role="tabpanel" aria-labelledby="tab-dashboard">
           <div class="overview">
             <article class="box"><h2>운전 제어</h2></article>
-            <article class="box"><h2>학습 상태</h2><section class="status-section"><dl><dt>현재 진행 단계</dt><dd data-value="learning">—</dd><dt>정상 학습 누적</dt><dd data-learning-summary="accepted">—</dd><dt>제외 난방 기록</dt><dd data-learning-summary="excluded">—</dd><dt>이전 학습 결과</dt><dd data-learning-summary="result">—</dd><dt>학습한 외기 범위</dt><dd data-learning-summary="outdoor-range">—</dd><dt>예상 최고점 검증</dt><dd data-learning-summary="validation">—</dd><dt>누적 예측 정확도</dt><dd data-dashboard-history="accuracy">—</dd></dl></section><section class="status-section"><h3>직전 난방 기록</h3><dl><dt>가동시간</dt><dd data-dashboard-history="duration">—</dd><dt>실측 최고 온도</dt><dd data-dashboard-history="peak">—</dd><dt>최고 온도 차이 (실측 − 예상)</dt><dd data-dashboard-history="difference">—</dd><dt>잔열 상승량</dt><dd data-dashboard-history="residual">—</dd></dl></section></article>
+            <article class="box"><h2>학습 상태</h2><section class="status-section"><dl><dt>현재 진행 단계</dt><dd data-value="learning">—</dd><dt>정상 학습 누적</dt><dd data-learning-summary="accepted">—</dd><dt>제외 난방 기록</dt><dd data-learning-summary="excluded">—</dd><dt>이전 학습 결과</dt><dd data-learning-summary="result">—</dd><dt>학습한 외기 범위</dt><dd data-learning-summary="outdoor-range">—</dd><dt>예상 최고점 검증</dt><dd data-learning-summary="validation">—</dd><dt>누적 예측 정확도</dt><dd data-dashboard-history="accuracy">—</dd></dl></section><section class="status-section"><h3>직전 난방 기록</h3><dl><dt>난방 구간</dt><dd data-dashboard-history="period">—</dd><dt>학습 반영</dt><dd data-dashboard-history="result">—</dd><dt>시작 → 정지</dt><dd data-dashboard-history="change">—</dd><dt>당시 예상 최고 온도</dt><dd data-dashboard-history="forecast">—</dd><dt>가동시간</dt><dd data-dashboard-history="duration">—</dd><dt>실측 최고 온도</dt><dd data-dashboard-history="peak">—</dd><dt>최고 온도 차이 (실측 − 예상)</dt><dd data-dashboard-history="difference">—</dd><dt>잔열 상승량</dt><dd data-dashboard-history="residual">—</dd></dl></section></article>
           </div>
           <div class="dashboard-charts">
             <article class="box graph"><h2>온도와 난방 운전</h2><div class="empty"><p>온도 이력이 연결되면 그래프가 표시됩니다.</p></div></article>
@@ -1178,7 +1178,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const state = this.selectedState();
     const key = this.isConnected && this.registryStatus==="ready" && entry && state
       && !["unknown","unavailable"].includes(state.state) && this._hass?.connection?.connected!==false
-      ? JSON.stringify([entry.entity_id,this.generation]) : null;
+      ? JSON.stringify([entry.entity_id,this.generation,state.attributes?.learning_summary?.excluded_heating_records,
+          state.attributes?.learning_summary?.normal_heating_cycles]) : null;
     if(key!==this.predictionHistoryKey){
       this.predictionHistoryKey=key;
       this.predictionHistoryRequest++;
@@ -1227,7 +1228,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
 
   // Plot paired errors with shared dates and scale from saved OFF evidence. Related: curve_storage.py, panel.en.js.
   drawDashboardCycleCharts(status, unit, factor, timestamp, numeric) {
-    const cycles = (this.dashboardCycleHistory?.cycles || [])
+    // Use all completed runs for duration, retaining accepted-only error series. Related: curve_history_query.py.
+    const ordered = history => (history?.cycles || [])
       .map(cycle => ({cycle, time: Date.parse(cycle.off_at)}))
       .filter(({time}) => numeric(time))
       .sort((a, b) => a.time - b.time)
@@ -1251,6 +1253,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       ["duration", [duration], "min", 1],
       ["difference", [difference, thresholdDifference], unit, 2],
     ]) {
+      const cycles = ordered(key === "duration" ? this.predictionHistory : this.dashboardCycleHistory);
       const chart = this.shadowRoot.querySelector(`[data-cycle-chart="${key}"]`);
       const series = readers.map(read => cycles.map(({cycle}) => read(cycle)));
       const points = series.flat().filter(numeric);
@@ -1335,16 +1338,35 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const noRecord = status === "loading" ? "기록 조회 중" : status === "ready" ? "기록 없음" : "정보 없음";
     const duration = numeric(latest?.heating_duration_minutes) && latest.heating_duration_minutes >= 0
       ? `${latest.heating_duration_minutes.toFixed(1)}분` : noRecord;
-    const comparison = latest?.analysis?.prediction_comparison;
+    // Display OFF-only evidence without inferring a peak. Related: runtime.py, curve_storage.py, panel.en.js.
+    const evidenceFor = cycle => cycle?.analysis?.prediction_comparison ?? cycle?.analysis?.off_snapshot;
+    // Older excluded rounds may retain the OFF estimate only in the sunrise baseline. Related: runtime.py.
+    const peakFor = (cycle, record) => record?.predictions?.curve ?? cycle?.analysis?.sunrise_prediction?.predicted_peak
+      ?? (cycle?.accepted === false ? cycle.analysis?.sunrise_peak_excess?.predicted_peak : null);
+    const changeFor = cycle => {
+      if (!numeric(cycle?.start_temperature) || !numeric(cycle.off_temperature)) return noRecord;
+      const delta = (cycle.off_temperature - cycle.start_temperature) * factor;
+      return `${temperature(cycle.start_temperature)} → ${temperature(cycle.off_temperature)} (${delta > 0 ? "+" : ""}${delta.toFixed(1)} ${unit})`;
+    };
+    const exclusion = cycle => cycle.end_reason === "NEXT_ON_BEFORE_PEAK"
+      ? (this.panelEnglish ? "Restart before peak confirmation" : "최고점 확인 전 재난방")
+      : this.panelEnglish ? cycle.quality_reason || "Excluded" : this.cycleReason(cycle.quality_reason);
+    const unconfirmed = this.panelEnglish ? "Unconfirmed" : "미확정";
+    const comparison = evidenceFor(latest);
     const actual = latest?.peak_temperature ?? comparison?.actual_peak;
-    const predicted = comparison?.predictions?.curve ?? latest?.analysis?.sunrise_prediction?.predicted_peak;
+    const predicted = peakFor(latest, comparison);
     const difference = numeric(actual) && numeric(predicted) ? actual - predicted : null;
     const dashboardValues = {
+      period: latest ? `${timestamp(latest.started_at)} → ${timestamp(latest.off_at)}` : noRecord,
+      result: !latest ? noRecord : latest.accepted === false
+        ? (this.panelEnglish ? "Excluded · " : "제외 · ") + exclusion(latest) : (this.panelEnglish ? "Included" : "반영"),
+      change: changeFor(latest),
+      forecast: numeric(predicted) ? temperature(predicted) : noRecord,
       accuracy: status === "ready" ? accuracy?.count > 0 && numeric(accuracy.mean_absolute_error)
         ? `${accuracy.count}회 · 평균 절대오차 ${(accuracy.mean_absolute_error * factor).toFixed(2)} ${unit}`
         : "비교 기록 없음" : noRecord,
       duration,
-      peak: numeric(actual) ? temperature(actual) : noRecord,
+      peak: numeric(actual) ? temperature(actual) : latest?.accepted === false ? unconfirmed : noRecord,
       difference: numeric(difference) ? `${difference > 0 ? "+" : ""}${(difference * factor).toFixed(2)} ${unit}`
         : status === "ready" ? "비교 기록 없음" : noRecord,
       residual: numeric(latest?.residual_rise) ? `${(latest.residual_rise * factor).toFixed(2)} ${unit}` : noRecord,
@@ -1415,17 +1437,22 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     if(rows.historySignature===signature)return;
     rows.historySignature=signature;
     rows.replaceChildren();
-    for(const cycle of (this.predictionHistory?.cycles||[]).slice(0,5)){
-      const saved=cycle.analysis?.prediction_comparison;
+    const stopTime = cycle => Date.parse(cycle.off_at || cycle.ended_at);
+    for(const cycle of [...(this.predictionHistory?.cycles||[])].sort((a,b)=>stopTime(b)-stopTime(a)).slice(0,5)){
+      const saved=evidenceFor(cycle);
       const latest=latestComparison;
       const off=Date.parse(cycle.off_at)/1000;
-      const comparison=saved || (numeric(off) && numeric(latest?.off_at) && Math.abs(off-latest.off_at)<=30?latest:null);
-      const predicted=comparison?.predictions?.curve;
+      const comparison=saved || (cycle.accepted !== false && numeric(off) && numeric(latest?.off_at) && Math.abs(off-latest.off_at)<=30?latest:null);
+      const predicted=peakFor(cycle, comparison);
       const actual=comparison?.actual_peak ?? cycle.peak_temperature;
       const difference=numeric(predicted)&&numeric(actual)?predicted-actual:null;
       const errorText=numeric(difference)?`${difference>0?"+":""}${(difference*factor).toFixed(2)} ${unit}`:"비교 불가";
       const details=document.createElement("details"),heading=document.createElement("summary"),list=document.createElement("dl");
-      heading.textContent=`${timestamp(cycle.off_at||cycle.ended_at)} · 예상 ${temperature(predicted)} → 실제 ${temperature(actual)} · 오차 ${errorText}`;
+      const measured = cycle.accepted === false && !numeric(actual) ? unconfirmed : temperature(actual);
+      heading.textContent=`${timestamp(cycle.off_at||cycle.ended_at)} · 예상 ${temperature(predicted)} → 실제 ${measured} · 오차 ${errorText}`;
+      if (cycle.accepted === false) {
+        heading.textContent += (english ? " · Excluded · " : " · 제외 · ") + exclusion(cycle);
+      }
       const stopError = cycle.stop_target_error;
       const outcomeLabels = english ? {overshoot:"Over", within:"Within", undershoot:"Under"}
         : {overshoot:"초과", within:"적정", undershoot:"미달"};
@@ -1435,7 +1462,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         ? `${stopError > 0 ? "+" : ""}${(stopError * factor).toFixed(2)} ${unit} · ${outcomeLabels[cycle.stop_target_outcome]}`
         : english ? "Unavailable" : "비교 불가";
       heading.textContent += ` · ${stopLabel} ${stopText}`;
-      for (const [label, value] of [[english ? "Stop target" : "당시 정지 기준", temperature(cycle.target_peak_temperature)],
+      for (const [label, value] of [[english ? "Start → stop" : "시작 → 정지", changeFor(cycle)],
+                                    [english ? "Stop target" : "당시 정지 기준", temperature(cycle.target_peak_temperature)],
                                     [stopLabel, stopText]]) {
         const term = document.createElement("dt"), amount = document.createElement("dd");
         term.textContent = label;

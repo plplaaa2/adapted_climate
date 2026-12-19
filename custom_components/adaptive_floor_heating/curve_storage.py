@@ -1065,8 +1065,14 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             if (result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING") and isinstance(comparison, dict)
                     and result.off_at is not None and isinstance(comparison.get("off_at"), (int, float))
                     and abs(comparison["off_at"] - result.off_at) <= 30):
-                evidence["prediction_comparison"] = deepcopy(comparison)
-                if accepted and not result.sunrise_saving and comparison.get("off_model") in ("hybrid", "runtime"):
+                # Keep unmatched OFF forecasts out of comparison and feedback queries.
+                # Related: runtime.py, curve_history_query.py, frontend/panel.js.
+                if "off_snapshot" in comparison:
+                    evidence["off_snapshot"] = deepcopy(comparison["off_snapshot"])
+                else:
+                    evidence["prediction_comparison"] = deepcopy(comparison)
+                if (accepted and "off_snapshot" not in comparison and not result.sunrise_saving
+                        and comparison.get("off_model") in ("hybrid", "runtime")):
                     evidence["control_feedback"] = 1
             outdoor_cooling = [
                 (group, index, *candidate.outdoor_cooling[group, index])

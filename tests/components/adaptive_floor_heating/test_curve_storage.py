@@ -114,6 +114,26 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(conn.execute("SELECT analysis_json FROM cycles WHERE id=?", ("recovered",)).fetchone()[0], payload)
             self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key=?", ("sunrise_saving_migration_v1",)).fetchone()[0], "done")
 
+    # Verify rejected runs retain OFF details without accuracy or feedback. Related: runtime.py, curve_storage.py.
+    async def test_unconfirmed_off_history(self):
+        start = datetime.now(UTC).timestamp() - 7200
+        result = CurveResult(
+            "interrupted", "PREDICTIVE_WARM_HEATING", "PREDICTIVE_START", "PREDICTIVE_STOP",
+            "NEXT_ON_BEFORE_PEAK", "COMFORT", start, start + 1568, None, start + 5168,
+            {0: 0, 1: -.2, 2: -.1, 3: -.1, 4: -.1}, None, "INCOMPLETE_PEAK",
+            start_temperature=22.7, off_temperature=22.2)
+        snapshot = {"off_at": result.off_at, "predictions": {"curve": 23.05},
+                    "off_control": {"reason": "NO_DURATION_BRACKET"}}
+        await self.store.save(result, {"off_at": result.off_at, "off_snapshot": snapshot})
+        await self.store.open()
+        history = await self.store.read_cycles(5, heating_only=True)
+        row = history["cycles"][0]
+        self.assertFalse(row["accepted"])
+        self.assertEqual(row["analysis"]["off_snapshot"], snapshot)
+        self.assertNotIn("prediction_comparison", row["analysis"])
+        self.assertNotIn("control_feedback", row["analysis"])
+        self.assertEqual(history["accuracy"]["count"], 0)
+
     async def test_sunrise_runtime_retains_confirmed_shortfall_and_excludes_daylight_peak(self):
         start = datetime.now(UTC).timestamp() - 7200
         saving = CurveResult(
