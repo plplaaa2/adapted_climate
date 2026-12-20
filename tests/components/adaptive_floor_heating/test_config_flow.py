@@ -120,6 +120,24 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
     def tearDown(self):
         self.hass.services.async_call.assert_not_called()
 
+    # Verify option boundaries without operating a heater. Related: config_flow.py, curve_api.py.
+    def test_panel_options(self):
+        entry = SimpleNamespace(data=self.pair(1), options={"other": 7})
+        self.hass.config_entries = SimpleNamespace(
+            async_update_entry=lambda target, options: setattr(target, "options", options))
+        edit = self.flow_module.panel_options
+        before = edit(self.hass, entry)["values"]
+        for key, value in (("heater", "switch.room_2"), ("climate_low", 20),
+                           ("temperature_sensor", None), ("minimum_on_time", 61),
+                           ("tomorrow_workday_sensor", "binary_sensor.missing")):
+            self.assertIn("error", edit(self.hass, entry, {key: value}, before))
+        self.assertEqual(entry.options, {"other": 7})
+        result = edit(self.hass, entry, {"minimum_on_time": 7.5, "temperature_sensor": "sensor.room_2"}, before)
+        self.assertEqual(result["values"]["temperature_sensor"], "sensor.room_2")
+        self.assertEqual(entry.options["minimum_on_time"], 450)
+        self.assertEqual(entry.options["other"], 7)
+        self.assertEqual(edit(self.hass, entry, {"minimum_on_time": 4}, before), {"error": "stale"})
+
     def new_flow(self, flow_id):
         flow = self.flow_module.ConfigFlow()
         flow.hass, flow.flow_id, flow.context = self.hass, flow_id, {}
