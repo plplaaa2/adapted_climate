@@ -162,7 +162,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.cyclesRequest = 0;
     this.cyclesStatus = "idle";
     this.cyclesData = null;
-    this.cyclesKind = "";
     this.cyclesAccepted = "";
     this.cyclesLimit = 30;
     this.selectedCycle = null;
@@ -414,12 +413,18 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .learning-reset-dialog::backdrop { background:rgb(0 0 0 / 40%); }
         .learning-reset-dialog h2 { margin-top:0; overflow-wrap:anywhere; }
         .learning-reset-dialog form { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; }
-        .analysis-summary { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--panel-space); margin:18px 0; }
-        .analysis-stat { padding:18px; border:1px solid var(--divider-color,#e1e6ec); border-radius:var(--panel-radius); background:var(--card-background-color,#fff); box-shadow:0 2px 8px rgb(0 0 0 / 3%); }
-        .analysis-stat h3 { margin:0 0 12px; font-size:14px; }
-        .analysis-stat strong { display:block; font-size:24px; margin:6px 0; }
-        .analysis-stat p { font-size:12px; }
-        .analysis-latest { margin:0 0 20px; padding:12px 16px; border-left:3px solid var(--warning-color,#ed8a3b); background:var(--card-background-color,#fff); overflow-wrap:anywhere; }
+        /* Link model selection and evidence across panel widths. Related: curve_api.py. */
+        .analysis-summary { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; }
+        .analysis-stat { min-width:0; white-space:normal; text-align:left; color:var(--primary-text-color); padding:14px; border:1px solid var(--divider-color,#e1e6ec); border-radius:var(--panel-radius); background:var(--card-background-color,#fff); }
+        .analysis-stat[aria-pressed=true] { border-color:var(--primary-color,#03a9f4); box-shadow:inset 0 0 0 1px var(--primary-color,#03a9f4); }
+        .analysis-stat[aria-pressed=true] b::before { content:"✓ "; color:var(--primary-color,#03a9f4); }
+        .analysis-stat strong,.analysis-stat span { display:block; margin-top:6px; }
+        .analysis-stat span { font-size:12px; color:var(--secondary-text-color); }
+        .learning-metrics progress { appearance:none; display:block; margin-top:5px; width:100%; height:8px; accent-color:var(--primary-color,#03a9f4); }
+        .analysis-workspace.empty { grid-template-columns:1fr; }
+        .analysis-workspace.empty .analysis-filters { max-width:360px; }
+        .learning-metrics progress::-webkit-progress-bar { background:var(--divider-color,#e1e6ec); border-radius:4px; }
+        .learning-metrics progress::-webkit-progress-value { background:var(--primary-color,#03a9f4); border-radius:4px; }
         .analysis-workspace { display:grid; grid-template-columns:minmax(260px, .8fr) minmax(0,1.7fr); gap:var(--panel-space); align-items:start; }
         .analysis-filters { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
         .analysis-filters label { flex:1 1 110px; font-size:12px; color:var(--secondary-text-color); }
@@ -679,10 +684,20 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       this.syncHistory();
     }));
     this.shadowRoot.querySelectorAll(".history-refresh").forEach(button => button.addEventListener("click", () => this.loadHistory()));
-    const learningMarkup = `<div class="learning-heading"><h2>학습 커브</h2><select class="learning-kind" aria-label="학습 커브 종류"><option value="WARM_HEATING" selected>Warm</option><option value="PREDICTIVE_WARM_HEATING">Predictive Warm</option><option value="COOLING">Cooling</option><option value="SOLAR_GAIN">일출 자연 상승</option><option value="SUNRISE_HEATING">일출 절약 난방</option></select><button class="learning-refresh">새로고침</button></div><p class="learning-notice" role="status"></p><dl class="learning-metrics"><dt>승인 / 제외 사이클</dt><dd data-learning="counts">—</dd><dt>Current 신뢰도</dt><dd data-learning="current-confidence">—</dd><dt>Long-term 신뢰도</dt><dd data-learning="long-confidence">—</dd></dl><div class="learning-chart"></div><div class="graph-legend"><span><i class="swatch"></i>Current</span><span><i class="swatch target"></i>Long-term</span></div><p class="learning-detail">5분 구간별 온도 변화량 · 누락 구간은 연결하지 않습니다.</p>`;
+    // Present one selected curve and its evidence. Related: curve_api.py, panel.en.js.
+    const learningMarkup = `<div class="learning-heading"><h2></h2></div>
+      <p class="learning-notice" role="status"></p>
+      <dl class="learning-metrics">
+        <dt>최근 커브 최저 신뢰도</dt><dd data-learning="current-confidence"></dd>
+        <dt>표본 3개 이상 / 연속 기록 구간</dt><dd data-learning="current-coverage"></dd>
+        <dt>장기 커브 최저 신뢰도</dt><dd data-learning="long-confidence"></dd>
+      </dl>
+      <div class="learning-chart"></div>
+      <div class="graph-legend"><span><i class="swatch"></i>최근 학습</span><span><i class="swatch target"></i>장기 학습</span></div>
+      <p class="learning-detail"></p>`;
     // Build a complete investigation surface; all stored text is rendered via textContent below.
     // Related: curve_api.py authenticated cycle reads and curve_storage.py schema-five evidence.
-    this.shadowRoot.querySelector("#learning").innerHTML = `<div class="analysis-intro"><div><button class="learning-download">학습 데이터 JSON 다운로드</button><p class="learning-download-status" role="status"></p></div></div><div class="analysis-summary"></div><p class="analysis-latest"></p><div class="analysis-workspace"><article class="box analysis-records"><div class="learning-heading"><h2>사이클 기록</h2><button class="analysis-refresh">새로고침</button></div><div class="analysis-filters"><label>종류<select class="analysis-kind"><option value="">전체</option><option value="WARM_HEATING">Warm</option><option value="PREDICTIVE_WARM_HEATING">Predictive Warm</option><option value="COOLING">Cooling</option><option value="SOLAR_GAIN">일출 자연 상승</option><option value="SUNRISE_HEATING">일출 절약 난방</option></select></label><label>학습 결과<select class="analysis-accepted"><option value="">전체</option><option value="false">제외</option><option value="true">승인</option></select></label><label>조회 개수<select class="analysis-limit"><option value="30">최근 30건</option><option value="100">최근 100건</option></select></label></div><p class="analysis-notice" role="status"></p><p class="analysis-count"></p><div class="analysis-list"></div><p class="cycle-note">Heating과 Cooling은 같은 운전에서도 별도 기록입니다. 진행 중인 사이클은 종료 후 표시됩니다.</p></article><article class="box analysis-detail"><h2>사이클 상세</h2><div class="analysis-detail-body"><p>기록을 선택해 주세요.</p></div></article></div><article class="box analysis-curves">${learningMarkup}</article>`;
+    this.shadowRoot.querySelector("#learning").innerHTML = `<div class="analysis-intro"><div><button class="learning-download">학습 데이터 JSON 다운로드</button><p class="learning-download-status" role="status"></p></div></div><div class="analysis-summary"></div><div class="analysis-workspace"><article class="box analysis-records"><div class="learning-heading"><h2>사이클 기록</h2><button class="analysis-refresh">새로고침</button></div><div class="analysis-filters"><label>학습 결과<select class="analysis-accepted"><option value="">전체</option><option value="false">제외</option><option value="true">학습 반영</option></select></label><label>조회 개수<select class="analysis-limit"><option value="30">최근 30건</option><option value="100">최근 100건</option></select></label></div><p class="analysis-notice" role="status"></p><p class="analysis-count"></p><div class="analysis-list"></div><p class="cycle-note">Heating과 Cooling은 같은 운전에서도 별도 기록입니다. 진행 중인 사이클은 종료 후 표시됩니다.</p></article><article class="box analysis-detail"><h2>사이클 상세</h2><div class="analysis-detail-body"><p>기록을 선택해 주세요.</p></div></article></div><article class="box analysis-curves">${learningMarkup}</article>`;
     // Present counts once, then model state and historical evidence; related: curve_api.py and frontend tests.
     const learningRoot=this.shadowRoot.querySelector("#learning"),curveBox=learningRoot.querySelector(".analysis-curves");
     learningRoot.querySelector(".analysis-count").insertAdjacentHTML("afterend", '<p class="cycle-retention" hidden></p>');
@@ -718,26 +733,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     retry.textContent = "다시 시도";
     retry.hidden = true;
     actions.append(retry);
-    learningRoot.querySelector(".learning-refresh").remove();
-    curveBox.querySelector("[data-learning=counts]").previousElementSibling.remove();
-    curveBox.querySelector("[data-learning=counts]").remove();
     const modelState=document.createElement("details");modelState.className="analysis-model-state";
     modelState.innerHTML='<summary>현재 모델의 장기 학습 반영 근거</summary><div class="analysis-model-evidence"></div>';
     curveBox.append(modelState);
-    learningRoot.querySelector(".analysis-latest").remove();
-    for(const option of learningRoot.querySelectorAll("option")) {
-      if(option.value==="WARM_HEATING")option.textContent="일반 난방";
-      if(option.value==="PREDICTIVE_WARM_HEATING")option.textContent="예측 시작 난방";
-      if(option.value==="COOLING")option.textContent="냉각";
-      if(option.value==="true")option.textContent="학습 반영";
-    }
-    for(const label of curveBox.querySelectorAll("dt,.graph-legend span"))for(const text of [...label.childNodes])if(text.nodeType===Node.TEXT_NODE)text.textContent=text.textContent.replace("Current 신뢰도","최근 커브 최저 신뢰도").replace("Long-term 신뢰도","장기 커브 최저 신뢰도").replace("Current","최근 학습").replace("Long-term","장기 학습");
-    // Show recent coverage alongside confidence; related: curve_memory.py, curve_api.py.
-    const coverageLabel=document.createElement("dt"), coverageValue=document.createElement("dd");
-    coverageLabel.textContent="표본 3개 이상 / 연속 기록 구간";
-    coverageValue.dataset.learning="current-coverage";
-    curveBox.querySelector("[data-learning=current-confidence]").after(coverageLabel,coverageValue);
-    const learningScoreNote=document.createElement("p");learningScoreNote.textContent="커브 점수는 학습 근거의 안정성을 나타내며 예측 정확도가 아닙니다.";curveBox.querySelector(".learning-metrics").after(learningScoreNote);
+    modelState.querySelector("summary").insertAdjacentHTML("afterend","<p>커브 점수는 학습 근거의 안정성을 나타내며 예측 정확도가 아닙니다.</p>");
     retry.addEventListener("click", () => {
       if (["error", "unavailable"].includes(this.learningStatus)) this.loadLearning();
       if (["error", "unavailable"].includes(this.cyclesStatus)) this.loadCycles();
@@ -745,13 +744,19 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.shadowRoot.querySelector(".learning-download").addEventListener("click",()=>this.downloadLearningData());
     this.shadowRoot.querySelector(".prediction-download").addEventListener("click",()=>this.downloadPredictionData());
     this.shadowRoot.querySelector(".prediction-history-refresh").addEventListener("click",()=>this.loadPredictionHistory());
-    for(const [selector,field] of [[".analysis-kind","cyclesKind"],[".analysis-accepted","cyclesAccepted"],[".analysis-limit","cyclesLimit"]]){
+    for(const [selector,field] of [[".analysis-accepted","cyclesAccepted"],[".analysis-limit","cyclesLimit"]]){
       this.shadowRoot.querySelector(selector).addEventListener("change",event=>{this[field]=field==="cyclesLimit"?Number(event.target.value):event.target.value;this.selectedCycle=null;this.loadCycles();});
     }
-    this.shadowRoot.querySelectorAll(".learning-kind").forEach(select => select.addEventListener("change", () => {
-      this.learningKind = select.value;
+    // Use a single selection for curve memory and paged history. Related: curve_api.py.
+    learningRoot.querySelector(".analysis-summary").addEventListener("click", event => {
+      const kind = event.target.closest(".analysis-stat")?.dataset.kind;
+      if (!kind || kind === this.learningKind) return;
+      this.learningKind = kind;
+      this.selectedCycle = null;
+      modelState.open = false;
       this.drawLearning();
-    }));
+      this.loadCycles();
+    });
     this.shadowRoot.querySelectorAll(".learning-refresh").forEach(button => button.addEventListener("click", () => this.loadLearning()));
     // Share right-aligned actions across tabs; related: panel.en.js and download/reset handlers.
     const roomActions = document.createElement("div");
@@ -2024,7 +2029,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const unit = this._hass?.config?.unit_system?.temperature || "°C";
     const factor = unit === "°F" ? 1.8 : 1;
     this.drawCommonHeating();
-    const points = layer => Array.isArray(curve?.[layer]) ? curve[layer].filter(point=>Number.isInteger(point.index)&&point.index>=0&&numeric(point.delta)).map(point=>({...point,minutes:(point.index+1)*5,delta:point.delta*factor})).sort((a,b)=>a.index-b.index) : [];
+    const points = layer => Array.isArray(curve?.[layer]) ? curve[layer].filter(point=>Number.isInteger(point?.index)&&point.index>=0&&numeric(point.delta)).map(point=>({...point,minutes:(point.index+1)*5,delta:point.delta*factor})).sort((a,b)=>a.index-b.index) : [];
     const layers = {current:points("current"),long_term:points("long_term")};
     const values = [...layers.current,...layers.long_term].map(point=>point.delta);
     const notices = {idle:"표시할 항목을 선택해 주세요.",loading:"학습 커브를 불러오는 중입니다.",unavailable:"학습 저장소를 사용할 수 없습니다.",error:"학습 커브를 조회할 수 없습니다. 통합 버전과 조회 권한을 확인해 주세요."};
@@ -2059,7 +2064,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         intervals.replaceChildren(...weights.map(row =>
           new Option(`${row.index*5}–${(row.index+1)*5}분`, row.index)));
       }
-      intervals.hidden = weights.length < 2;
       const context = `${this.selectedEntry}:${this.learningKind}`;
       if (chart.weightContext !== context) {
         chart.weightContext = context;
@@ -2087,7 +2091,17 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           label("장기 반영률"), ` ${valid ? (100-percent) + "%" : "—"}`, ...fallback);
       };
       chart.showWeight(chart.weightIndex);
-      box.querySelector(".learning-kind").value=this.learningKind;
+      // Keep stored curves independent of live prediction weights. Related: runtime.py, curve_api.py.
+      const available = this.learningStatus === "ready" && values.length > 0;
+      const kindTitle = document.createElement("span");
+      kindTitle.textContent = this.cycleKind(this.learningKind);
+      box.querySelector("h2").replaceChildren(kindTitle, this.panelEnglish ? " · Learning status" : " · 학습 현황");
+      box.querySelector(".learning-metrics").hidden = !available;
+      box.querySelector(".analysis-model-state").hidden = !curve?.promotion;
+      box.querySelector(".graph-legend").hidden = !available;
+      box.querySelector(".learning-detail").hidden = !available;
+      weighting.hidden = !weights.length;
+      intervals.hidden = weights.length < 2;
       const refresh=box.querySelector(".learning-refresh");if(refresh)refresh.disabled=!this.learningKey||this.learningStatus==="loading";
       const notice=box.querySelector(".learning-notice");
       notice.textContent=notices[this.learningStatus] || (!values.length?"이 종류의 학습된 5분 구간이 없습니다.":"");notice.hidden=!notice.textContent;
@@ -2103,15 +2117,27 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if(weakest && aggregate.reasons?.length && curve.current_confidence<(curve.promotion.threshold??0.7)){
         currentScore.append(` · ${weakest.index*5}–${weakest.minutes}분 · 표본 ${weakest.samples}개 · ${this.promotionReason(aggregate.reasons)}`);
       }
-      box.querySelector("[data-learning=current-coverage]").textContent=curve?`${covered.filter(point=>point.samples>=3).length} / ${covered.length}`:"—";
-      box.querySelector("[data-learning=long-confidence]").textContent=curve && !layers.long_term.length?"학습 데이터 없음":confidence(curve?.long_term_confidence);
+      // Render only measured values, including genuine zero scores. Related: curve_memory.py.
+      const sampled = covered.filter(point=>point.samples>=3).length;
+      const coverage = box.querySelector("[data-learning=current-coverage]");
+      coverage.textContent = covered.length ? `${sampled} / ${covered.length}` : "—";
+      const longScore = box.querySelector("[data-learning=long-confidence]");
+      longScore.textContent = curve && !layers.long_term.length ? "학습 데이터 없음" : confidence(curve?.long_term_confidence);
+      for (const [cell, score] of [[currentScore,layers.current.length ? curve?.current_confidence : null],
+          [coverage,sampled / covered.length],[longScore,layers.long_term.length ? curve?.long_term_confidence : null]]) {
+        if (!numeric(score) || score < 0 || score > 1) continue;
+        const bar = document.createElement("progress");
+        bar.value = score;
+        bar.setAttribute("aria-hidden","true");
+        cell.append(bar);
+      }
       let samples = box.querySelector(".sunrise-learning-samples");
       if (!samples) {
         samples = document.createElement("p");
         samples.className = "sunrise-learning-samples";
         chart.before(samples);
       }
-      samples.hidden = !["SOLAR_GAIN", "SUNRISE_HEATING"].includes(this.learningKind);
+      samples.hidden = !curve || !["SOLAR_GAIN", "SUNRISE_HEATING"].includes(this.learningKind);
       if (!samples.hidden) {
         const label = document.createElement("span");
         label.textContent = this.learningKind === "SOLAR_GAIN" ? "유효 일출 표본" : "유효 가동 표본";
@@ -2122,9 +2148,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           samples.append(" · ", residual, ` ${curve?.residual_samples ?? "—"} / 10`);
         }
       }
-      // Keep existing plots during refresh and skip unchanged geometry/data.
-      // Related: loadLearning, startGraphLifecycle and frontend browser tests.
-      if(this.learningStatus==="loading" && chart.firstChild)return;
+      // Retain a refreshing plot only for the same room and type. Related: loadLearning.
+      if(this.learningStatus==="loading" && chart.firstChild && chart.plotContext===context)return;
+      chart.plotContext=context;
       const signature=JSON.stringify([this.learningKey,this.learningKind,this.learningStatus,curve,unit,chart.clientWidth]);
       if(chart.plotSignature===signature)return;
       chart.plotSignature=signature;
@@ -2212,7 +2238,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const key=this.learningKey,request=++this.cyclesRequest;
     const entry=this.registry.find(item=>item.unique_id===this.selectedEntry);
     const query={type:"adaptive_floor_heating/curve_cycles",entity_id:entry.entity_id,limit:this.cyclesLimit};
-    if(this.cyclesKind)query.curve_type=this.cyclesKind;
+    query.curve_type=this.learningKind;
     if(this.cyclesAccepted!=="")query.accepted=this.cyclesAccepted==="true";
     this.cyclesStatus="loading";this.cyclesData=null;this.drawCycleAnalysis();let timeout;
     try{
@@ -2506,19 +2532,30 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const root=this.shadowRoot.querySelector("#learning .analysis-summary");if(!root)return;
     this.shadowRoot.querySelector(".analysis-refresh").hidden = !this.learningKey
       || ![this.learningStatus, this.cyclesStatus].some(status => ["error", "unavailable"].includes(status));
-    root.replaceChildren();
+    // Preserve keyboard focus across status updates. Related: test_cycle_analysis_frontend.cjs.
     const counts = this.shadowRoot.querySelector(".accepted-counts");
     counts.replaceChildren();
     for(const kind of ["WARM_HEATING","PREDICTIVE_WARM_HEATING","COOLING","SOLAR_GAIN","SUNRISE_HEATING"]){
-      const curve=this.learningData?.curves?.[kind],card=document.createElement("div");card.className="analysis-stat";
-      const title=document.createElement("h3"),count=document.createElement("strong"),caption=document.createElement("p");
-      title.textContent=this.cycleKind(kind);count.textContent=curve?`${curve.accepted} / ${curve.rejected}`:"—";
+      const curve=this.learningData?.curves?.[kind];
+      let card=root.querySelector('[data-kind="'+kind+'"]');
+      if (!card) {
+        card=document.createElement("button");
+        card.type="button";
+        card.className="analysis-stat";
+        card.dataset.kind=kind;
+        card.innerHTML="<b></b><strong></strong><span></span>";
+        root.append(card);
+      }
+      card.setAttribute("aria-pressed",String(kind===this.learningKind));
+      const [title,count,caption]=card.children;
+      title.textContent=this.cycleKind(kind);
+      const formatCount=value=>Number.isFinite(value)?String(value)+(this.panelEnglish?"":"회"):"—";
+      count.textContent=(this.panelEnglish?"Applied ":"학습 반영 ")+formatCount(curve?.accepted);
+      caption.textContent=(this.panelEnglish?"Excluded ":"제외 ")+formatCount(curve?.rejected);
       const term = document.createElement("dt"), total = document.createElement("dd");
       term.textContent = title.textContent;
       total.textContent = Number.isFinite(curve?.accepted) ? (this.panelEnglish ? String(curve.accepted) : curve.accepted+"회") : "—";
       counts.append(term,total);
-      caption.textContent="학습 반영 / 제외 · 누적 기록";
-      card.append(title,count,caption);root.append(card);
     }
     if(summaryOnly)return;
     const cycles=this.cyclesData?.cycles||[];
@@ -2527,16 +2564,37 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     retention.hidden = !retention.textContent;
     const notices={idle:"표시할 항목을 선택해 주세요.",loading:"사이클 기록을 불러오는 중입니다.",error:"조회에 실패했습니다. 통합 업데이트와 읽기 권한을 확인한 뒤 다시 시도해 주세요.",unavailable:"학습 저장소를 사용할 수 없습니다."};
     this.shadowRoot.querySelector(".analysis-notice").textContent=notices[this.cyclesStatus]||(cycles.length?"":"조건에 맞는 종료된 사이클이 없습니다.");
-    this.shadowRoot.querySelector(".analysis-count").textContent=this.cyclesStatus==="ready"?`최근 ${cycles.length}건 / 조건에 맞는 전체 ${this.cyclesData.total}건 · 시작 시각 표시, 관측 종료 최신순`:"";
+    this.shadowRoot.querySelector(".analysis-count").textContent=this.cyclesStatus==="ready" && cycles.length?`최근 ${cycles.length}건 / 조건에 맞는 전체 ${this.cyclesData.total ?? '—'}건 · 시작 시각 표시, 관측 종료 최신순`:"";
     const list=this.shadowRoot.querySelector(".analysis-list");
-    this.shadowRoot.querySelector(".analysis-workspace").append(this.shadowRoot.querySelector(".analysis-detail"));
+    // Avoid a selection prompt without selectable history. Related: test_cycle_analysis_frontend.cjs.
+    const workspace=this.shadowRoot.querySelector(".analysis-workspace");
+    const detail=this.shadowRoot.querySelector(".analysis-detail");
+    workspace.append(detail);
+    workspace.classList.toggle("empty", !cycles.length);
+    detail.hidden=!cycles.length;
     list.replaceChildren();
     if(!cycles.some(cycle=>this.cycleKey(cycle)===this.selectedCycle))this.selectedCycle=cycles.length?this.cycleKey(cycles[0]):null;
     for(const cycle of cycles){
       const button=document.createElement("button");button.className="analysis-record";button.dataset.cycleKey=this.cycleKey(cycle);
       button.setAttribute("aria-pressed",String(button.dataset.cycleKey===this.selectedCycle));
       const heading=document.createElement("b"),time=document.createElement("span"),reason=document.createElement("span");
-      heading.textContent=`${this.cycleLearningLabel(cycle)} · ${this.cycleKind(cycle.curve_type)}`;time.textContent=this.cycleTime(cycle.started_at);
+      // Summarize heater runtime or observed bucket changes. Related: curve_storage.py.
+      const result=document.createElement("span");
+      result.textContent=this.cycleLearningLabel(cycle);
+      result.style.display="inline";
+      heading.append(result," · "+this.cycleTime(cycle.started_at));
+      const heating=cycle.curve_type?.endsWith("HEATING");
+      const buckets=Array.isArray(cycle.buckets)?cycle.buckets:[];
+      const duration=heating?cycle.heating_duration_minutes:null;
+      const delta=heating
+        ? Number.isFinite(cycle.start_temperature)&&Number.isFinite(cycle.off_temperature)?cycle.off_temperature-cycle.start_temperature:null
+        : buckets.length && buckets.every(row=>Number.isFinite(row?.delta))?buckets.reduce((sum,row)=>sum+row.delta,0):null;
+      const unit=this._hass?.config?.unit_system?.temperature||"°C";
+      const summary=[];
+      if(Number.isFinite(duration))summary.push(Math.round(duration)+(this.panelEnglish?" min":"분"));
+      if(Number.isFinite(delta))summary.push((delta>0?"+":"")+(delta*(unit==="°F"?1.8:1)).toFixed(2)+" "+unit);
+      time.textContent=summary.join(" · ");
+      time.hidden=!summary.length;
       reason.textContent=this.cycleReason(cycle.quality_reason);
       button.append(heading,time,reason);button.addEventListener("click",()=>{this.selectedCycle=button.dataset.cycleKey;this.drawCycleAnalysis();});list.append(button);
     }
