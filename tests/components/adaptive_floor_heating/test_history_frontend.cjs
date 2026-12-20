@@ -62,8 +62,8 @@ const path = require("node:path");
     assert.equal(await panel.locator("#dashboard .overview > article").count(),3);
     assert.ok(await graph.evaluate(el=>el.offsetWidth===el.parentElement.clientWidth));
     await panel.locator('[data-analysis="prediction"]').click();
-    await page.waitForFunction(()=>window.panel.historyStatus==="ready" && window.panel.historyHours===6);
-    assert.equal(await page.evaluate(()=>{const c=window.calls.at(-1);return Date.parse(c.end_time)-Date.parse(c.start_time);}),6*3600000);
+    assert.equal(await panel.locator("#prediction .history-chart,#prediction .history-period").count(),0);
+    assert.equal(await page.evaluate(()=>window.panel.historyHours),12);
     await panel.locator("#tab-dashboard").click();
     await page.waitForFunction(()=>window.panel.historyStatus==="ready" && window.panel.historyHours===12);
     // Forecast comes from the live predictor, never old OFF snapshots or inferred curves.
@@ -283,6 +283,6 @@ const path = require("node:path");
     assert.equal(await graph.locator("svg").count(),0);
     await page.evaluate(()=>window.panel.remove());
     assert.deepEqual(errors,[]);
-    console.log("PASS: full-attribute query, compressed/ordinary history, seed and dedup, unavailable gaps, ON/unknown bands, pointer details, 12/24-hour dashboard and independent prediction periods, revised stops, dashboard history, stale-response race, responsive SVG, empty/error/retry and disconnect cleanup.");
+    console.log("PASS: full-attribute query, compressed/ordinary history, seed and dedup, unavailable gaps, ON/unknown bands, pointer details, 12/24-hour dashboard and no duplicate prediction graph, revised stops, dashboard history, stale-response race, responsive SVG, empty/error/retry and disconnect cleanup.");
   } finally {await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

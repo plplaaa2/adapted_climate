@@ -51,23 +51,26 @@ const assert=require("node:assert/strict");const path=require("node:path");
     await page.waitForFunction(()=>window.panel.learningStatus==="ready");
     await panel.getByRole("tab",{name:"학습 분석",exact:true}).click();
     const card=panel.locator("#learning .analysis-curves");
-    const common=panel.locator("#learning .common-on details");
-    assert.equal(await common.evaluate(element=>element.open),false);
+    assert.equal(await panel.locator("#learning .common-on").count(),0);
     for(const width of [1024,390]){
       await page.setViewportSize({width,height:1400});
       const gaps=await panel.locator("#learning").evaluate(root=>{
-        const cards=[root.querySelector(".analysis-summary"),root.querySelector(".analysis-curves"),root.querySelector(".common-on"),root.querySelector(".analysis-workspace")];
+        const cards=[root.querySelector(".analysis-summary"),root.querySelector(".analysis-curves"),root.querySelector(".analysis-workspace")];
         return cards.slice(1).map((card,index)=>card.getBoundingClientRect().top-cards[index].getBoundingClientRect().bottom);
       });
       assert.ok(gaps.every(gap=>Math.abs(gap-gaps[0])<1),`inconsistent learning card gaps at ${width}px: ${gaps}`);
     }
     await page.setViewportSize({width:1024,height:1400});
+    await panel.locator("#tab-prediction").click();
+    const common=panel.locator("#prediction .common-on details");
+    assert.equal(await common.evaluate(element=>element.open),false);
     await common.locator("summary").click();
     assert.equal(await common.evaluate(element=>element.open),true);
     assert.match(await panel.locator(".common-on-content").textContent(),/5분.*0\.30 °C.*1.*0\.20 °C.*0\.40 °C/);
     assert.equal(await panel.locator(".common-on-content svg").count(),1);
     await common.locator("summary").click();
     assert.equal(await common.evaluate(element=>element.open),false);
+    await panel.locator("#tab-learning").click();
     assert.deepEqual(await page.evaluate(()=>window.requests[0]),{type:"adaptive_floor_heating/curve_memory",entity_id:"climate.living"});
     assert.equal(await card.locator("[data-learning=counts]").count(),0);
     assert.match(await panel.locator(".analysis-summary").textContent(),/18 \/ 2/);

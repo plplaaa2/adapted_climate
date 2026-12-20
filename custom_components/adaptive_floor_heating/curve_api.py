@@ -83,6 +83,23 @@ def heating_curve_preview(runtime, now: float | None = None) -> dict | None:
             "curve_type": cycle.curve_type, "elapsed_minutes": elapsed}
 
 
+# Compare only contiguous, completed ON intervals. Related: curve_tracker.py, frontend/panel.js.
+def _active_heating_curve(runtime):
+    cycle = getattr(getattr(runtime, "curve_tracker", None), "cycle", None)
+    if (cycle is None or getattr(getattr(runtime, "actuator", None), "observed", None) is not True
+            or cycle.invalid_reason or cycle.off_at is not None):
+        return None
+    rises = []
+    total = 0.0
+    for index in range(len(cycle.heating_buckets)):
+        delta = cycle.heating_buckets.get(index)
+        if type(delta) not in (int, float) or not isfinite(delta):
+            break
+        total += delta
+        rises.append(round(total, 3))
+    return {"baseline": cycle.baseline, "rises": rises}
+
+
 def curve_snapshot(runtime, now: float | None = None) -> dict:
     """Copy in-memory learned deltas without predictions, SQLite access or updates."""
     store = getattr(runtime, "curve_store", None)
@@ -132,6 +149,7 @@ def curve_snapshot(runtime, now: float | None = None) -> dict:
     curves["COOLING"]["outdoor"] = outdoor
     # Publish detached ON-only evidence separately from historical reference; related: curve_storage.py.
     return {"status": "ready", "unit": "°C", "bucket_minutes": 5, "curves": curves,
+            "active_heating": _active_heating_curve(runtime),
             "common_on": [dict(point) for point in getattr(store, "common_on_curve", [])]}
 
 
