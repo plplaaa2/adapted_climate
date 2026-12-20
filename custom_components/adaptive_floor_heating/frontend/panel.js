@@ -183,6 +183,19 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         * { box-sizing: border-box; }
         header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 12px max(24px, calc((100vw - 1280px) / 2)); background: var(--card-background-color, #fff); border-bottom: 1px solid var(--divider-color, #e1e6ec); box-shadow: 0 2px 10px rgb(0 0 0 / 4%); }
         .brand { font-weight: 600; letter-spacing: .01em; margin-right: 12px; }
+        /* Room options and mobile editing. Related: config_flow.py, panel.en.js. */
+        .option-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,365px),1fr)); gap:16px; }
+        .option-grid label { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; padding:9px 0; font-size:14px; }
+        .option-grid label+label { border-top:1px solid var(--divider-color,#eee); }
+        .option-grid label.changed { color:var(--primary-color,#0288d1); font-weight:600; }
+        .option-grid select { width:100%; }
+        .option-grid input { width:72px; font:inherit; color:inherit; text-align:center; background:transparent; border:1px solid var(--divider-color,#ddd); border-radius:8px; padding:9px 0; appearance:textfield; }
+        .option-grid input::-webkit-inner-spin-button { appearance:none; }
+        .option-grid small { display:block; color:var(--secondary-text-color,#657588); line-height:1.5; }
+        .option-actions { position:sticky; bottom:0; display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:16px; padding:12px; }
+        .option-actions span { flex:1 1 140px; }
+        .option-actions button:last-child { background:var(--primary-color,#0288d1); color:var(--text-primary-color,white); }
+        #settings button:disabled { opacity:.5; cursor:default; }
         nav { display: flex; flex-wrap: wrap; gap: 4px; }
         button { font: inherit; color: var(--secondary-text-color, #657588); border: 0; border-radius: 10px; padding: 10px 14px; background: transparent; cursor: pointer; min-height: 44px; transition: background-color .16s ease, color .16s ease, border-color .16s ease; }
         button:hover:not(:disabled) { color: var(--primary-text-color, #253549); background: var(--secondary-background-color, #edf3f8); }
@@ -426,6 +439,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           <button id="tab-dashboard" role="tab" data-tab="dashboard" aria-controls="dashboard" aria-selected="true">대시보드</button>
           <button id="tab-prediction" role="tab" data-tab="prediction" aria-controls="prediction" aria-selected="false" tabindex="-1">예측 분석</button>
           <button id="tab-learning" role="tab" data-tab="learning" aria-controls="learning" aria-selected="false" tabindex="-1">학습 분석</button>
+          <button id="tab-settings" role="tab" data-tab="settings" aria-controls="settings" aria-selected="false" tabindex="-1">설정</button>
         </nav>
       </header>
       <main>
@@ -457,6 +471,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           <article class="box prediction-comparison"><h2>이전 난방 예측 이력</h2><p>자체 저장된 최근 난방 5회 · 오차 = 예상 − 실제</p><p class="prediction-comparison-status" role="status"></p><div class="prediction-history-rows"></div><button class="prediction-history-refresh">새로고침</button></article>
         </section>
         <section id="learning" role="tabpanel" aria-labelledby="tab-learning" hidden></section>
+        <section id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden></section>
       </main>`;
     // Group each forecast value once and keep supporting evidence expandable; related: runtime.py.
     const predictionRoot = this.shadowRoot.querySelector("#prediction");
@@ -717,6 +732,12 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.syncRoomActions();
     this.startGraphLifecycle();
     this.shadowRoot.getElementById("room").addEventListener("change", (event) => {
+      // Protect pending edits across room switches. Related: drawOptions, curve_api.py.
+      if (this.optionsView?.dirty && (this.optionsView.busy || !window.confirm(this.panelEnglish
+          ? "Discard unsaved settings and switch rooms?" : "저장하지 않은 설정을 버리고 방을 변경할까요?"))) {
+        event.target.value = this.selectedEntry;
+        return;
+      }
       this.selectedEntry = event.target.value;
       this.commandMessage = "";
       this.renderState();
@@ -894,6 +915,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       room.replaceChildren(...options.map((item) => new Option(item.label, item.value)));
     }
     room.value = this.selectedEntry || "";
+    this.syncOptions();
     room.disabled = !entries.length || this.commandBusy;
     const entry = entries.find((item) => item.unique_id === this.selectedEntry);
     const state = entry && states[entry.entity_id];
@@ -3098,8 +3120,170 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.toggleAttribute("narrow", Boolean(value));
   }
 
+  // Keep edits scoped to the selected config entry. Related: curve_api.py, config_flow.py.
+  syncOptions(force=false) {
+    const root = this.shadowRoot.getElementById("settings");
+    if (!root) return;
+    const id = this.registry.find(item => item.unique_id === this.selectedEntry)?.config_entry_id;
+    if (!this._hass?.user?.is_admin || !id) {
+      this.optionsView = null;
+      root.textContent = !id ? "방을 선택하세요." : "관리자만 설정을 변경할 수 있습니다.";
+      return;
+    }
+    if (this.optionsView?.id !== id) this.optionsView = null;
+    if (this.activeTab !== "settings" || (!force && this.optionsView)) return;
+    const view = this.optionsView = {id};
+    root.textContent = "설정을 불러오는 중…";
+    this.requestOptions(root, view);
+  }
+
+  async requestOptions(root, view, payload={}) {
+    view.busy = true;
+    const retry = () => this.syncOptions(true);
+    try {
+      const data = await this._hass.callWS({type:"adaptive_floor_heating/panel_options", entry_id:view.id, ...payload});
+      if (view !== this.optionsView) return;
+      if (data.error) {
+        view.fail(data.error);
+        return;
+      }
+      this.drawOptions(root, view, data, !!payload.changes);
+    } catch {
+      if (view !== this.optionsView) return;
+      if (view.fail) view.fail("connection");
+      else {
+        root.textContent = "설정을 불러오지 못했습니다.";
+        const button = document.createElement("button");
+        button.textContent = "다시 불러오기";
+        button.onclick = retry;
+        root.append(button);
+      }
+    } finally {
+      view.busy = false;
+    }
+  }
+
+  // Build controls from server limits and render entity names as text. Related: panel.en.js.
+  drawOptions(root, view, {numbers, sensors, values}, saved) {
+    const groups = [
+      ["온도 제어", "목표 온도를 기준으로 난방 시작과 정지 편차를 조절합니다.",
+        {cold_tolerance:"난방 시작 편차", hot_tolerance:"AUTO 정지 편차", heat_hot_tolerance:"HEAT 정지 편차"}],
+      ["운전 시간", "시간은 분 단위입니다. 배율은 장시간 난방 후 대기시간에 적용됩니다.",
+        {minimum_on_time:"최소 가동시간", initial_maximum_on_minutes:"최대 연속 가동시간", minimum_off_time:"최소 정지시간", minimum_off_multiplier:"최소 정지시간 배율"}],
+      ["프리셋 온도", "재실과 외출 시 사용할 목표 온도입니다.",
+        {home_temperature:"재실 (HOME)", away_temperature:"외출 (AWAY)"}],
+      ["보호 설정", "온도 보고 한도와 난방기 통신이 끊겼을 때의 학습 유예 시간을 설정합니다.",
+        {sensor_timeout:"온도 보고 간격 한도", heater_unavailable_grace:"통신 끊김 학습 유예"}],
+      ["기존 온도조절기", "정지와 가동 시 기기에 보낼 온도와 응답 대기시간입니다.",
+        {climate_low:"하한 (OFF)", climate_high:"상한 (ON)", climate_command_wait:"명령 확인 대기시간"}],
+      ["센서 연결", "실내 온도는 필수입니다. 내일 출근일은 오늘과 다른 센서를 선택하세요.",
+        {temperature_sensor:"실내 온도", outdoor_temperature_sensor:"실외 온도", sunrise_weather_entity:"일출 학습용 날씨", workday_sensor:"오늘 출근일", tomorrow_workday_sensor:"내일 출근일"}],
+    ];
+    root.replaceChildren();
+    const add = (parent, tag, text="") => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      parent.append(el);
+      return el;
+    };
+    const grid = add(root,"div");
+    grid.className = "option-grid";
+    const fields = {};
+    const actions = add(root,"div");
+    actions.className = "box option-actions";
+    const status = add(actions,"span",saved ? "설정을 저장했습니다." : "");
+    status.setAttribute("role","status");
+    const cancel = add(actions,"button","취소");
+    const save = add(actions,"button","저장하기");
+    cancel.disabled = save.disabled = true;
+    cancel.onclick = () => this.syncOptions(true);
+    const changes = {};
+    for (const [title, hint, labels] of groups) {
+      if (!Object.keys(labels).some(key => key in values)) continue;
+      const card = add(grid,"article");
+      card.className = "box";
+      add(card,"h2",title);
+      add(card,"small",hint);
+      for (const [key, label] of Object.entries(labels)) {
+        if (!(key in values)) continue;
+        const row = add(card,"label");
+        const name = add(row,"span",label);
+        let input, unit = "";
+        if (sensors[key]) {
+          input = add(row,"select");
+          const {domain, device_class} = sensors[key];
+          if (key !== "temperature_sensor") input.add(new Option("연결 안 함",""));
+          for (const [id,state] of Object.entries(this._hass.states)) {
+            if (!id.startsWith(domain+".") || (device_class && state.attributes?.device_class !== device_class)) continue;
+            input.add(new Option(state.attributes?.friendly_name ? state.attributes.friendly_name+" · "+id : id,id));
+          }
+          input.value = values[key] || "";
+          if (values[key] && !input.value) input.add(new Option(values[key],values[key],true,true));
+        } else {
+          const [,min,max,step,suffix] = numbers.find(item => item[0] === key);
+          unit = suffix;
+          const controls = add(row,"span");
+          const minus = add(controls,"button","−");
+          input = add(controls,"input");
+          input.type = "number";
+          input.required = true;
+          input.step = "any";
+          if (min != null) input.min = Math.min(min,values[key]);
+          if (max != null) input.max = max;
+          input.value = values[key];
+          const plus = add(controls,"button","+");
+          add(controls,"span",unit);
+          for (const [button,sign] of [[minus,-1],[plus,1]]) {
+            button.setAttribute("aria-label",label+" "+button.textContent);
+            button.onclick = event => {
+              event.preventDefault();
+              const next = (input.valueAsNumber || 0) + sign*(unit === "min" ? 1 : step);
+              input.value = Number(Math.max(input.min || -Infinity,Math.min(input.max || Infinity,next)).toFixed(2));
+              input.oninput();
+            };
+          }
+        }
+        input.name = key;
+        if (key === "temperature_sensor") input.required = true;
+        fields[key] = {input,name,unit};
+        input.oninput = () => {
+          const value = sensors[key] ? input.value || null : input.valueAsNumber;
+          if (value === values[key]) delete changes[key];
+          else changes[key] = value;
+          row.classList.toggle("changed",key in changes);
+          view.dirty = !!Object.keys(changes).length;
+          cancel.disabled = save.disabled = !view.dirty;
+          status.textContent = view.dirty ? "저장하지 않은 변경사항이 있습니다." : "";
+        };
+      }
+    }
+    view.fail = key => {
+      grid.inert = false;
+      cancel.disabled = false;
+      save.disabled = key === "stale";
+      status.textContent = key === "stale" ? "다른 화면에서 설정이 변경되었습니다. 취소를 눌러 다시 불러오세요."
+        : key === "connection" ? "저장 결과를 확인하지 못했습니다. 취소를 눌러 다시 불러오세요." : "입력값과 연결 기기 상태를 확인하세요.";
+      fields[key]?.input.focus();
+    };
+    save.onclick = () => {
+      if (view.busy || !Object.values(fields).every(({input}) => input.reportValidity())) return;
+      const summary = Object.entries(changes).map(([key,value]) => {
+        const {name,unit} = fields[key];
+        return name.textContent+"   "+(values[key] ?? "—")+" → "+(value ?? "—")+" "+unit;
+      });
+      const warning = this.panelEnglish ? "Save changes? Heating may pause during reload." : "저장할까요? 설정을 다시 불러오는 동안 난방이 일시 중단될 수 있습니다.";
+      if (!window.confirm([this.shadowRoot.getElementById("room").selectedOptions[0]?.text, ...summary, "", warning].join("\n"))) return;
+      grid.inert = save.disabled = cancel.disabled = true;
+      status.textContent = "저장 중…";
+      this.requestOptions(root,view,{changes,previous:values});
+    };
+    view.dirty = false;
+  }
+
   selectTab(name) {
+    const refresh = this.activeTab !== name && !this.optionsView?.dirty && !this.optionsView?.busy;
     this.activeTab = name;
+    if (name === "settings") this.syncOptions(refresh);
     this.syncRoomActions();
     this.shadowRoot.querySelectorAll("[role=tab]").forEach((tab) => {
       const selected = tab.dataset.tab === name;

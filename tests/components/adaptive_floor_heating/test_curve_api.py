@@ -10,13 +10,20 @@ from unittest.mock import AsyncMock, Mock, patch
 from custom_components.adaptive_floor_heating.const import DOMAIN
 from custom_components.adaptive_floor_heating.curve_api import (
     curve_snapshot, get_curve_cycles, get_curve_memory, get_operation_history,
-    heating_curve_preview, register_curve_api,
+    heating_curve_preview, register_curve_api, handle_panel_options,
 )
 from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
 from custom_components.adaptive_floor_heating.curve_memory import Bucket
 
 
 class CurveApiTests(unittest.TestCase):
+    # Reject non-admin reads and writes before entry lookup. Related: curve_api.py.
+    def test_options_require_admin(self):
+        connection = Mock()
+        connection.user.is_admin = False
+        asyncio.run(handle_panel_options(None, connection, {"id": 1}))
+        connection.send_error.assert_called_once_with(1, "unauthorized", "Administrator required")
+
     def setUp(self):
         self.model = CurveStandards()
         memory = self.model.memory["WARM_HEATING"]
@@ -155,9 +162,9 @@ class CurveApiTests(unittest.TestCase):
         with patch.dict(sys.modules, {"homeassistant.components": components, "homeassistant.core": core, "homeassistant.helpers": helpers}):
             register_curve_api(hass)
             register_curve_api(hass)
-        self.assertEqual(websocket.async_register_command.call_count, 3)
+        self.assertEqual(websocket.async_register_command.call_count, 4)
         self.assertEqual([call.args[1] for call in websocket.async_register_command.call_args_list],
-                         [get_curve_memory, get_curve_cycles, get_operation_history])
+                         [get_curve_memory, get_curve_cycles, get_operation_history, handle_panel_options])
 
     # Ensure diagnostic reads cannot bypass entity authorization; related: curve_api.py, curve_storage.py.
     def test_cycles_permission_ownership_filters_and_storage_errors(self):

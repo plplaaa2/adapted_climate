@@ -335,6 +335,43 @@ const fs = require("node:fs");
     assert.equal(await panel.locator(".learning-migration").count(), 0);
     await panel.getByRole("tab",{name:"학습 분석",exact:true}).focus();
     await page.keyboard.press("ArrowRight");
+    // Test keyboard navigation and admin option drafts. Related: panel.js, curve_api.py.
+    const settings = panel.locator("#settings");
+    assert.match(await settings.textContent(), /관리자/);
+    await page.evaluate(() => {
+      const callWS = window.hass.callWS;
+      window.panel.hass = {...window.hass,user:{is_admin:true},callWS:async query => {
+        if (query.type !== "adaptive_floor_heating/panel_options") return callWS(query);
+        if (query.changes) {
+          window.optionSave = query;
+          if (!window.retrySave) return {error:"minimum_on_time"};
+        }
+        return {numbers:[["minimum_on_time",0,60,0.01,"min"]],sensors:{},
+          values:{minimum_on_time:query.changes?.minimum_on_time ?? 5}};
+      }};
+    });
+    await page.setViewportSize({width:320,height:800});
+    const timer = settings.locator("input");
+    await settings.getByText("+",{exact:true}).click();
+    assert.equal(await timer.inputValue(),"6");
+    assert.ok(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    page.once("dialog",dialog=>dialog.dismiss());
+    await panel.locator("#room").selectOption("living_climate");
+    assert.equal(await panel.locator("#room").inputValue(),"bedroom_climate");
+    assert.equal(await timer.inputValue(),"6");
+    for (const retry of [false,true]) {
+      await page.evaluate(value=>window.retrySave=value,retry);
+      page.once("dialog",dialog=>dialog.accept());
+      await settings.getByText("저장하기",{exact:true}).click();
+      assert.equal(await timer.inputValue(),"6");
+      assert.match(await settings.textContent(),retry ? /저장했습니다/ : /입력값/);
+    }
+    assert.equal(await page.evaluate(()=>window.optionSave.entry_id),"bedroom");
+    await panel.locator("#room").selectOption("living_climate");
+    assert.equal(await timer.inputValue(),"5");
+    await panel.locator("#room").selectOption("bedroom_climate");
+    await panel.locator("#tab-settings").focus();
+    await page.keyboard.press("ArrowRight");
     assert.equal(await panel.getByRole("tabpanel").getAttribute("id"), "dashboard");
     await page.keyboard.press("Home");
     for (const width of [1024,700,360,320]) {
