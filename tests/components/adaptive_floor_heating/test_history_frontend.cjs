@@ -43,7 +43,7 @@ const path = require("node:path");
     assert.equal(command.type,"history/history_during_period");
     assert.deepEqual(command.entity_ids,["climate.living"]);
     assert.equal(command.significant_changes_only,false);assert.equal(command.no_attributes,false);assert.equal(command.minimal_response,false);
-    assert.equal(Date.parse(command.end_time)-Date.parse(command.start_time),6*3600000);
+    assert.equal(Date.parse(command.end_time)-Date.parse(command.start_time),12*3600000);
     assert.equal(await graph.locator("svg [data-heater=true]").count(),1);
     assert.equal(await graph.locator("svg [data-heater=unknown]").count(),1);
     const trace=await graph.locator("[data-series=current]").getAttribute("d");
@@ -54,6 +54,18 @@ const path = require("node:path");
     const bounds=await graph.locator("svg").boundingBox();
     await page.mouse.move(bounds.x+bounds.width*.5,bounds.y+80);
     assert.match(await graph.locator(".graph-detail").textContent(),/실내/);
+    // Check visible observations and independent tab periods. Related: panel.js.
+    assert.match(await graph.locator(".plot-tip").innerText(),/실내.*\n목표.*\n히터/);
+    assert.equal(await graph.locator('[data-edge]').count(),2);
+    assert.equal(await graph.locator('[data-series="heating-span"]').count(),1);
+    assert.equal(await graph.locator(".history-period").inputValue(),"12");
+    assert.equal(await panel.locator("#dashboard .overview > article").count(),3);
+    assert.ok(await graph.evaluate(el=>el.offsetWidth===el.parentElement.clientWidth));
+    await panel.locator('[data-analysis="prediction"]').click();
+    await page.waitForFunction(()=>window.panel.historyStatus==="ready" && window.panel.historyHours===6);
+    assert.equal(await page.evaluate(()=>{const c=window.calls.at(-1);return Date.parse(c.end_time)-Date.parse(c.start_time);}),6*3600000);
+    await panel.locator("#tab-dashboard").click();
+    await page.waitForFunction(()=>window.panel.historyStatus==="ready" && window.panel.historyHours===12);
     // Forecast comes from the live predictor, never old OFF snapshots or inferred curves.
     await page.evaluate(()=>{
       const attrs=window.hass.states["climate.living"].attributes;
@@ -151,13 +163,14 @@ const path = require("node:path");
       const attrs=window.hass.states["climate.bedroom"].attributes,t=Date.now()/1000;
       attrs.off_prediction=null;
       attrs.last_off_prediction={off_at:t-1800,off_model:"runtime",predictions:{curve:23.2}};
-      attrs.last_peak_comparison={off_at:t-7200,off_model:"hybrid",actual_peak:23.4,predictions:{curve:23.2},errors:{curve:-.2}};
+      attrs.last_peak_comparison={off_at:t-7200,peak_at:t-3600,off_model:"hybrid",actual_peak:23.4,predictions:{curve:23.2},errors:{curve:-.2}};
       attrs.last_cooling_prediction={model:"cooling",status:"ready",peak_at:t-600,generated_at:t,temperature:23.4,trajectory:[[0,0],[5,-.1],[10,-.2]]};
       attrs.heating_prediction_info={model:"runtime",planned_minutes:40,planned_off_at:t-1200};
       window.panel.hass={...window.hass};
     });
     assert.equal(await graph.locator('[data-series="peak-reference"]').count(),1);
     assert.equal(await graph.locator('[data-series="cooling-prediction"]').count(),1);
+    assert.equal(await graph.locator('[data-point="actual-peak"]').count(),1);
     assert.match(await graph.locator(".graph-detail").textContent(),/최고점 확정 시 저장한 공통 냉각 예측/);
     assert.equal(await graph.locator('[data-series="forecast"]').count(),0);
     assert.match(await graph.locator(".graph-detail").textContent(),/실제−예상 0.20/);
@@ -187,6 +200,8 @@ const path = require("node:path");
     assert.equal(await info.getAttribute("hidden"),"");
     assert.doesNotMatch(await info.textContent(),/5분 연장/);
     if(process.argv[3])await graph.screenshot({path:process.argv[3]+".saved.png"});
+    await graph.locator(".history-period").selectOption("12");
+    await page.waitForFunction(()=>window.panel.historyStatus==="ready" && window.panel.historyHours===12);
     // A saved OFF peak ends at the next confirmed ON and a scalar hybrid forecast stays in the text summary.
     await page.evaluate(()=>{
       const attrs=window.hass.states["climate.bedroom"].attributes;
@@ -222,12 +237,52 @@ const path = require("node:path");
       attrs.hybrid_control_support={reason:"INSUFFICIENT_DURATION_SUPPORT"};
       window.panel.hass={...window.hass};
     });
-    assert.equal(await graph.locator('[data-series="initial-stop-plan"]').count(),0);
+    assert.equal(await graph.locator('[data-series="initial-stop-plan"]').count(),1);
     assert.match(await graph.locator(".graph-detail").textContent(),/초기 예약.*가동합산 보류/);
+    // A future extension keeps the initial time fixed. Related: predictive_off_control.py.
+    await page.waitForFunction(()=>window.panel.historyStatus==="ready");
+    const initial = graph.locator('[data-series="initial-stop-plan"]');
+    const revised = graph.locator('[data-series="revised-stop-plan"]');
+    assert.equal(await revised.count(),0);
+    const original = Number(await initial.getAttribute("data-time"));
+    await page.evaluate(()=>{
+      const attrs=window.hass.states["climate.bedroom"].attributes;
+      attrs.runtime_off_plan={planned_off_at:window.panel.historyEnd/1000+4320,extension_minutes:12,original_planned_minutes:60,planned_minutes:72};
+      attrs.off_prediction.peak_forecast={kind:"weighted_residual_v1",temperature:22.6,base_residual:.5,predicted_peak:23.1,nearby_samples:7};
+      const t=window.panel.historyEnd;
+      window.panel.historyRows=[
+        [-720,22.9,false],[-650,22.7,false],[-580,22.5,true],[-550,22.6,true],[-520,22.8,false],
+        [-480,23.1,false],[-430,23.3,false],[-360,23.2,false],[-310,23,false],[-250,22.8,false],
+        [-180,22.6,false],[-120,22.4,true],[-90,22.5,true],[-60,22.7,false],[-30,22.8,false],[-12,22.6,true],
+      ].map(([minute,current,heater])=>({time:t+minute*60000,current,heater,target:23}));
+      attrs.last_peak_comparison={peak_at:t/1000-430*60,off_at:t/1000-520*60,actual_peak:23.3};
+      attrs.last_cooling_prediction=null;
+      window.panel.hass={...window.hass};
+    });
+    assert.equal(await graph.locator('[data-series="live-peak-level"]').count(),1);
+    assert.match(await panel.locator(".forecast-values").textContent(),/예상 잔열 상승\+0.5 °C/);
+    assert.equal(Number(await initial.getAttribute("data-time")),original);
+    assert.equal(Number(await revised.getAttribute("data-time"))-original,720000);
+    assert.match(await revised.textContent(),/수정.*\+12분/);
+    for (const width of [1280,320]) {
+      await page.setViewportSize({width,height:1200});
+      await page.waitForFunction(()=>{const chart=window.panel.shadowRoot.querySelector("#dashboard .history-chart");return chart.querySelector("svg")?.viewBox.baseVal.width===chart.clientWidth;});
+      const labels=await graph.locator("text.plot-label").evaluateAll(nodes=>nodes.map(n=>n.getBoundingClientRect().toJSON()));
+      assert.ok(labels.every(r=>r.left>=0 && r.right<=width));
+      assert.ok(labels[1].bottom<=labels[0].top);
+      if(process.argv[3])await graph.screenshot({path:process.argv[3]+".plan-"+width+".png"});
+    }
+    assert.equal(await page.evaluate(()=>{
+      const panel=window.panel;
+      const decision=panel.historyEnd/1000-1200;
+      const record={decision_forecast:{generated_at:decision},off_at:decision+20,advance_minutes:2,off_control:{planned_minutes:40,extension_minutes:3}};
+      const [plan]=panel.stopPlans({last_off_prediction:record},false);
+      return plan.final===(decision+120)*1000 && plan.final-plan.initial===180000;
+    }),true);
     await page.evaluate(()=>{window.hass.connection.connected=false;window.panel.hass={...window.hass};});
     assert.equal(await graph.locator("svg").count(),0);
     await page.evaluate(()=>window.panel.remove());
     assert.deepEqual(errors,[]);
-    console.log("PASS: full-attribute query, compressed/ordinary history, seed and dedup, unavailable gaps, ON/unknown bands, pointer details, 6/24-hour periods, dashboard history, stale-response race, responsive SVG, empty/error/retry and disconnect cleanup.");
+    console.log("PASS: full-attribute query, compressed/ordinary history, seed and dedup, unavailable gaps, ON/unknown bands, pointer details, 12/24-hour dashboard and independent prediction periods, revised stops, dashboard history, stale-response race, responsive SVG, empty/error/retry and disconnect cleanup.");
   } finally {await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

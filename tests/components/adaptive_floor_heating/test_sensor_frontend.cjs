@@ -45,10 +45,14 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await panel.locator("[data-sensor-phase=learning]").count(),0);
   assert.equal(await panel.locator("[data-sensor-phase=prediction]").count(),0);
   assert.equal(await panel.locator('input[role="switch"][aria-label="예측 ON"]').count(),1);
-  assert.equal(await panel.locator('[data-learning-summary="accepted"]').textContent(),"난방 6회 · 냉각 6구간");
-  assert.equal(await panel.locator('[data-learning-summary="outdoor-range"]').textContent(),"-5.0 ~ 10.0 °C");
-  assert.equal(await panel.locator('[data-learning-summary="validation"]').textContent(),"2회 · 평균 절대오차 0.30 °C");
-  assert.match(await panel.locator('dt:has(+ [data-learning-summary="validation"])').textContent(),/최근 예측 비교/);
+  // Dashboard counts use the same accepted records as learning analysis. Related: panel.js.
+  await page.evaluate(()=>{
+    window.panel.learningData={curves:{WARM_HEATING:{accepted:6,rejected:99},COOLING:{accepted:0,rejected:20}}};
+    window.panel.drawCycleAnalysis(true);
+  });
+  assert.deepEqual(await panel.locator(".accepted-counts dd").allTextContents(),["6회","—","0회","—","—"]);
+  assert.equal(await panel.locator("#dashboard [data-dashboard-history]").count(),0);
+  assert.equal(await panel.locator(".forecast-phase").textContent(),await panel.locator('#prediction [data-prediction=observation]').textContent());
   assert.equal(await panel.locator(".sensor-roles>span.is-active").count(),0);
   assert.equal(await panel.locator('.sensor-roles>span[aria-current="step"]').count(),0);
   await page.evaluate(()=>{window.hass.states["sensor.prediction"].attributes.observation_status="idle";window.hass.states["sensor.prediction"].attributes.learning_status="applied";window.hass.states["sensor.prediction"].attributes.prediction_status="completed";window.panel.hass={...window.hass};});
