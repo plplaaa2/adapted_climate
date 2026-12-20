@@ -172,6 +172,8 @@ const fs = require("node:fs");
     assert.match(await controls.locator(".departure-status").textContent(), /휴일 · 예측 ON 보류 · 09:20/);
     assert.equal(await controls.locator('[data-sunrise-time="departure_time"]').inputValue(), "08:00:00");
     assert.equal(await savingStatus.textContent(),"꺼짐");
+    assert.equal(await start.isVisible(),false);
+    assert.equal(await end.isVisible(),false);
     await page.evaluate(() => {
       window.hass.states["climate.renamed"].attributes.start_prediction = {status:"disabled"};
       window.hass.states["climate.renamed"].attributes.morning_saving = {
@@ -192,6 +194,8 @@ const fs = require("node:fs");
       window.panel.hass={...window.hass};
     });
     assert.equal(await savingStatus.textContent(),"예약 대기");
+    assert.equal(await start.isVisible(),true);
+    assert.equal(await end.isVisible(),true);
     await page.evaluate(() => {
       window.hass.states["climate.renamed"].attributes.sunrise_saving_active=true;
       window.panel.hass={...window.hass};
@@ -257,6 +261,11 @@ const fs = require("node:fs");
     });
     assert.match(await start.inputValue(),/^04:15/);
     assert.equal(await end.isDisabled(),true);
+    assert.equal(await start.isVisible(),false);
+    await page.evaluate(() => {
+      window.hass.states["climate.custom_living"].attributes.sunrise_saving_enabled=true;
+      window.panel.hass={...window.hass};
+    });
     await start.fill("04:30:00");
     await controls.getByRole("button",{name:"시작 시각 저장"}).click();
     await page.waitForFunction(() => !window.panel.commandBusy);
