@@ -279,6 +279,84 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.doesNotMatch(await sum.textContent(),/가동시간별 잔열/);
   assert.equal(await field("planned-end").textContent(),"해당 없음");
   assert.match(await panel.locator(".prediction-explanation").textContent(),/가중평균/);
+  // Cover a new installation, inactive predictions and interrupted learning. Related: curve_api.py, panel.js.
+  const prediction=panel.locator("#prediction");
+  const on=prediction.locator('[data-direction="on"]'),off=prediction.locator('[data-direction="off"]');
+  await page.evaluate(()=>{
+    const attrs=window.hass.states["climate.room"].attributes;
+    Object.assign(attrs,{heater_confirmed_on:false,heater_command_pending:null,prediction_on:true,off_prediction:null,last_off_prediction:null,
+      runtime_off_plan:null,heating_prediction_info:null,hybrid_control_support:null,learning_summary:{normal_heating_cycles:0},
+      start_prediction:{status:"insufficient_data",reason:"insufficient_regular_samples",sample_count:0,required_runtime_samples:3,threshold:22.5}});
+    const call=window.hass.callWS;
+    window.snapshot={status:"ready",common_on:[],curves:{}};
+    window.hass.callWS=async request=>{
+      if(request.type==="adaptive_floor_heating/curve_memory"){
+        if(window.failLearning)throw Error("read failure");
+        return window.snapshot;
+      }
+      if(request.type==="adaptive_floor_heating/curve_cycles")return {status:"ready",cycles:[],accuracy:{count:0,mean_absolute_error:0}};
+      return call(request);
+    };
+    window.panel.hass={...window.hass};
+  });
+  await page.waitForFunction(()=>window.panel.learningStatus==="ready" && window.panel.predictionHistoryStatus==="ready");
+  assert.match(await on.innerText(),/학습 부족/);
+  assert.match(await on.innerText(),/0 \/ 3회/);
+  assert.doesNotMatch(await on.innerText(),/예상 최저 온도/);
+  assert.match(await off.innerText(),/난방 시작 후 판단/);
+  assert.match(await prediction.locator(".common-notice").innerText(),/아직 공통/);
+  assert.equal(await prediction.locator(".common-on svg").count(),0);
+  assert.equal(await prediction.locator("[data-accuracy=mae]").innerText(),"비교 기록 없음");
+  assert.doesNotMatch(await prediction.innerText(),/NaN|undefined|23\.9 °C/);
+  await page.evaluate(async()=>{window.failLearning=true;await window.panel.loadLearning();});
+  assert.match(await prediction.locator(".common-notice").innerText(),/조회 실패/);
+  await page.evaluate(async()=>{
+    window.failLearning=false;
+    window.snapshot={status:"unavailable"};
+    await window.panel.loadLearning();
+    window.hass.states["climate.room"].attributes.prediction_on=false;
+    window.panel.hass={...window.hass};
+  });
+  assert.match(await prediction.locator(".common-notice").innerText(),/저장소/);
+  assert.match(await on.innerText(),/꺼짐/);
+  await page.evaluate(()=>{
+    const attrs=window.hass.states["climate.room"].attributes;
+    attrs.current_temperature=null;
+    window.panel.hass={...window.hass};
+  });
+  assert.match(await on.innerText(),/온도 확인 불가/);
+  await page.evaluate(()=>{
+    const attrs=window.hass.states["climate.room"].attributes;
+    Object.assign(attrs,{current_temperature:22.7,prediction_on:true,control_state:"WAIT_MIN_OFF",
+      start_prediction:{status:"start",command:"buffered",predicted_minimum:22.4,threshold:22.5,cooling_delta:-.3,response_delay_minutes:15}});
+    window.panel.hass={...window.hass};
+  });
+  assert.match(await on.innerText(),/시작 조건 충족/);
+  assert.match(await on.innerText(),/22.70 °C − 0.30 °C ≈ 22.40 °C/);
+  assert.match(await on.innerText(),/시작 명령 보류/);
+  await page.evaluate(()=>{
+    const attrs=window.hass.states["climate.room"].attributes;
+    Object.assign(attrs,{heater_confirmed_on:true,control_state:"HEATING",prediction_on:true,current_temperature:22.7,
+      start_prediction:{status:"heating"},active_off_model:"hybrid",
+      start_learning:{comparisons:6,mae:.12,last:{actual_minimum:22.35,request:{predicted_minimum:22.4}}},
+      off_prediction:{model:"curve",off_model:"hybrid",predicted_peak:23.2,elapsed_heating_minutes:30,
+        peak_forecast:{kind:"weighted_residual_v1",temperature:22.7,base_residual:.5,predicted_peak:23.2,nearby_samples:6}},
+      runtime_off_plan:{planned_off_at:1791002700,planned_minutes:45,original_planned_minutes:40,extension_minutes:5,common_extension:5,common_gap:.22},
+      hybrid_control_support:{action:"extend_plan",comparable_cycles:6,forecast_available:true}});
+    window.snapshot={status:"ready",curves:{},active_heating:{baseline:22.4,rises:[0,0,.1,.2,.3,.3]},
+      common_on:[.02,.05,.16,.28,.42,.52,.69,.77,.88].map((rise,index)=>({index,rise:rise+.02,observed_mean:rise,samples:6}))};
+    window.panel.hass={...window.hass};
+  });
+  await page.waitForFunction(()=>window.panel.learningStatus==="ready");
+  assert.match(await off.innerText(),/예약 연장/);
+  assert.match(await off.innerText(),/수정 종료 예약/);
+  assert.match(await prediction.locator(".common-result").textContent(),/− 평균-0.22 °C/);
+  assert.equal(await prediction.locator(".common-on svg path").count(),3);
+  for(const width of [360,1280]){
+    await page.setViewportSize({width,height:1200});
+    assert.ok(await prediction.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    if(process.argv[3])await prediction.screenshot({path:process.argv[3]+".prediction-"+width+".png",style:"header{position:static!important}"});
+  }
   await panel.getByRole("tab",{name:"대시보드",exact:true}).click();
   for(const width of [320,1280]){await page.setViewportSize({width,height:1100});assert.equal(await panel.locator("#dashboard").evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);}
   if(process.argv[3]){

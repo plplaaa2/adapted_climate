@@ -57,7 +57,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await dashboard("peak").textContent(),"미확정");
   assert.match(await dashboard("change").textContent(),/22.7 °C → 22.2 °C \(-0.5 °C\)/);
   assert.match(await dashboard("result").textContent(),/제외 · 최고점 확인 전 재난방/);
-  assert.match(await panel.locator(".prediction-history-rows summary").first().textContent(),/예상 23.1 °C → 실제 미확정.*최고점 확인 전 재난방/);
+  assert.match(await panel.locator(".prediction-history-rows summary").first().textContent(),/최고점 확인 전 재난방.*예상23.1 °C실제미확정/);
   assert.match(await panel.locator('[data-cycle-chart="duration"]').textContent(),/26\.1/);
   await page.evaluate(()=>{
     window.panel.predictionHistory.cycles.at(-1).analysis={sunrise_peak_excess:{predicted_peak:23.049044}};
@@ -77,8 +77,9 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await panel.locator('dd[data-model-accuracy="residual_coverage"]').textContent(),"예측 3회 · 보류 1회");
   assert.equal(await panel.locator('dd[data-model-accuracy="hybrid"]').textContent(),"0.30 °C · 2회");
   assert.match(await panel.locator('dd[data-model-accuracy="hybrid_summary"]').textContent(),/기존 0.30 · 요약 학습 0.10 °C · 1회/);
-  assert.match(await panel.locator(".prediction-history-rows summary").first().innerText(),/예상 23.5 °C → 실제 23.2 °C · 오차 \+0.30 °C/);
-  assert.match(await panel.locator(".prediction-history-rows summary").nth(1).innerText(),/예상 기록 없음/);
+  const columns=panel.locator(".prediction-history-rows summary").first().locator("span");
+  assert.deepEqual((await columns.allTextContents()).slice(2),["예상23.5 °C","실제23.2 °C","오차+0.30 °C"]);
+  assert.match(await panel.locator(".prediction-history-rows summary").nth(1).textContent(),/예상기록 없음/);
   assert.equal(await panel.locator("#prediction > article:last-child").getAttribute("class"),"box prediction-comparison");
   assert.equal(await panel.locator('[data-prediction="curve-peak"]').count(),0);
   await panel.locator(".prediction-history-rows summary").first().click();
@@ -93,7 +94,9 @@ const assert=require("node:assert/strict"),path=require("node:path");
         planned_minutes:98.9,forecast_available:false}}});
     window.panel.hass={...window.hass};
   });
+  await panel.locator(".previous-stop > summary").click();
   assert.match(await panel.locator('[data-prediction="last-off-decision"]').innerText(),/98\.9분.*기존 OFF 계획에 따라 정지.*잔열 예측 보류/);
+  await panel.locator(".previous-stop > summary").click();
   await page.evaluate(()=>{
     const attributes=window.hass.states["climate.room"].attributes;
     Object.assign(attributes,{heater_confirmed_on:true,active_off_model:"hybrid",
@@ -102,6 +105,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
       hybrid_control_support:{action:"early_off",comparable_cycles:3,forecast_available:true}});
     window.panel.hass={...window.hass};
   });
+  await panel.locator('[data-direction="off"] > details').first().locator("summary").click();
   assert.match(await panel.locator('[data-prediction="planned-end"]').innerText(),/2026/);
   assert.match(await panel.locator('[data-prediction="off-decision"]').innerText(),/예정 시각보다 일찍 정지 · 유사 사례 3회/);
   await page.evaluate(()=>{window.hass.config.unit_system.temperature="°F";window.panel.hass={...window.hass};});

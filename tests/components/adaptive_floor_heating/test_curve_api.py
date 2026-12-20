@@ -47,6 +47,21 @@ class CurveApiTests(unittest.TestCase):
         curve["current"][0]["delta"] = 999
         self.assertEqual(self.model.memory["WARM_HEATING"].dump(), before)
 
+    # Incomplete observations cannot be presented as a continuous rise. Related: curve_api.py.
+    def test_active_heating_curve_is_detached_and_requires_verified_on(self):
+        cycle = SimpleNamespace(off_at=None, invalid_reason=None, baseline=22.4,
+                                heating_buckets={0: .1, 1: -.05, 3: .4})
+        self.runtime.curve_tracker = SimpleNamespace(cycle=cycle)
+        self.runtime.actuator = SimpleNamespace(observed=True)
+        active = curve_snapshot(self.runtime)["active_heating"]
+        self.assertEqual(active, {"baseline": 22.4, "rises": [.1, .05]})
+        cycle.heating_buckets.clear()
+        self.assertEqual(active["rises"], [.1, .05])
+        self.assertEqual(curve_snapshot(self.runtime)["active_heating"]["rises"], [])
+        for observed, off_at, invalid in [(False, None, None), (True, 100, None), (True, None, "GAP")]:
+            self.runtime.actuator.observed, cycle.off_at, cycle.invalid_reason = observed, off_at, invalid
+            self.assertIsNone(curve_snapshot(self.runtime)["active_heating"])
+
     def test_common_on_snapshot_is_detached(self):
         self.runtime.curve_store.common_on_curve = [{"index": 0, "rise": .3, "samples": 1}]
         result = curve_snapshot(self.runtime, now=1000)

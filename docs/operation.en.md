@@ -43,7 +43,11 @@ When the heater's state is temporarily unknown, the integration holds temperatur
 
 ## Initial learning and predictive control
 
-The **common heating curve** in Learning Analysis shows cumulative temperature changes for complete five-minute intervals while the heater was confirmed ON. It does not group samples by starting or outdoor temperature. If an existing normal-heating long-term curve is available, it contributes one initial reference value to the average, but is not counted as an ON observation. That reference may include post-OFF residual heat. Retained raw buckets from eligible cycles are imported once, and subsequent eligible cycles are accumulated. Already deleted raw observations are not reconstructed. This curve is for reference only and is not used for prediction or shutdown control.
+**Prediction Analysis** shows the evidence behind predictive starts and stops. A start command can be deferred even when the threshold has been reached. Check **Heater status** for confirmation. The panel distinguishes missing learning data from a failed query and leaves error metrics unavailable until comparisons exist.
+
+The **common heating curve** shows cumulative temperature changes for complete five-minute intervals while the heater was confirmed ON. It pools samples across starting and outdoor temperatures. An existing long-term heating curve can contribute one reference value to the average without increasing the observation count. That reference may include residual heat after shutdown. Retained raw intervals from eligible cycles are imported once, and subsequent eligible cycles are accumulated. Deleted observations cannot be reconstructed.
+
+The **observed mean** excludes the long-term reference. When evaluating an extension, the controller uses two consecutive intervals with at least three observations each. **Current run** shows only completed intervals. The latest difference can differ from the lag recorded when an extension was granted.
 
 Regular, Predictive ON and Sunrise Saving heating records and their associated cooling records require a confirmed runtime at least as long as the configured minimum heating time. The required number of completed five-minute heating intervals is `max(2, floor(minimum heating minutes / 5) - 1)`. For example, a 15-minute minimum requires two intervals, while 30 and 32 minutes both require five. Learning Analysis shows the recorded values and thresholds.
 
