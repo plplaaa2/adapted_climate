@@ -1,4 +1,4 @@
-// Verify phase-only state sensor presentation; related: panel.js and sensor.py.
+// Verify dashboard layout and diagnostic states against analysis. Related: panel.js and sensor.py.
 const {chromium}=require(process.argv[2]||"playwright");
 const assert=require("node:assert/strict"),path=require("node:path");
 (async()=>{const browser=await chromium.launch({channel:"msedge",headless:true});try{
@@ -21,6 +21,15 @@ const assert=require("node:assert/strict"),path=require("node:path");
         : command.type==="adaptive_floor_heating/curve_cycles"&&window.previousRuns
           ? {status:"ready",cycles:window.previousRuns} : {status:"unavailable",curves:{}},
       callService:()=>{throw Error("read-only panel issued a command");}};
+    // The overview must not request a separate history for the room thermometer.
+    window.hass.states["sensor.indoor"]={state:"22.4",attributes:{unit_of_measurement:"°C"}};
+    window.hass.states["climate.room"].attributes.temperature_sensor_entity_id="sensor.indoor";
+    window.historyRequests=[];
+    const send=window.hass.callWS;
+    window.hass.callWS=command=>{
+      if(command.type==="history/history_during_period")window.historyRequests.push(command.entity_ids);
+      return send(command);
+    };
     window.panel.hass=window.hass;
     window.hass.states["climate.room"].attributes.learning_summary={normal_heating_cycles:6,cooling_segments:6,excluded_heating_records:12,base_samples:6,base_minimum:3,outdoor_samples:2,outdoor_minimum:4,outdoor_range:[-5,10],reaction_samples:6,reaction_minimum:4,comparison_count:2,mean_absolute_error:.3,last_normal_learning_at:1791000000,last_quality_reason:"INCOMPLETE_PEAK"};
     window.panel.hass={...window.hass};
@@ -38,12 +47,8 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await panel.locator("#prediction [data-prediction=observation]").textContent(),"가동 중 반응 관측");
   assert.equal(await panel.getByRole("combobox",{name:"AUTO 학습 모델",exact:true}).count(),0);
   assert.equal(await panel.locator(".sensor-choice").count(),0);
-  assert.equal(await panel.locator(".sensor-period").count(),1);
-  assert.equal(await panel.locator("[data-sensor-phase=observation]").count(),0);
-  assert.equal(await panel.locator("[data-sensor-phase=initial-learning]").count(),0);
-  assert.equal(await panel.locator(".sensor-roles>span").count(),0);
-  assert.equal(await panel.locator("[data-sensor-phase=learning]").count(),0);
-  assert.equal(await panel.locator("[data-sensor-phase=prediction]").count(),0);
+  assert.equal(await panel.locator(".sensor-period,.sensor-observation,.sensor-chart").count(),0);
+  assert.equal(await panel.locator(".forecast-status").textContent(),"예측 가능");
   assert.equal(await panel.locator('input[role="switch"][aria-label="예측 ON"]').count(),1);
   // Dashboard counts use the same accepted records as learning analysis. Related: panel.js.
   await page.evaluate(()=>{
@@ -53,37 +58,64 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.deepEqual(await panel.locator(".accepted-counts dd").allTextContents(),["6회","—","0회","—","—"]);
   assert.equal(await panel.locator("#dashboard [data-dashboard-history]").count(),0);
   assert.equal(await panel.locator(".forecast-phase").textContent(),await panel.locator('#prediction [data-prediction=observation]').textContent());
-  assert.equal(await panel.locator(".sensor-roles>span.is-active").count(),0);
-  assert.equal(await panel.locator('.sensor-roles>span[aria-current="step"]').count(),0);
+  const checkForecast = async () => {
+    for (const [dashboard,analysis] of [["status","status"],["phase","observation"]]) {
+      assert.equal(await panel.locator(".forecast-"+dashboard).textContent(),
+        await panel.locator('#prediction [data-prediction="'+analysis+'"]').textContent());
+    }
+  };
+  await checkForecast();
   await page.evaluate(()=>{window.hass.states["sensor.prediction"].attributes.observation_status="idle";window.hass.states["sensor.prediction"].attributes.learning_status="applied";window.hass.states["sensor.prediction"].attributes.prediction_status="completed";window.panel.hass={...window.hass};});
-  assert.equal(await panel.locator(".sensor-roles>span.is-active").count(),0);
+  await checkForecast();
   assert.equal(await panel.locator("#prediction [data-prediction=status]").textContent(),"관측 완료");
   assert.equal(await panel.locator("#dashboard [data-value=learning]").textContent(),"학습 반영 완료");
   await page.evaluate(()=>{window.hass.states["sensor.prediction"].attributes.observation_status="fault";window.hass.states["sensor.prediction"].attributes.learning_status="storage_error";window.panel.hass={...window.hass};});
   assert.equal(await panel.locator("#prediction [data-prediction=observation]").textContent(),"오류");
   assert.equal(await panel.locator("#dashboard [data-value=learning]").textContent(),"학습 저장 오류");
   await page.evaluate(()=>{window.hass.connection.connected=false;window.panel.hass={...window.hass};});
-  assert.equal(await panel.locator(".sensor-roles>span.is-error").count(),0);
-  assert.equal(await panel.locator('.sensor-roles>span[aria-current="step"]').count(),0);
+  await checkForecast();
   await page.evaluate(()=>{window.hass.connection.connected=true;window.hass.states["sensor.prediction"].attributes.observation_status="heating_response";window.hass.states["sensor.prediction"].attributes.learning_status="heating";window.hass.states["sensor.prediction"].attributes.prediction_status="ready";window.panel.hass={...window.hass};});
-  // Check held values, exact five-minute deltas and invalid intervals; related: panel.js.
+  // Check both desktop columns and the mobile reading order. Related: panel.js.
   await panel.getByRole("tab",{name:"대시보드",exact:true}).click();
-  const samples=await page.evaluate(()=>{
-    const start=Date.UTC(2026,10,5,0),minute=60000;
-    window.panel.sensorStart=start;window.panel.sensorEnd=start+30*minute;
-    window.panel.sensorStatus="ready";window.panel.sensorUnit="°C";
-    window.panel.sensorRows=[{time:start,value:23},{time:start+7*minute,value:23.1},
-      {time:start+12*minute,value:null},{time:start+13*minute,value:23.1}];
-    window.panel.drawSensorHistory();
-    const path=window.panel.shadowRoot.querySelector('[data-sensor-series="true"]').getAttribute("d");
-    return path.match(/[ML][^ML]+/g).map(part=>({command:part[0],y:Number(part.slice(1).trim().split(/\s+/)[1])}));
+  await page.waitForFunction(()=>window.panel.registryStatus==="ready");
+  await checkForecast();
+  assert.equal(await page.evaluate(()=>window.historyRequests.flat().includes("sensor.indoor")),false);
+  // Exercise a populated forecast and all five accepted counts across breakpoints. Related: panel.js.
+  await page.evaluate(()=>{
+    window.panel.learningData={curves:{
+      WARM_HEATING:{accepted:32,rejected:7}, PREDICTIVE_WARM_HEATING:{accepted:12,rejected:2},
+      COOLING:{accepted:41,rejected:3}, SOLAR_GAIN:{accepted:8,rejected:1}, SUNRISE_HEATING:{accepted:5,rejected:0},
+    }};
+    window.panel.drawCycleAnalysis(true);
+    const attrs=window.hass.states["climate.room"].attributes;
+    attrs.off_prediction.peak_forecast={kind:"weighted_residual_v1",temperature:22.4,base_residual:.7,predicted_peak:23.1,nearby_samples:7};
+    window.panel.hass={...window.hass};
   });
-  assert.equal(samples.length,5,"one interval crossing unavailable is omitted");
-  assert.equal(samples[0].command,"M");assert.equal(samples[1].command,"L");
-  assert.equal(samples[2].command,"M","invalid interval breaks the line after recovery");
-  assert.ok(samples[1].y<samples[0].y,"0.1 C rise produces a positive rate");
-  assert.equal(samples[0].y,samples[2].y,"unchanged held temperatures produce zero");
-  assert.equal(samples[2].y,samples[4].y,"zero continues beyond 15 minutes without new reports");
+  assert.deepEqual(await panel.locator(".accepted-counts dd").allTextContents(),["32회","12회","41회","8회","5회"]);
+  for(const width of [1280,768,360]){
+    await page.setViewportSize({width,height:1200});
+    const [control,prediction,learning,history,duration,error]=await panel.evaluate(el=>
+      [...el.shadowRoot.querySelectorAll("#dashboard .overview > article,#dashboard .dashboard-charts > article")]
+        .map(item=>item.getBoundingClientRect().toJSON()));
+    assert.equal(await panel.locator(".overview article:nth-child(2) .forecast-status").count(),1);
+    assert.equal(await panel.locator(".overview article:nth-child(3) .accepted-counts").count(),1);
+    assert.ok(learning.top>=prediction.bottom && history.top>=learning.bottom);
+    if(width>700){
+      assert.equal(control.top,prediction.top);
+      assert.ok(Math.abs(control.width-prediction.width)<1);
+      assert.equal(prediction.left,learning.left);
+      assert.equal(duration.top,error.top);
+      assert.ok(duration.right<error.left && Math.abs(duration.width-error.width)<1);
+    } else {
+      assert.ok(prediction.top>=control.bottom && error.top>=duration.bottom);
+    }
+    if(process.argv[3] && width===1280)await panel.locator(".overview").screenshot({path:process.argv[3]+".overview.png"});
+  }
+  await page.setViewportSize({width:1280,height:1100});
+  await page.evaluate(()=>{
+    delete window.hass.states["climate.room"].attributes.off_prediction.peak_forecast;
+    window.panel.learningData=null;
+  });
   // Keep the selected, current, and saved models distinct and show only their applicable outputs.
   const field=key=>panel.locator(`[data-prediction="${key}"]`);
   await page.evaluate(()=>{
@@ -255,5 +287,5 @@ const assert=require("node:assert/strict"),path=require("node:path");
     await page.screenshot({path:process.argv[3].replace(/\.png$/,"-dark.png"),fullPage:true});
   }
   assert.deepEqual(errors,[]);
-  console.log("PASS phase-only sensor labels, separate measurement UI, and no learning-model selector.");
+  console.log("PASS dashboard columns, mobile order, shared forecast states, accepted counts and sensor history removal.");
 }finally{await browser.close();}})().catch(e=>{console.error(e);process.exitCode=1;});
