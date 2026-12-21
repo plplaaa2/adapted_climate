@@ -59,6 +59,16 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.match(await dashboard("result").textContent(),/제외 · 최고점 확인 전 재난방/);
   assert.match(await panel.locator(".prediction-history-rows summary").first().textContent(),/최고점 확인 전 재난방.*예상23.1 °C실제미확정/);
   assert.match(await panel.locator('[data-cycle-chart="duration"]').textContent(),/26\.1/);
+  // Verify heating colors without changing hit targets. Related: frontend/panel.js.
+  const runtimeChart=panel.locator('[data-cycle-chart="duration"]');
+  for(const [dark,color] of [[true,"rgb(255, 179, 122)"],[false,"rgb(207, 96, 13)"]]){
+    await panel.locator("#dashboard").evaluate((el,on)=>el.classList.toggle("dark",on),dark);
+    assert.deepEqual(await runtimeChart.evaluate(el=>[
+      getComputedStyle(el.querySelector(".series")).stroke,
+      getComputedStyle(el.querySelector("circle:not(.point-hit)")).fill,
+      getComputedStyle(el.querySelector(".point-hit")).fill
+    ]),[color,color,"rgba(0, 0, 0, 0)"]);
+  }
   await page.evaluate(()=>{
     window.panel.predictionHistory.cycles.at(-1).analysis={sunrise_peak_excess:{predicted_peak:23.049044}};
     window.panel.drawPredictionHistory();
