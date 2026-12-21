@@ -287,32 +287,32 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .history-chart .plot-tip { position:absolute; z-index:1; pointer-events:none; top:42px; max-width:90%; box-sizing:border-box; white-space:pre-line; padding:10px 14px; font-size:13px; line-height:1.6; border-radius:10px; background:var(--card-background-color,#fff); box-shadow:0 2px 12px #0003; }
         .history-chart .plot-label { paint-order:stroke; stroke:var(--card-background-color,#fff); stroke-width:4px; stroke-linejoin:round; font-weight:600; }
         .empty { display: grid; place-items: center; min-height: 150px; text-align: center; }
-        /* Dashboard-only accents and decorative line icons. Related: test_sensor_frontend.cjs. */
-        #dashboard .overview > :first-child {
+        /* Shared card palette and heading icons. Related: test_sensor_frontend.cjs, test_learning_frontend.cjs. */
+        #dashboard .overview > :first-child, #prediction [data-direction=on], #learning [data-kind=WARM_HEATING] {
           --accent:#ef803a;
           --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M12 2C14 7 9 8 16 13Q18 11 18 8C25 19 14 25 7 20Q1 16 7 8L8 12Q12 9 12 2ZM12 14Q6 21 12 22Q18 21 12 14Z'/%3E%3C/svg%3E");
         }
-        #dashboard .overview > :nth-child(2) {
+        #dashboard .overview > :nth-child(2), #prediction :is(.prediction-summary,[data-direction=off]), #learning [data-kind=PREDICTIVE_WARM_HEATING] {
           --accent:#8964e9;
           --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 19L10 12L14 16L21 9M15 9H21V15M7 2Q7 6 3 6Q7 6 7 10Q7 6 11 6Q7 6 7 2Z'/%3E%3C/svg%3E");
         }
-        #dashboard .overview > :nth-child(3) {
+        #dashboard .overview > :nth-child(3), #prediction .prediction-accuracy, #learning :is(.analysis-curves,.analysis-detail) {
           --accent:#0da88c;
           --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 6L12 2L22 6L12 10ZM2 12L12 16L22 12M2 18L12 22L22 18'/%3E%3C/svg%3E");
         }
-        #dashboard .graph {
+        #dashboard .graph, #prediction .common-on, #learning [data-kind=COOLING] {
           --accent:#348be5;
           --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 13H6L10 4L14 20L18 11H22'/%3E%3C/svg%3E");
         }
-        #dashboard .dashboard-charts > :nth-child(2) {
+        #dashboard .dashboard-charts > :nth-child(2), #prediction .prediction-comparison {
           --accent:#e57948;
           --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M21 13A9 9 0 1 1 3 13A9 9 0 1 1 21 13ZM12 8V13L15 15M9 1H15M19 6L21 4'/%3E%3C/svg%3E");
         }
-        #dashboard .dashboard-charts > :nth-child(3) {
+        #dashboard .dashboard-charts > :nth-child(3), #learning .analysis-records {
           --accent:#6974de;
           --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 12H21M7 8V2M4 5L7 2L10 5M17 16V22M14 19L17 22L20 19'/%3E%3C/svg%3E");
         }
-        #dashboard .box {
+        :is(#dashboard,#prediction,#learning) :is(article.box,.analysis-stat) {
           --surface:var(--card-background-color,#fff);
           --ink:var(--primary-text-color,#253549);
           --tint:color-mix(in srgb,var(--accent) 12%,var(--surface));
@@ -323,11 +323,11 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           box-shadow:0 5px 18px rgb(28 44 76 / 5%);
         }
         /* Keep dark cards neutral and concentrate color in labels. Related: test_sensor_frontend.cjs. */
-        #dashboard.dark { color-scheme:dark; }
-        #dashboard.dark .overview > :first-child { --accent:#ffb37a; }
-        #dashboard.dark .overview > :nth-child(2) { --accent:#afa4ff; }
-        #dashboard.dark .overview > :nth-child(3) { --accent:#5cdaca; }
-        #dashboard.dark .box {
+        :is(#dashboard,#prediction,#learning).dark { color-scheme:dark; }
+        #dashboard.dark .overview > :first-child, #prediction.dark [data-direction=on], #learning.dark [data-kind=WARM_HEATING] { --accent:#ffb37a; }
+        #dashboard.dark .overview > :nth-child(2), #prediction.dark :is(.prediction-summary,[data-direction=off]), #learning.dark [data-kind=PREDICTIVE_WARM_HEATING] { --accent:#afa4ff; }
+        #dashboard.dark .overview > :nth-child(3), #prediction.dark .prediction-accuracy, #learning.dark :is(.analysis-curves,.analysis-detail) { --accent:#5cdaca; }
+        :is(#dashboard,#prediction,#learning).dark :is(article.box,.analysis-stat) {
           --surface:color-mix(in srgb,var(--card-background-color,#202020) 58%,#1c2a40);
           --ink:var(--primary-text-color,#edf3fa);
           --divider-color:color-mix(in srgb,var(--surface) 85%,var(--ink));
@@ -336,7 +336,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           border-color:var(--divider-color);
           box-shadow:0 5px 16px #0002;
         }
-        #dashboard.dark .phase, #dashboard.dark select, #dashboard.dark input[type=number] {
+        :is(#dashboard,#prediction,#learning).dark .phase, :is(#dashboard,#prediction,#learning).dark select, :is(#dashboard,#prediction,#learning).dark input[type=number] {
           background:color-mix(in srgb,var(--surface) 76%,#080f1b);
           border-color:var(--divider-color);
         }
@@ -344,12 +344,12 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         #dashboard.dark h2 button:hover { background:color-mix(in srgb,var(--accent) 22%,var(--surface)); }
         #dashboard.dark .arc-track { stroke:var(--divider-color); }
         #dashboard.dark .heating .arc-value, #dashboard.dark .heating .arc-handle { stroke:var(--accent); }
-        #dashboard h2 { display:flex; align-items:center; justify-content:flex-start; gap:10px; font-size:17px; }
-        #dashboard h2::before {
+        :is(#dashboard,#prediction,#learning) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2) { display:flex; align-items:center; justify-content:flex-start; gap:10px; font-size:17px; }
+        :is(#dashboard,#prediction,#learning) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2)::before {
           content:""; flex:none; width:36px; height:36px; border-radius:12px;
           background:var(--tint);
         }
-        #dashboard h2::after {
+        :is(#dashboard,#prediction,#learning) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2)::after {
           content:""; position:absolute; width:36px; height:36px;
           mask:var(--symbol) center/22px no-repeat;
           background:color-mix(in srgb,var(--accent) 82%,var(--ink));
@@ -368,14 +368,38 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         #dashboard .accepted-counts dt:nth-of-type(3) { --dot:#348be5; }
         #dashboard .accepted-counts dt:nth-of-type(4) { --dot:#eab32e; }
         #dashboard .accepted-counts dt:nth-of-type(5) { --dot:#ef7769; }
+        /* Keep status and selection cues distinct from decorative accents. Related: panel.en.js. */
+        #learning [data-kind=SOLAR_GAIN] { --accent:#eab32e; }
+        #learning [data-kind=SUNRISE_HEATING] { --accent:#ef7769; }
+        :is(#prediction,#learning) :is(article.box,.analysis-stat) {
+          --label:color-mix(in srgb,var(--accent) 46%,var(--ink));
+        }
+        :is(#prediction,#learning) article.box > :is(.graph-heading,.learning-heading) > h2 { flex-wrap:wrap; }
+        #prediction .decision-card li::before, #prediction .graph-heading button, #learning .analysis-badge {
+          background:var(--tint); color:var(--label); font-weight:600;
+        }
+        #prediction :is(summary,.decision-card li.equation strong,.prediction-summary dd,.prediction-accuracy > dl dd) { color:var(--label); }
+        #prediction .decision-result { background:color-mix(in srgb,var(--surface) 80%,transparent); }
+        #prediction.dark .decision-result { background:color-mix(in srgb,var(--surface) 76%,#080f1b); }
+        #learning .analysis-stat strong { color:var(--label); font-size:16px; font-variant-numeric:tabular-nums; }
+        #learning .analysis-summary .analysis-stat:is(:hover,[aria-pressed=true]) { border-color:var(--accent); background-color:var(--tint); }
+        #learning .analysis-summary .analysis-stat[aria-pressed=true] { box-shadow:inset 0 0 0 1px var(--accent); }
+        #learning .analysis-stat[aria-pressed=true] b::before { color:var(--label); }
+        #learning .analysis-record[aria-pressed=true] { border-color:var(--accent); background:var(--tint); }
+        #learning .analysis-timeline div { border-color:var(--accent); }
+        #learning .learning-metrics progress::-webkit-progress-value { background:var(--accent); }
+        #learning .learning-metrics progress { accent-color:var(--accent); }
+        @media (max-width:440px) {
+          :is(#learning,#prediction) article.box { padding:15px; }
+        }
         @media (hover:hover) and (prefers-reduced-motion:no-preference) {
-          #dashboard .box { transition:box-shadow .2s,border-color .2s; }
-          #dashboard .box:hover { border-color:color-mix(in srgb,var(--accent) 45%,var(--surface)); box-shadow:0 7px 22px rgb(28 44 76 / 9%); }
+          :is(#dashboard,#prediction,#learning) article.box { transition:box-shadow .2s,border-color .2s; }
+          :is(#dashboard,#prediction,#learning) article.box:hover { border-color:color-mix(in srgb,var(--accent) 45%,var(--surface)); box-shadow:0 7px 22px rgb(28 44 76 / 9%); }
           #dashboard h2 button:hover { background:var(--tint); }
         }
         @media(max-width:440px) {
           #dashboard .box { padding:15px; }
-          #dashboard h2 { font-size:15px; gap:6px; }
+          :is(#dashboard,#prediction,#learning) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2) { font-size:15px; gap:6px; }
           #dashboard h2 button { padding:0 6px; font-size:12px; }
         }
         /* Dashboard chart layout. Related file: frontend/panel.js (dashboard markup). */
@@ -508,7 +532,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .analysis-stat strong,.analysis-stat span { display:block; margin-top:6px; }
         .analysis-stat span { font-size:12px; color:var(--secondary-text-color); }
         .learning-metrics progress { appearance:none; display:block; margin-top:5px; width:100%; height:8px; accent-color:var(--primary-color,#03a9f4); }
-        .analysis-workspace.empty { grid-template-columns:1fr; }
+        .analysis-workspace.empty { grid-template-columns:minmax(0,1fr); place-items:stretch; text-align:start; }
         .analysis-workspace.empty .analysis-filters { max-width:360px; }
         .learning-metrics progress::-webkit-progress-bar { background:var(--divider-color,#e1e6ec); border-radius:4px; }
         .learning-metrics progress::-webkit-progress-value { background:var(--primary-color,#03a9f4); border-radius:4px; }
@@ -879,7 +903,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   set hass(value) {
     this._hass = value;
     // Follow the selected HA theme independently of OS preferences. Related: test_sensor_frontend.cjs.
-    this.shadowRoot.querySelector("#dashboard").classList.toggle("dark", Boolean(value?.themes?.darkMode));
+    for (const tab of this.shadowRoot.querySelectorAll("#dashboard,#prediction,#learning")) {
+      tab.classList.toggle("dark", Boolean(value?.themes?.darkMode));
+    }
     this.syncPanelLanguage();
     if (value?.connection?.connected === false) {
       this.disconnectedCallback();

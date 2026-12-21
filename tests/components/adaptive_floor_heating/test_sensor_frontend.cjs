@@ -370,6 +370,9 @@ const assert=require("node:assert/strict"),path=require("node:path");
       window.scrollTo(0,0);
     });
     await page.screenshot({path:process.argv[3].replace(/\.png$/,"-dark.png"),fullPage:true,animations:"disabled"});
+    // Review the same analysis cards under both themes. Related: frontend/panel.js.
+    await panel.locator("#tab-prediction").click();
+    await prediction.screenshot({path:process.argv[3]+".prediction-dark.png",animations:"disabled",style:"header{position:static!important}"});
   }
   assert.deepEqual(errors,[]);
   console.log("PASS dashboard columns, mobile order, shared forecast states, accepted counts and sensor history removal.");
