@@ -355,13 +355,20 @@ const fs = require("node:fs");
           window.optionSave = query;
           if (!window.retrySave) return {error:"minimum_on_time"};
         }
-        return {numbers:[["minimum_on_time",0,60,0.01,"min"]],sensors:{},
-          values:{minimum_on_time:query.changes?.minimum_on_time ?? 5}};
+        // Exercise all six option cards with a single palette. Related: frontend/panel.js.
+        const values={cold_tolerance:0.3,hot_tolerance:0.2,heat_hot_tolerance:0.4,
+          minimum_on_time:query.changes?.minimum_on_time ?? 5,minimum_off_time:10,
+          initial_maximum_on_minutes:90,minimum_off_multiplier:1.5,home_temperature:23,away_temperature:18,
+          sensor_timeout:30,heater_unavailable_grace:5,climate_low:15,climate_high:28,climate_command_wait:5};
+        const numbers=Object.keys(values).map(key=>[key,0,120,0.1,
+          /time|minutes|grace/.test(key)?"min":key==="minimum_off_multiplier"?"×":key==="climate_command_wait"?"s":"°C"]);
+        return {numbers,sensors:{temperature_sensor:{domain:"sensor"},outdoor_temperature_sensor:{domain:"sensor"}},
+          values:{...values,temperature_sensor:"sensor.living_temperature",outdoor_temperature_sensor:null}};
       }};
     });
     await page.setViewportSize({width:320,height:800});
-    const timer = settings.locator("input");
-    await settings.getByText("+",{exact:true}).click();
+    const timer = settings.locator('[name="minimum_on_time"]');
+    await settings.locator("label").filter({has:page.locator('[name="minimum_on_time"]')}).getByText("+",{exact:true}).click();
     assert.equal(await timer.inputValue(),"6");
     assert.ok(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     page.once("dialog",dialog=>dialog.dismiss());
@@ -376,6 +383,23 @@ const fs = require("node:fs");
       assert.match(await settings.textContent(),retry ? /저장했습니다/ : /입력값/);
     }
     assert.equal(await page.evaluate(()=>window.optionSave.entry_id),"bedroom");
+    for(const width of [320,360,768,1280]){
+      await page.setViewportSize({width,height:1100});
+      assert.equal(await settings.locator("article").count(),6);
+      assert.ok(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    }
+    if(process.argv[3]){
+      await page.evaluate(()=>window.scrollTo(0,0));
+      await page.screenshot({path:process.argv[3]+".light.png",fullPage:true,animations:"disabled"});
+      const original=await panel.evaluate(el=>{
+        const style=el.style.cssText;
+        el.style.cssText+=";--primary-background-color:#10151e;--card-background-color:#202020;--primary-text-color:#eee;--secondary-text-color:#bbb;--divider-color:#384252;--secondary-background-color:#292929";
+        el.hass={...el._hass,themes:{darkMode:true}};
+        return style;
+      });
+      await page.screenshot({path:process.argv[3]+".dark.png",fullPage:true,animations:"disabled"});
+      await panel.evaluate((el,style)=>{el.style.cssText=style;el.hass={...el._hass,themes:{darkMode:false}};},original);
+    }
     await panel.locator("#room").selectOption("living_climate");
     assert.equal(await timer.inputValue(),"5");
     await panel.locator("#room").selectOption("bedroom_climate");
