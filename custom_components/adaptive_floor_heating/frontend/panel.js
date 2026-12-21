@@ -287,6 +287,82 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .history-chart .plot-tip { position:absolute; z-index:1; pointer-events:none; top:42px; max-width:90%; box-sizing:border-box; white-space:pre-line; padding:10px 14px; font-size:13px; line-height:1.6; border-radius:10px; background:var(--card-background-color,#fff); box-shadow:0 2px 12px #0003; }
         .history-chart .plot-label { paint-order:stroke; stroke:var(--card-background-color,#fff); stroke-width:4px; stroke-linejoin:round; font-weight:600; }
         .empty { display: grid; place-items: center; min-height: 150px; text-align: center; }
+        /* Dashboard-only accents and decorative line icons. Related: test_sensor_frontend.cjs. */
+        #dashboard .overview > :first-child {
+          --accent:#ef803a;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M12 2C14 7 9 8 16 13Q18 11 18 8C25 19 14 25 7 20Q1 16 7 8L8 12Q12 9 12 2ZM12 14Q6 21 12 22Q18 21 12 14Z'/%3E%3C/svg%3E");
+        }
+        #dashboard .overview > :nth-child(2) {
+          --accent:#8964e9;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 19L10 12L14 16L21 9M15 9H21V15M7 2Q7 6 3 6Q7 6 7 10Q7 6 11 6Q7 6 7 2Z'/%3E%3C/svg%3E");
+        }
+        #dashboard .overview > :nth-child(3) {
+          --accent:#0da88c;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 6L12 2L22 6L12 10ZM2 12L12 16L22 12M2 18L12 22L22 18'/%3E%3C/svg%3E");
+        }
+        #dashboard .graph {
+          --accent:#348be5;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 13H6L10 4L14 20L18 11H22'/%3E%3C/svg%3E");
+        }
+        #dashboard .dashboard-charts > :nth-child(2) {
+          --accent:#e57948;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M21 13A9 9 0 1 1 3 13A9 9 0 1 1 21 13ZM12 8V13L15 15M9 1H15M19 6L21 4'/%3E%3C/svg%3E");
+        }
+        #dashboard .dashboard-charts > :nth-child(3) {
+          --accent:#6974de;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 12H21M7 8V2M4 5L7 2L10 5M17 16V22M14 19L17 22L20 19'/%3E%3C/svg%3E");
+        }
+        #dashboard .box {
+          --surface:var(--card-background-color,#fff);
+          --ink:var(--primary-text-color,#253549);
+          --tint:color-mix(in srgb,var(--accent) 12%,var(--surface));
+          position:relative; isolation:isolate; border-radius:20px;
+          border-color:color-mix(in srgb,var(--accent) 22%,var(--surface));
+          background-image:radial-gradient(ellipse 94% 260px at 100% 0%,var(--tint),transparent),
+            linear-gradient(155deg,color-mix(in srgb,var(--accent) 5%,transparent),transparent 62%);
+          box-shadow:0 5px 18px rgb(28 44 76 / 5%);
+        }
+        #dashboard .overview .box::before {
+          content:""; position:absolute; z-index:-1; pointer-events:none;
+          width:106px; height:106px; top:8px; right:18%; transform:rotate(-10deg);
+          mask:var(--symbol) center/contain no-repeat; background:var(--accent); opacity:.1;
+        }
+        #dashboard .overview .box:first-child::before { right:5%; width:132px; height:132px; }
+        #dashboard h2 { display:flex; align-items:center; justify-content:flex-start; gap:10px; font-size:17px; }
+        #dashboard h2::before {
+          content:""; flex:none; width:36px; height:36px; border-radius:12px;
+          background:var(--tint);
+        }
+        #dashboard h2::after {
+          content:""; position:absolute; width:36px; height:36px;
+          mask:var(--symbol) center/22px no-repeat;
+          background:color-mix(in srgb,var(--accent) 82%,var(--ink));
+        }
+        #dashboard h2 button {
+          margin-inline-start:auto; padding:0 10px; border-radius:12px;
+          background:var(--surface); color:color-mix(in srgb,var(--accent) 50%,var(--ink));
+        }
+        #dashboard .phase { background:color-mix(in srgb,var(--surface) 75%,transparent); border:1px solid var(--tint); margin-top:12px; }
+        #dashboard .phase strong, #dashboard .accepted-counts dd { color:color-mix(in srgb,var(--accent) 47%,var(--ink)); }
+        #dashboard .dial-adjust button { background:var(--tint); border:0; color:var(--ink); }
+        #dashboard .dial-target { letter-spacing:-.035em; }
+        #dashboard .dial-selectors select { border-radius:12px; }
+        #dashboard .accepted-counts dt::before { content:""; display:inline-block; width:7px; height:7px; margin-inline-end:7px; border-radius:50%; background:var(--dot,#ef803a); }
+        #dashboard .accepted-counts dt:nth-of-type(2) { --dot:#8964e9; }
+        #dashboard .accepted-counts dt:nth-of-type(3) { --dot:#348be5; }
+        #dashboard .accepted-counts dt:nth-of-type(4) { --dot:#eab32e; }
+        #dashboard .accepted-counts dt:nth-of-type(5) { --dot:#ef7769; }
+        @media (hover:hover) and (prefers-reduced-motion:no-preference) {
+          #dashboard .box { transition:box-shadow .2s,border-color .2s; }
+          #dashboard .box:hover { border-color:color-mix(in srgb,var(--accent) 45%,var(--surface)); box-shadow:0 7px 22px rgb(28 44 76 / 9%); }
+          #dashboard h2 button:hover { background:var(--tint); }
+        }
+        @media(max-width:440px) {
+          #dashboard .box { padding:15px; }
+          #dashboard h2 { font-size:15px; gap:6px; }
+          #dashboard h2 button { padding:0 6px; font-size:12px; }
+          #dashboard .overview .box::before { width:78px; height:78px; }
+        }
         /* Dashboard chart layout. Related file: frontend/panel.js (dashboard markup). */
         .dashboard-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--panel-space); margin: var(--panel-space) 0; }
         .dashboard-charts > .box { min-width: 0; }
