@@ -3251,11 +3251,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   // Related: runtime.py, predictive_off_control.py, test_history_frontend.cjs.
   stopPlans(attrs, heating) {
     const plans = [];
-    const add = (end, extra, live) => {
+    // Compare confirmed OFF with the final deadline. Related: runtime.py, test_history_frontend.cjs.
+    const add = (end, extra, live, offAt) => {
       if (!Number.isFinite(end) || !Number.isFinite(extra) || extra < 0) return;
       const final = end * 1000;
-      if (!live && (final < this.historyStart || final > this.historyEnd)) return;
-      plans.push({initial:final-extra*60000, final, extra, live});
+      const early = Number.isFinite(offAt) && offAt*1000 < final ? offAt*1000 : null;
+      if (!live && early === null && (final < this.historyStart || final > this.historyEnd)) return;
+      plans.push({initial:final-extra*60000, final, extra, live, early});
     };
     const records = new Map();
     for (const event of this.operationEvents || []) {
@@ -3267,7 +3269,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const decision = record.decision_forecast?.generated_at;
       const control = record.off_control;
       if (Number.isFinite(decision) && record.off_at*1000 >= this.historyStart && record.off_at*1000 <= this.historyEnd && Number.isFinite(record.advance_minutes) && Number.isFinite(control?.planned_minutes)) {
-        add(decision + record.advance_minutes*60, control.extension_minutes ?? 0, false);
+        add(decision + record.advance_minutes*60, control.extension_minutes ?? 0, false,
+          control.action === "early_off" ? record.off_at : null);
       }
     }
     const plan = attrs.runtime_off_plan ?? (attrs.heating_prediction_info?.model === "runtime" ? attrs.heating_prediction_info : null);
@@ -3294,8 +3297,28 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
 
   // Use separate lanes for closely spaced reservations. Related: stopPlans, test_history_frontend.cjs.
   drawStopPlans(plans, {add,x,left,right,top,bottom,timeLabel,english}) {
-    const used = [Infinity,Infinity];
+    const used = [Infinity,Infinity,Infinity];
     for (const plan of [...plans].reverse()) {
+      // Reserve a third lane for confirmed early stops. Related: stopPlans, test_history_frontend.cjs.
+      if (Number.isFinite(plan.early)) {
+        const pos = x(plan.early);
+        const seconds = Math.round((plan.final-plan.early)/1000);
+        const minutes = Math.floor(seconds/60);
+        const delta = english ? minutes+"m "+seconds%60+"s" : minutes+"분 "+seconds%60+"초";
+        const label = (english ? "Early stop " : "조기 종료 ")+timeLabel(plan.early)+" (-"+delta+")";
+        const tone = "var(--success-color,#269857)";
+        const line = add("line",{x1:pos,x2:pos,y1:top,y2:bottom,stroke:tone,"stroke-width":2,
+          "stroke-dasharray":"4 3","data-time":plan.early,"data-series":"early-stop"});
+        const title = document.createElementNS(line.namespaceURI,"title");
+        title.textContent = label;
+        line.append(title);
+        const size = label.length*7+22;
+        const start = Math.max(left,Math.min(pos-size/2,right-size));
+        if (start+size <= used[2]) {
+          add("text",{x:start,y:52,class:"plot-label",style:"fill:"+tone},label);
+          used[2] = start-4;
+        }
+      }
       for (const revised of plan.extra > 0 ? [true,false] : [false]) {
         const time = revised ? plan.final : plan.initial;
         const pos = x(time);
@@ -3361,7 +3384,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       chart.parentElement.querySelector(".graph-detail").textContent = "기록된 값은 다음 보고까지 유지해 표시합니다. 히터 확인 상태는 실제 열공급 측정값이 아닙니다.";
       if ((!forecast && !savedSeries.length && (this.historyStatus !== "ready" || !this.historyRows.length)) || !this.historyStart || chart.clientWidth < 100) return;
       const width = chart.clientWidth, height = 285;
-      const left = dashboard ? 42 : 55, right = width-12, top = dashboard ? 46 : 25, bottom = 195;
+      // Leave space above the plot for early stops. Related: drawStopPlans, test_history_frontend.cjs.
+      const left = dashboard ? 42 : 55, right = width-12, top = dashboard ? (plans.some(plan=>Number.isFinite(plan.early)) ? 64 : 46) : 25, bottom = 195;
       const rows = this.historyRows;
       const numbers = [...rows.flatMap(row => [row.current,row.target]).filter(value => value !== null),...[forecast,...savedSeries].flatMap(item=>item?item.points.map(point=>point.value):[])];
       const peak = attrs.last_peak_comparison;
