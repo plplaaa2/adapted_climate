@@ -251,6 +251,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .room-actions { position:relative; margin-left:auto; display:flex; gap:6px; }
         .room-actions > button { border-radius:50%; }
         .room-actions > button:hover:not(:disabled),.room-actions > button[aria-expanded=true] { background:var(--bar-blue); color:var(--bar-bg); }
+        #dashboard .history-refresh { display:grid; place-items:center; width:44px; padding:0; border-radius:50%; color:color-mix(in srgb,var(--accent) 70%,var(--ink)); background:var(--tint); }
+        #dashboard .history-refresh svg { width:21px; height:21px; }
+        #dashboard .history-refresh:hover:not(:disabled) { background:#2169c9; color:white; }
         .room-actions svg { width:21px; height:21px; }
         .room-actions .learning-reset { position:absolute; top:calc(100% + 6px); right:0; z-index:2; white-space:nowrap; width:auto; padding:0 18px; border-radius:12px; background:var(--bar-bg); border:1px solid var(--divider-color,#dae4ef); box-shadow:0 6px 20px #142a4933; }
         .room-actions .learning-reset:hover:not(:disabled) { background:var(--error-color,#b3261e); color:white; }
@@ -948,6 +951,11 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     refresh.setAttribute("aria-label", "새로고침");
     refresh.title = "새로고침";
     refresh.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.75 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z"/></svg>';
+    // Reuse the toolbar glyph without changing the chart's refresh handler. Related: panel.en.js, test_history_frontend.cjs.
+    const historyRefresh = this.shadowRoot.querySelector("#dashboard .history-refresh");
+    historyRefresh.setAttribute("aria-label", refresh.title);
+    historyRefresh.title = refresh.title;
+    historyRefresh.replaceChildren(refresh.querySelector("svg").cloneNode(true));
     refresh.addEventListener("click", () => this.refreshPanelData());
     const predictionDownload = this.shadowRoot.querySelector(".prediction-download");
     for (const [button, label] of [[download,"학습 데이터 JSON 다운로드"],[predictionDownload,"예측 진단 JSON 다운로드"]]) {

@@ -50,8 +50,8 @@ const path = require("node:path");
     assert.equal((trace.match(/M/g)||[]).length,2);
     assert.equal(await page.evaluate(()=>window.panel.historyRows.some(row=>row.current===99)),false);
     await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
-    await graph.locator("svg").scrollIntoViewIfNeeded();
-    const bounds=await graph.locator("svg").boundingBox();
+    await graph.locator(".history-chart svg").scrollIntoViewIfNeeded();
+    const bounds=await graph.locator(".history-chart svg").boundingBox();
     await page.mouse.move(bounds.x+bounds.width*.5,bounds.y+80);
     assert.match(await graph.locator(".graph-detail").textContent(),/실내/);
     // Check visible observations and independent tab periods. Related: panel.js.
@@ -96,20 +96,23 @@ const path = require("node:path");
     await graph.getByRole("combobox",{name:"그래프 기간"}).selectOption("24");
     await page.waitForFunction(()=>window.panel.historyStatus==="ready");
     assert.equal(await page.evaluate(()=>{const c=window.calls.at(-1);return Date.parse(c.end_time)-Date.parse(c.start_time);}),24*3600000);
-    assert.equal(await graph.locator("svg").count(),1);
+    assert.equal(await graph.locator(".history-chart svg").count(),1);
     assert.equal(await graph.locator(".history-period").inputValue(),"24");
     // Unrelated HA reports and refresh loading must preserve the actual SVG node.
     // Related: panel.js drawHistory and periodic history refresh.
     await page.evaluate(()=>{
-      window.savedPlot=window.panel.shadowRoot.querySelector("#dashboard .graph svg");
+      window.savedPlot=window.panel.shadowRoot.querySelector("#dashboard .history-chart svg");
       window.panel.hass={...window.hass,states:{...window.hass.states,"sensor.unrelated":{state:"1",attributes:{}}}};
     });
-    assert.equal(await page.evaluate(()=>window.savedPlot===window.panel.shadowRoot.querySelector("#dashboard .graph svg")),true);
+    assert.equal(await page.evaluate(()=>window.savedPlot===window.panel.shadowRoot.querySelector("#dashboard .history-chart svg")),true);
     await page.evaluate(()=>{window.holdHistory=true;});
-    await graph.locator(".history-refresh").click();
-    assert.equal(await page.evaluate(()=>window.panel.historyStatus==="loading" && window.savedPlot===window.panel.shadowRoot.querySelector("#dashboard .graph svg")),true);
+    // Check the icon-only chart action and its accessible name. Related: frontend/panel.js.
+    const refreshChart = graph.getByRole("button",{name:"새로고침",exact:true});
+    assert.equal(await refreshChart.locator("svg").count(),1);
+    await refreshChart.click();
+    assert.equal(await page.evaluate(()=>window.panel.historyStatus==="loading" && window.savedPlot===window.panel.shadowRoot.querySelector("#dashboard .history-chart svg")),true);
     await panel.locator("#room").selectOption("bedroom");
-    assert.equal(await graph.locator("svg").count(),0);
+    assert.equal(await graph.locator(".history-chart svg").count(),0);
     await page.waitForFunction(()=>window.pending.length===2);
     await page.evaluate(()=>{
       const request=window.pending[1];const t=Date.parse(request.command.start_time)/1000;
@@ -121,12 +124,12 @@ const path = require("node:path");
     for(const width of [1024,700,360,320]){
       await page.setViewportSize({width,height:1300});
       await page.waitForFunction(()=>{const c=window.panel.shadowRoot.querySelector("#dashboard .graph .history-chart");return c.querySelector("svg")?.viewBox.baseVal.width===c.clientWidth;});
-      assert.equal(await panel.evaluate(element=>[...element.shadowRoot.querySelectorAll("#dashboard .graph,#dashboard .graph svg")].every(item=>item.getBoundingClientRect().right<=innerWidth+1)),true);
+      assert.equal(await panel.evaluate(element=>[...element.shadowRoot.querySelectorAll("#dashboard .graph,#dashboard .history-chart svg")].every(item=>item.getBoundingClientRect().right<=innerWidth+1)),true);
     }
     await page.evaluate(()=>{window.emptyHistory=true;});
     await graph.locator(".history-refresh").click();
     await page.waitForFunction(()=>window.panel.historyStatus==="empty");
-    assert.equal(await graph.locator("svg").count(),0);
+    assert.equal(await graph.locator(".history-chart svg").count(),0);
     await page.evaluate(()=>{window.failHistory=true;});
     await graph.locator(".history-refresh").click();
     await page.waitForFunction(()=>window.panel.historyStatus==="error");
@@ -280,7 +283,7 @@ const path = require("node:path");
       return plan.final===(decision+120)*1000 && plan.final-plan.initial===180000;
     }),true);
     await page.evaluate(()=>{window.hass.connection.connected=false;window.panel.hass={...window.hass};});
-    assert.equal(await graph.locator("svg").count(),0);
+    assert.equal(await graph.locator(".history-chart svg").count(),0);
     await page.evaluate(()=>window.panel.remove());
     assert.deepEqual(errors,[]);
     console.log("PASS: full-attribute query, compressed/ordinary history, seed and dedup, unavailable gaps, ON/unknown bands, pointer details, 12/24-hour dashboard and no duplicate prediction graph, revised stops, dashboard history, stale-response race, responsive SVG, empty/error/retry and disconnect cleanup.");
