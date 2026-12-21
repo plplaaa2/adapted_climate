@@ -50,6 +50,26 @@ class HybridPeakTests(unittest.TestCase):
         self.assertIsNone(select([5, 5, None], 0, lambda row: row))
         self.assertIsNone(select([0] * 5, None, lambda row: row))
 
+    # Verify distinct days, sparse safeguards and invalid weather. Related: outdoor_learning.py, departure_cooling.py.
+    def test_shared_weather_selection(self):
+        from custom_components.adaptive_floor_heating.departure_cooling import solar_deadline
+        select = peak_prediction.outdoor_neighborhood
+        info = {}
+        rows = [(-.1, i) for i in range(5)] + [(4, 8), (True, 9), (float("nan"), 10)]
+        self.assertEqual(select(rows, .1, lambda r: r[0], selection=info), rows[:5])
+        self.assertEqual(info, {"outdoor_radius": 1, "outdoor_selected_samples": 5})
+        self.assertIsNone(select(rows[:1] * 5, .1, lambda r: r[0], identity=lambda r: r[1], selection=info))
+        self.assertEqual(info, {})
+        days = []
+        for temp, i in rows[:6]:
+            day = (i + 1) * 86400
+            rise = day + (7200 if temp == 4 else 4000)
+            days.append({"solar_observation": {"sunrise_at": day, "rise_started_at": rise},
+                         "solar_samples": [{"at": rise, "sunny": 1, "outdoor_temperature": temp}]})
+        today = 12 * 86400
+        self.assertEqual(solar_deadline(days, today, .1), today + 4000)
+        self.assertEqual(solar_deadline(days[1:], today, .1), today + 7200)
+
     # Live residuals use the shared curve. Legacy records still decode. Related: peak_prediction.py.
     def test_common_weather_fallback_and_legacy_weighted_record(self):
         rows = [sample(20, 20.2, 21, minutes, 20, 100 + i)

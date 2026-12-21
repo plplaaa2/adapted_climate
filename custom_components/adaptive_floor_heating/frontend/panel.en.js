@@ -1,5 +1,8 @@
 // English panel copy; related: panel.js, panel.py.
 export default {
+  // Weather evidence and historical bands. Related: curve_api.py, panel.js.
+  "외기별 냉각 비교": "Cooling by outdoor temperature",
+  "표는 과거 외기 구간별 평균입니다. 예측 ON은 현재 외기에서 ±1~5°C 이내의 기록을 찾습니다.": "The table shows historical band averages. Predictive ON searches within ±1 to ±5°C of the current outdoor temperature.",
   // Decision steps and model evidence. Related: panel.js.
   "현재 운전 상태": "Current operation",
   "제어 상태": "Heater status",

@@ -146,7 +146,12 @@ def curve_snapshot(runtime, now: float | None = None) -> dict:
             if layer in ("long_term", "blended"):
                 support["long_term_samples"] = memory.long_term[index].samples
         outdoor.append({"group": group, "index": index, "delta": delta, "samples": samples, "layer": layer, **support})
+    # Keep live ON evidence separate from historical group means. Related: runtime.py, frontend/panel.js.
     curves["COOLING"]["outdoor"] = outdoor
+    start = getattr(runtime, "start_prediction", None) or {}
+    if start.get("cooling_source") == "outdoor" and start.get("outdoor_radius") is not None:
+        curves["COOLING"]["selection"] = {key: start.get(key) for key in (
+            "outdoor_temperature", "outdoor_radius", "minimum_samples")}
     # Publish detached ON-only evidence separately from historical reference; related: curve_storage.py.
     return {"status": "ready", "unit": "°C", "bucket_minutes": 5, "curves": curves,
             "active_heating": _active_heating_curve(runtime),

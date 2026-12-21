@@ -340,6 +340,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
       start_prediction:{status:"heating"},active_off_model:"hybrid",
       start_learning:{comparisons:6,mae:.12,last:{actual_minimum:22.35,request:{predicted_minimum:22.4}}},
       off_prediction:{model:"curve",off_model:"hybrid",predicted_peak:23.2,elapsed_heating_minutes:30,
+        outdoor_temperature:0,outdoor_conditioned:true,outdoor_radius:1.5,outdoor_selected_samples:7,
         peak_forecast:{kind:"weighted_residual_v1",temperature:22.7,base_residual:.5,predicted_peak:23.2,nearby_samples:6}},
       runtime_off_plan:{planned_off_at:1791002700,planned_minutes:45,original_planned_minutes:40,extension_minutes:5,common_extension:5,common_gap:.22},
       hybrid_control_support:{action:"extend_plan",comparable_cycles:6,forecast_available:true}});
@@ -349,6 +350,8 @@ const assert=require("node:assert/strict"),path=require("node:path");
   });
   await page.waitForFunction(()=>window.panel.learningStatus==="ready");
   assert.match(await off.innerText(),/예약 연장/);
+  // Keep zero Celsius distinct from missing weather. Related: predictive_off_control.py, panel.js.
+  assert.match(await prediction.textContent(),/0\.0°C · ±1\.5°C · 7회/);
   assert.match(await off.innerText(),/수정 종료 예약/);
   assert.match(await prediction.locator(".common-result").textContent(),/− 평균-0.22 °C/);
   assert.equal(await prediction.locator(".common-on svg path").count(),3);

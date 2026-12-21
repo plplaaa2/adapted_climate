@@ -3,6 +3,9 @@
 from math import exp, floor, isfinite
 from statistics import median
 
+# Share weather selection across forecasts. Related: outdoor_learning.py, curve_learning.py.
+from .outdoor_learning import outdoor_neighborhood, outdoor_weight, valid_outdoor
+
 LEGACY_VERSION = "additive_v1"
 HYBRID_VERSION = "hybrid_v1"
 WEIGHTED_VERSION = "weighted_residual_v1"
@@ -11,23 +14,26 @@ TOTAL_LIMIT = .5
 HEATING_OUTDOOR_GROUPS = tuple(str(start) for start in range(-60, 61, 5))
 
 
-# Share heating weather bands between training and prediction; related: curve_learning.py, runtime.py.
+# Legacy persistence and diagnostics only. Related: curve_storage.py, predictive_off_control.py.
 def heating_outdoor_bucket(value):
-    if type(value) in (float, int) and isfinite(value) and -60 <= value <= 60:
+    if valid_outdoor(value):
         return str(floor(value / 5) * 5)
     return None
 
 
 # Quarantine unsupported residual behavior; related: curve_storage.py, runtime.py.
-def _control_peers(row, rows):
-    return [other for other in rows if other is not row
+def _control_peers(row, rows, *, weather_field=None):
+    peers = [other for other in rows if other is not row
              and other.get("off_at", other["completed"]) != row.get("off_at", row["completed"])
              and abs(other["minutes"] - row["minutes"]) <= 10
              and abs(other["start"] - row["start"]) <= .5
-             and abs(other["off"] - row["off"]) <= .5
-             and ((other["outdoor"] is None and row["outdoor"] is None)
-                  or (other["outdoor"] is not None and row["outdoor"] is not None
-                      and abs(other["outdoor"] - row["outdoor"]) <= 5))]
+             and abs(other["off"] - row["off"]) <= .5]
+    field = weather_field or "outdoor"
+    if row[field] is None and weather_field is None:
+        return [other for other in peers if other[field] is None]
+    return outdoor_neighborhood(peers, row[field], lambda other: other[field],
+                                identity=lambda other: other.get("off_at", other["completed"]),
+                                sparse_minimum=1) or []
 
 
 def corroborated_control_sample(row, peers, *, bin_minutes=None):
@@ -58,12 +64,7 @@ def control_hold(row, rows):
 
 # Evaluate seasonal promotion using admitted evidence only; related: curve_storage.py.
 def long_term_control_supported(row, rows, bin_minutes, *, weather_field=None):
-    peers = _control_peers(row, rows)
-    if weather_field is not None:
-        group = heating_outdoor_bucket(row[weather_field])
-        if group is None:
-            return False
-        peers = [peer for peer in peers if heating_outdoor_bucket(peer[weather_field]) == group]
+    peers = _control_peers(row, rows, weather_field=weather_field)
     return corroborated_control_sample(row, peers, bin_minutes=bin_minutes)
 
 
@@ -97,7 +98,7 @@ def _duration_base(rows, minutes, now, outdoor=None):
     for row in rows:
         weight = exp(-max(0, now-row["completed"]) / (30*86400)) * row.get("outcome_weight", 1.0)
         if outdoor is not None:
-            weight *= exp(-.5 * ((row["outdoor"] - outdoor) / 5) ** 2)
+            weight *= outdoor_weight(row["outdoor"], outdoor)
         total, duration, rise = buckets.get(round(row["minutes"] / 5), (0.0, 0.0, 0.0))
         buckets[round(row["minutes"] / 5)] = (total+weight, duration+weight*row["minutes"],
                                               rise+weight*(row["peak"]-row["off"]))
@@ -156,22 +157,6 @@ class ForecastCalibration:
             reference = max(row["completed"] for row in rows)
             self._fitted = key, _fit_calibration(rows, reference)
         return self._fitted[1]
-
-
-# Select the narrowest independently supported measured weather neighborhood; related: curve_learning.py.
-def outdoor_neighborhood(rows, outdoor, weather, comparable=lambda row: True, identity=None, *, selection=None):
-    if heating_outdoor_bucket(outdoor) is None:
-        return None
-    for radius, minimum in ((1, 5), (1.5, 5), (2.5, 5), (5, 3)):
-        local = [row for row in rows if weather(row) is not None and abs(weather(row) - outdoor) <= radius]
-        evidence = [row for row in local if comparable(row)]
-        count = len({identity(row) for row in evidence}) if identity else len(evidence)
-        if count >= minimum:
-            # Expose the actual neighborhood to diagnostics; related: frontend/panel.js.
-            if selection is not None:
-                selection.update(outdoor_radius=radius, outdoor_selected_samples=len(local))
-            return local
-    return None
 
 
 # Predict from measured duration and supported outdoor neighborhoods; related: curve_learning.py.

@@ -7,7 +7,7 @@ import json
 from math import exp, isfinite
 from statistics import mean
 
-from .peak_prediction import outdoor_neighborhood
+from .outdoor_learning import outdoor_neighborhood, outdoor_weight
 
 
 def finite(value):
@@ -114,7 +114,9 @@ def below_prediction(bins, elapsed, delay, outdoor, *, peak_delta=None):
         if peers:
             radii.append(selection["outdoor_radius"])
             counts.append(len(peers))
-            local += mean(r[0] for r in peers) * fraction
+            # Match the OFF curve's weather weighting. Related: curve_learning.py.
+            weights = [outdoor_weight(r[1], outdoor) for r in peers]
+            local += sum(r[0] * w for r, w in zip(peers, weights)) / sum(weights) * fraction
             local_low = min(local_low, local)
     supported = len(radii) == len(segments)
     if peak_delta is not None:

@@ -443,7 +443,9 @@ class PredictiveOffControl:
                 limits["prediction_source"] = "sunrise_runtime"
         runtime_points = model._runtime_curve(outdoor) if len(model.runtime_samples) >= MIN_RUNTIME_SAMPLES else []
         # Fall back to the common measured curve when the local curve cannot cover the request; related: curve_learning.py.
-        conditioned = model._runtime_outdoor_samples(outdoor) is not None
+        # Report only the neighborhood used for runtime. Related: frontend/panel.js.
+        selection = {}
+        conditioned = model._runtime_outdoor_samples(outdoor, selection=selection) is not None
         if conditioned and (len(runtime_points) < 2 or target - cycle.baseline > runtime_points[-1][1]
                             or elapsed_minutes > runtime_points[-1][0]
                             or (reserved is not None and reserved > runtime_points[-1][0])
@@ -504,6 +506,7 @@ class PredictiveOffControl:
                 "elapsed_heating_minutes": elapsed_minutes,
                 "rise_start_delay_minutes": response[1] if (response := model._runtime_response(outdoor if conditioned else None)) else None,
                 "outdoor_bucket": heating_outdoor_bucket(outdoor),
+                "outdoor_temperature": outdoor, **(selection if conditioned else {}),
                 "outdoor_conditioned": conditioned,
                 "confidence": self._prediction_confidence("curve")[0],
                 "comparison_count": self._prediction_confidence("curve")[1],
@@ -578,6 +581,7 @@ class PredictiveOffControl:
             "runtime_control_minimum": limits["applied_minimum"], "shortfall_minimum": failure_minimum,
             "runtime_shutdown_limits": limits,
             "runtime_curve_range": {"minimum_heating_minutes": left, "maximum_heating_minutes": right},
+            "outdoor_temperature": outdoor,
             "outdoor_bucket": heating_outdoor_bucket(outdoor),
             "outdoor_conditioned": group != "GLOBAL", "generated_at": wall_now, "temperature": temperature,
         }

@@ -306,7 +306,10 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(below_prediction(bins, 1, 10, 5))
         result = below_prediction(bins, 0, 10, 5)
         self.assertEqual(result["outdoor_radius"], 1.5)
-        self.assertAlmostEqual(result["cooling_delta"], -.24)
+        # Two intervals, four exact matches and one 1.5 C away. Related: start_learning.py.
+        from math import exp
+        weight = exp(-.5 * (1.5 / 5) ** 2)
+        self.assertAlmostEqual(result["cooling_delta"], 2 * (-.4 - .2 * weight) / (4 + weight))
         bins[1] = [(-.2, None)] * 3
         self.assertEqual(below_prediction(bins, 0, 10, 5)["cooling_source"], "global")
         self.assertEqual(below_prediction(bins, 0, 10, None)["outdoor_correction"], 0)
@@ -532,7 +535,9 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000), 0)
             await self.store.save(replace(second, cycle_id="held-second-undershoot", target_peak_temperature=23.5))
             self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000, started_at=8500), 0)
-            self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, 4.9, 10000), 0)
+            # Cross a legacy 5 C boundary, but never exceed the radius. Related: outdoor_learning.py.
+            self.assertAlmostEqual(self.store.model.shortfall_minimum(22.7, 23.5, 4.9, 10000), 44.9)
+            self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, .2, 10000), 0)
             self.assertAlmostEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000), 44.9)
             await self.store.open()
             self.assertAlmostEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000), 44.9)

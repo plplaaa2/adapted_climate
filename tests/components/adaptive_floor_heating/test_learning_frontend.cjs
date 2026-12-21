@@ -16,7 +16,7 @@ const assert=require("node:assert/strict");const path=require("node:path");
       window.data={status:"ready",unit:"°C",bucket_minutes:5,common_on:[{index:0,minutes:5,rise:.3,seed_rise:.4,samples:1,observed_mean:.2,minimum:.2,maximum:.2}],curves:{
         WARM_HEATING:{current:[point(0,0),point(1,.1),point(2,.16,2),point(3,.13)],long_term:[point(0,.02,8,4),point(1,.08,8,4),point(2,.12,8,4)],current_confidence:0,long_term_confidence:.8,accepted:18,rejected:2,promotion:{threshold:.7,aggregate:{covered_buckets:4,weakest_index:2,reasons:["INSUFFICIENT_SAMPLES"]}}},
         PREDICTIVE_WARM_HEATING:{current:[],long_term:[],current_confidence:0,long_term_confidence:0,accepted:0,rejected:0},
-        COOLING:{current:[],long_term:[point(0,-.05,8,3),point(1,-.1,8,3)],outdoor:[{group:"COLD",index:1,delta:-.2,samples:3,layer:"blended",current_samples:3,long_term_samples:8}],current_confidence:0,long_term_confidence:.9,accepted:8,rejected:0},
+        COOLING:{selection:{outdoor_temperature:0,outdoor_radius:1.5,minimum_samples:5},current:[],long_term:[point(0,-.05,8,3),point(1,-.1,8,3)],outdoor:[{group:"COLD",index:1,delta:-.2,samples:3,layer:"blended",current_samples:3,long_term_samples:8}],current_confidence:0,long_term_confidence:.9,accepted:8,rejected:0},
       }};
       window.serviceCalls=[];
       window.hass={config:{unit_system:{temperature:"°C"},time_zone:"Asia/Seoul"},connection:{connected:true,subscribeEvents:async()=>()=>{}},states:{
@@ -120,6 +120,8 @@ const assert=require("node:assert/strict");const path=require("node:path");
     assert.equal(await card.locator("[data-learning-point^='current:']").count(),0);
     assert.equal(await card.locator("[data-learning-point^='long_term:']").count(),2);
     assert.match(await card.locator("svg").textContent(),/최고점부터/);
+    // Verify measured selection alongside legacy columns. Related: curve_api.py, panel.js.
+    assert.match(await card.locator(".outdoor-cooling summary").textContent(),/0°C ±1\.5°C · n≥5/);
     await card.locator(".outdoor-cooling summary").click();
     assert.match(await card.locator(".outdoor-cooling tbody").textContent(),/5–10분.*-0\.20 °C \(최근 3회 · 장기 8회\) · 장기\+최근/);
     await panel.getByRole("tab",{name:"학습 분석",exact:true}).click();

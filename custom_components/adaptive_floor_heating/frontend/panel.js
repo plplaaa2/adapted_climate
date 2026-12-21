@@ -1461,7 +1461,12 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         ? `${activeReservation.extension_minutes.toFixed(2)} min · initial plan ${activeReservation.original_planned_minutes.toFixed(1)} min`
         : `${activeReservation.extension_minutes.toFixed(2)}분 · 최초 예약 ${activeReservation.original_planned_minutes.toFixed(1)}분`]] : []),
       ["학습된 온도 상승 지연", numeric(current.rise_start_delay_minutes) ? `${current.rise_start_delay_minutes.toFixed(0)}분` : "정보 없음"],
-      ["외기 조건", current.outdoor_bucket ? `${outdoorLabels[current.outdoor_bucket] || current.outdoor_bucket} · ${current.outdoor_conditioned ? (current.off_control && source !== "long_term" ? "외기 유사도 가중" : "구간 학습 적용") : "전체 학습 사용"}` : "외기 정보 없음"],
+      // Show actual runtime evidence, including zero degrees. Related: predictive_off_control.py.
+      [english ? "Outdoor conditions" : "외기 조건", numeric(current.outdoor_temperature)
+        ? `${current.outdoor_temperature.toFixed(1)}°C · ` + (current.outdoor_conditioned && numeric(current.outdoor_radius)
+          ? `±${current.outdoor_radius}°C · ${current.outdoor_selected_samples}${english ? " samples" : "회"}`
+          : (english ? "Common curve" : "공통 학습"))
+        : current.outdoor_bucket ? `${outdoorLabels[current.outdoor_bucket] || current.outdoor_bucket} · ${current.outdoor_conditioned ? (current.off_control && source !== "long_term" ? "외기 유사도 가중" : "구간 학습 적용") : "전체 학습 사용"}` : "외기 정보 없음"],
       ["학습 가동시간 범위", numeric(range?.minimum_heating_minutes) && numeric(range?.maximum_heating_minutes) ? `${range.minimum_heating_minutes.toFixed(0)}~${range.maximum_heating_minutes.toFixed(0)}분` : "정보 없음"],
       [english ? "Earliest predictive stop" : "예측 정지 최소 가동시간", numeric(earlyFloor)
         ? (english ? `After ${earlyFloor.toFixed(1)} min` : `${earlyFloor.toFixed(1)}분 이후`)
@@ -2380,12 +2385,15 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       // Compare outdoor groups at the same elapsed time; related: curve_api.py.
       const previousOutdoor=box.querySelector(".outdoor-cooling");
       previousOutdoor?.remove();
-      if(this.learningKind==="COOLING" && curve?.outdoor?.length){
+      if(this.learningKind==="COOLING" && (curve?.outdoor?.length || curve?.selection)){
         const details=document.createElement("details");
         details.className="outdoor-cooling";
         details.open=previousOutdoor?.open ?? false;
         const heading=document.createElement("summary");
         heading.textContent="외기별 냉각 비교";
+        // Distinguish live ON evidence from the historical table. Related: curve_api.py.
+        const selected=curve.selection;
+        if(selected) heading.textContent += ` · ${selected.outdoor_temperature}°C ±${selected.outdoor_radius}°C · n≥${selected.minimum_samples}`;
         details.append(heading);
         const table=document.createElement("table");
         const header=table.createTHead().insertRow();
@@ -2395,9 +2403,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           cell.textContent=label;
           header.append(cell);
         }
-        const data=new Map(curve.outdoor.map(point=>[`${point.index}:${point.group}`,point]));
+        const data=new Map((curve.outdoor || []).map(point=>[`${point.index}:${point.group}`,point]));
         const body=table.createTBody();
-        for(const index of [...new Set(curve.outdoor.map(point=>point.index))].sort((a,b)=>a-b)){
+        for(const index of [...new Set((curve.outdoor || []).map(point=>point.index))].sort((a,b)=>a-b)){
           const row=body.insertRow();
           row.insertCell().textContent=`${index*5}–${(index+1)*5}분`;
           for(const group of ["WARM","NORMAL","COLD","VERY_COLD"]){
@@ -2410,8 +2418,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           }
         }
         const note = document.createElement("p");
-        note.textContent = "예측 ON은 반응 지연 전체를 덮는 외기별 학습을 우선 사용합니다. 해당 구간의 근거가 부족하면 공통 냉각을 확인합니다.";
-        details.append(note, table);
+        note.textContent = "표는 과거 외기 구간별 평균입니다. 예측 ON은 현재 외기에서 ±1~5°C 이내의 기록을 찾습니다.";
+        details.append(note);
+        if(curve.outdoor?.length) details.append(table);
         box.append(details);
       }
       const detail=box.querySelector(".learning-detail");detail.textContent="5분 구간별 온도 변화량 · 누락 구간은 연결하지 않습니다.";
@@ -2504,7 +2513,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   compactPredictionHistory(history, climateEntityId) {
     const forecast=value => {
       if (!value || typeof value!=="object") return value ?? null;
-      const keys=["model","off_model","off_learning_source","predicted_peak","peak_minutes","required_heating_minutes","elapsed_heating_minutes","rise_start_delay_minutes","outdoor_bucket","outdoor_conditioned","confidence","comparison_count","sample_coverage","model_confidence","runtime_curve_range","runtime_extrapolated","runtime_control_minimum","shortfall_minimum","accepted_cycles","generated_at","temperature","peak_forecast","off_control","residual_preview"];
+      const keys=["model","off_model","off_learning_source","predicted_peak","peak_minutes","required_heating_minutes","elapsed_heating_minutes","rise_start_delay_minutes","outdoor_temperature","outdoor_radius","outdoor_selected_samples","outdoor_bucket","outdoor_conditioned","confidence","comparison_count","sample_coverage","model_confidence","runtime_curve_range","runtime_extrapolated","runtime_control_minimum","shortfall_minimum","accepted_cycles","generated_at","temperature","peak_forecast","off_control","residual_preview"];
       return Object.fromEntries(keys.filter(key=>value[key]!==undefined).map(key=>[key,value[key]]));
     };
     const lastForecast=value => {

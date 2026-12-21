@@ -2853,7 +2853,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         model.peak_samples = [sample(21, 22.5, 22.8, d, 5, wall - 8000 - d)
                               for d in (25, 26, 34, 35, 44, 45, 52, 54, 60, 65, 70)]
         model.load_runtime_samples([(25, .7), (28, 1.2), (45, 1.6), (70, 2.1)])
-        model.shortfall_samples = [(37, 22.2, 23.5, None, wall-8000), (50, 22.2, 23.5, 6, wall-9000)]
+        # Cross the measured ±5 C limit at 5.0 C. Related: outdoor_learning.py.
+        model.shortfall_samples = [(37, 22.2, 23.5, None, wall-8000), (50, 22.2, 23.5, 10, wall-9000)]
         r.curve_store = SimpleNamespace(model=model)
         r.curve_tracker.cycle = CurveCycle("act", wall-2160, "THRESHOLD_START", "BALANCED",
                                            "WARM_HEATING", 22.2, 22.5, wall, wall+300)

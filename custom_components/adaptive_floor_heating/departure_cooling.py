@@ -5,6 +5,7 @@ from datetime import datetime, timedelta
 from math import ceil, isfinite
 from statistics import mean
 
+from .outdoor_learning import outdoor_neighborhood, valid_outdoor
 from .start_learning import below_prediction, finite
 
 
@@ -24,13 +25,12 @@ def solar_deadline(history, sunrise, outdoor):
         sample = next((s for s in record.get("solar_samples", ()) if s.get("at") == rise), {})
         temp = sample.get("outdoor_temperature")
         peak, off = sample.get("heater_peak_at"), sample.get("heater_off_at")
-        if (sample.get("sunny") != 1 or not finite(temp) or abs(temp - outdoor) > 5
+        if (sample.get("sunny") != 1 or not valid_outdoor(temp)
                 or (finite(off) and off > day and (not finite(peak) or peak < off or peak >= rise))):
             continue
-        delays[day] = rise - day
-    if len(delays) < 3:
-        return None
-    return sunrise + max(delays.values())
+        delays[day] = (rise - day, temp)
+    peers = outdoor_neighborhood(delays.values(), outdoor, lambda row: row[1])
+    return sunrise + max(row[0] for row in peers) if peers else None
 
 
 # Only a pending predictive start can be deferred. Related: runtime.py, controller.py.
@@ -187,8 +187,14 @@ def _comparable(h, start, outdoor, sunrise):
             and not h.get("exclusion_reason") and bool(h.get("sunrise_saving")) == sunrise
             and all(finite(h.get(k)) for k in ("start", "off", "peak", "lag",
                     "hold_seconds", "boiler_on_seconds", "target_temperature"))
-            and abs(h["start"] - start) <= .5
-            and (not finite(outdoor) or (finite(h.get("outdoor")) and abs(h["outdoor"] - outdoor) <= 5)))
+            and abs(h["start"] - start) <= .5)
+
+
+# Select weather after matching each candidate's run and peak. Related: predictive_off_control.py.
+def _local_holds(rows, outdoor):
+    if not finite(outdoor):
+        return rows
+    return outdoor_neighborhood(rows, outdoor, lambda h: h.get("outdoor")) or []
 
 
 # Search observed durations and five-minute steps before the normal cutoff.
@@ -212,10 +218,10 @@ def morning_runtime(holds, model, start, target, outdoor, remaining, elapsed, fl
         if not finite(peak) or peak > target + 1e-6 or horizon <= 0:
             continue
         runs, losses = [], []
-        for h in peers:
+        matched = [h for h in peers if abs(h["boiler_on_seconds"] / 60 - minutes) <= max(5, minutes * .2)
+                   and abs(h["peak"] - peak) <= .5]
+        for h in _local_holds(matched, outdoor):
             run = h["boiler_on_seconds"] / 60
-            if abs(run - minutes) > max(5, minutes * .2) or abs(h["peak"] - peak) > .5:
-                continue
             loss = _loss_until(h, horizon)
             if loss is None:
                 runs.clear()
@@ -241,16 +247,11 @@ def regular_coverage(holds, model, start, target, outdoor, remaining, elapsed):
     if not finite(duration):
         return False
     horizon = remaining - max(0, duration - elapsed)
-    matches = 0
-    for h in holds:
-        if (_comparable(h, start, outdoor, False) and abs(h["peak"] - target) <= .5
-                and abs(h["boiler_on_seconds"] / 60 - duration) <= max(5, duration * .2)
-                and _loss_until(h, horizon) is not None):
-            matches += 1
-            if matches >= 3:
-                return True
-    return False
-
+    matches = [h for h in holds if _comparable(h, start, outdoor, False)
+               and abs(h["peak"] - target) <= .5
+               and abs(h["boiler_on_seconds"] / 60 - duration) <= max(5, duration * .2)
+               and _loss_until(h, horizon) is not None]
+    return len(_local_holds(matches, outdoor)) >= 3
 
 # Compare now, the next five-minute review and the intact reservation.
 # Future candidates are advisory only. Related: predictive_off_control.py.
@@ -270,6 +271,7 @@ def last_run(holds, *, elapsed, planned, remaining, temperature, start, outdoor,
             continue
         estimate = min(peak, baseline) + projected - baseline
         losses, runtimes = [], []
+        matched = []
         for h in holds:
             if not _comparable(h, start, outdoor, sunrise):
                 continue
@@ -277,6 +279,9 @@ def last_run(holds, *, elapsed, planned, remaining, temperature, start, outdoor,
             if (abs(run - duration) > max(5, duration * .2)
                     or abs(h["off"] - temperature) > .5 or abs(h["peak"] - estimate) > .5):
                 continue
+            matched.append(h)
+        for h in _local_holds(matched, outdoor):
+            run = h["boiler_on_seconds"] / 60
             loss = _loss_until(h, horizon)
             if loss is None:
                 # A truncated nearby trace cannot be counted as a successful long hold.

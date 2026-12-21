@@ -70,6 +70,8 @@ Three cycles do not guarantee support for every outdoor temperature or runtime. 
 - A smaller allowance does not retract time already granted. Model changes and temporary forecast gaps preserve the reservation. After restart, early stops and extensions resume once the same run, sensor, heater and learning evidence are confirmed. User changes to the target or HOME/AWAY trigger recalculation.
 - Prediction analysis shows initial and extended plans, used and remaining extension time, and the selected outdoor range and sample count. The stop request may precede confirmed heater shutdown.
 - **Outdoor adjustment** looks for five eligible cycles within ±1°C, ±1.5°C and ±2.5°C in order, then three within ±5°C. Cycles more than 5°C away are excluded from the adjustment. If outdoor readings are missing or the selected cycles cannot support a prediction, the model uses shared history across outdoor temperatures.
+- Runtime, residual heat and cooling estimates give greater weight to closer temperatures. Prediction analysis shows the selected runtime radius and sample count. The cooling table retains historical band averages. Seasonal summaries without exact readings remain shared.
+- Shortfall protection retains individual misses within ±5°C. A held miss requires two independent stops. Morning savings use the same neighborhood search and retain the longest rise delay or largest cooling loss among selected records.
 - **Residual observation** continues after shutdown while the room may still warm. It is needed to confirm the Peak and compare the original forecast with the result.
 
 ### Early-stop limits
@@ -117,7 +119,7 @@ Find the summary under **Learning Analysis → Cooling cycle → Sustained cooli
 
 Save a local departure time in prediction settings. Midnight disables the feature. With no workday sensor, the integration only observes cooling. Selecting today's workday binary sensor enables start deferral. Optionally select a distinct tomorrow sensor for decisions before midnight.
 
-On workdays (on), the deadline is departure. On holidays (off), sunny weather, outdoor temperature and local sunrise are required. The latest rise delay among at least three sunny days within 5°C from the last 30 accepted records within 90 days determines the deadline. Missing evidence or a detected rise restores normal control.
+On workdays (on), the deadline is departure. On holidays (off), sunny weather, outdoor temperature and local sunrise are required. The latest rise delay among sunny days selected by the outdoor search above from the last 30 accepted records within 90 days determines the deadline. Missing evidence or a detected rise restores normal control.
 
 Only predictive ON in AUTO at HOME can be deferred. The deadline must be closer than the response delay. The projected minimum must clear both the normal start threshold and setpoint minus 0.5°C by at least 0.05°C. Regular starts and HOME/AWAY selection remain unchanged.
 
