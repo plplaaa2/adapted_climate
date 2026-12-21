@@ -322,12 +322,28 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
             linear-gradient(155deg,color-mix(in srgb,var(--accent) 5%,transparent),transparent 62%);
           box-shadow:0 5px 18px rgb(28 44 76 / 5%);
         }
-        #dashboard .overview .box::before {
-          content:""; position:absolute; z-index:-1; pointer-events:none;
-          width:106px; height:106px; top:8px; right:18%; transform:rotate(-10deg);
-          mask:var(--symbol) center/contain no-repeat; background:var(--accent); opacity:.1;
+        /* Keep dark cards neutral and concentrate color in labels. Related: test_sensor_frontend.cjs. */
+        #dashboard.dark { color-scheme:dark; }
+        #dashboard.dark .overview > :first-child { --accent:#ffb37a; }
+        #dashboard.dark .overview > :nth-child(2) { --accent:#afa4ff; }
+        #dashboard.dark .overview > :nth-child(3) { --accent:#5cdaca; }
+        #dashboard.dark .box {
+          --surface:color-mix(in srgb,var(--card-background-color,#202020) 58%,#1c2a40);
+          --ink:var(--primary-text-color,#edf3fa);
+          --divider-color:color-mix(in srgb,var(--surface) 85%,var(--ink));
+          --secondary-text-color:color-mix(in srgb,var(--ink) 73%,var(--surface));
+          background:linear-gradient(125deg,color-mix(in srgb,var(--accent) 5%,var(--surface)),var(--surface) 68%);
+          border-color:var(--divider-color);
+          box-shadow:0 5px 16px #0002;
         }
-        #dashboard .overview .box:first-child::before { right:5%; width:132px; height:132px; }
+        #dashboard.dark .phase, #dashboard.dark select, #dashboard.dark input[type=number] {
+          background:color-mix(in srgb,var(--surface) 76%,#080f1b);
+          border-color:var(--divider-color);
+        }
+        #dashboard.dark h2 button { background:var(--tint); color:var(--accent); }
+        #dashboard.dark h2 button:hover { background:color-mix(in srgb,var(--accent) 22%,var(--surface)); }
+        #dashboard.dark .arc-track { stroke:var(--divider-color); }
+        #dashboard.dark .heating .arc-value, #dashboard.dark .heating .arc-handle { stroke:var(--accent); }
         #dashboard h2 { display:flex; align-items:center; justify-content:flex-start; gap:10px; font-size:17px; }
         #dashboard h2::before {
           content:""; flex:none; width:36px; height:36px; border-radius:12px;
@@ -361,7 +377,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           #dashboard .box { padding:15px; }
           #dashboard h2 { font-size:15px; gap:6px; }
           #dashboard h2 button { padding:0 6px; font-size:12px; }
-          #dashboard .overview .box::before { width:78px; height:78px; }
         }
         /* Dashboard chart layout. Related file: frontend/panel.js (dashboard markup). */
         .dashboard-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--panel-space); margin: var(--panel-space) 0; }
@@ -863,6 +878,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   // Related: climate.py unique IDs and panel.py local custom-panel registration.
   set hass(value) {
     this._hass = value;
+    // Follow the selected HA theme independently of OS preferences. Related: test_sensor_frontend.cjs.
+    this.shadowRoot.querySelector("#dashboard").classList.toggle("dark", Boolean(value?.themes?.darkMode));
     this.syncPanelLanguage();
     if (value?.connection?.connected === false) {
       this.disconnectedCallback();
