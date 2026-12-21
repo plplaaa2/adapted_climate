@@ -165,6 +165,7 @@
       "peak_observation_hours": {"name": "Peak observation limit"}
     },
     "switch": {
+      "temperature_hold": {"name": "Temperature hold"},
       "sunrise_saving": {"name": "Sunrise saving"}
     },
     "time": {

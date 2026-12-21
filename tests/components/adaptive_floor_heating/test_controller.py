@@ -14,6 +14,28 @@ class ControllerTests(unittest.TestCase):
         model.report_temperature(temperature, 0)
         return model
 
+    # Exercise independent overrides and both mode gates. Related: controller.py.
+    def test_temperature_hold(self):
+        model = self.model(22.75)
+        model.mode = "auto"
+        model.report_temperature(22.75, 1800)
+        self.assertFalse(model.decide(1800, False, 0).heating)
+        model.temperature_hold = True
+        self.assertTrue(model.decide(1800, False, 0).heating)
+        self.assertEqual(model.stop_target(), 23.25)
+        model.settings = Settings(cold_tolerance=.4, hot_tolerance=.3, hold_hot_tolerance=.35)
+        self.assertEqual(model.start_tolerance(), .2)
+        self.assertEqual(model.stop_target(), 23.3)
+        model.settings = Settings(hold_cold_tolerance=.15, hot_tolerance=.6)
+        self.assertEqual(model.start_tolerance(), .15)
+        self.assertEqual(model.stop_target(), 23.3)
+        model.preset = "away"
+        self.assertEqual(model.start_tolerance(), .5)
+        self.assertEqual(model.stop_target(), 23.6)
+        model.preset, model.mode = "home", "heat"
+        self.assertEqual(model.start_tolerance(), .5)
+        self.assertEqual(model.stop_target(), 23)
+
     def test_initial_off_and_startup_gate(self):
         model = ThermostatController(Settings())
         model.report_temperature(18, 0)

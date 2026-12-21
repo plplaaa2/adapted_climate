@@ -56,6 +56,15 @@ class PredictiveStop:
 class HeatingRuntime(PredictiveOffControl):
     """Run one standalone thermostat on HA's event loop with one actuator owner."""
 
+    # Keep preset and effective tolerances in one place. Related: controller.py, switch.py.
+    @property
+    def preset(self):
+        return self.controller.preset
+
+    @preset.setter
+    def preset(self, value):
+        self.controller.preset = value
+
     def __init__(self, hass, entry, settings: Settings) -> None:
         self.hass, self.entry = hass, entry
         self.heaters = (
@@ -315,6 +324,7 @@ class HeatingRuntime(PredictiveOffControl):
         self.controller.target, self.controller.mode = data["target"], data["mode"]
         self.preset = data["preset"]
         self.prediction_mode = data["prediction_mode"]
+        self.controller.temperature_hold = data.get("temperature_hold") is True
         self.sunrise_enabled = data["sunrise_enabled"]
         self.departure_time = ClockTime.fromisoformat(data.get("departure_time", "00:00:00"))
         self.departure = DepartureObserver(data.get("departure_history"))
@@ -1050,7 +1060,7 @@ class HeatingRuntime(PredictiveOffControl):
                         hold_settings={
                             "target_temperature": self.controller.target,
                             "hot_tolerance": stop_tolerance,
-                            "cold_tolerance": self.controller.settings.cold_tolerance,
+                            "cold_tolerance": self.controller.start_tolerance(),
                         } if aggregate is True else None,
                     )
                     tracked = self.curve_tracker.cycle
@@ -1170,7 +1180,7 @@ class HeatingRuntime(PredictiveOffControl):
         else:
             start, elapsed = room, 0
             below = self.curve_tracker._below_target_cooling
-            threshold = self.controller.target - self.controller.settings.cold_tolerance
+            threshold = self.controller.target - self.controller.start_tolerance()
             if (below and cycle is None and threshold < room < self.controller.target
                     and abs(below.lower_temperature - threshold) < 1e-5):
                 delay, _ = start_delay(self.curve_store, wall_now)
@@ -1193,7 +1203,7 @@ class HeatingRuntime(PredictiveOffControl):
                 failure = model.shortfall_minimum(start, target, self.curve_tracker.heating_weather(wall_now),
                                                   wall_now, started_at=cycle.started_at)
                 minimum = max(minimum, failure or 0)
-            floor = self.controller.target - min(.5, self.controller.settings.cold_tolerance)
+            floor = self.controller.target - min(.5, self.controller.start_tolerance())
             review = morning_runtime(holds, model, start, target, outdoor, remaining, elapsed, floor, minimum)
             if review:
                 if self.actuator.observed:
@@ -2391,7 +2401,7 @@ class HeatingRuntime(PredictiveOffControl):
     # Publish the actual ON evidence without changing the decision; related: curve_learning.py, climate.py, frontend/panel.js.
     def _predictive_start(self, decision: Decision, now: float) -> Decision:
         """Use continuous cooling evidence over the full response delay; related: climate.py, switch.py."""
-        threshold = self.controller.target - self.controller.settings.cold_tolerance
+        threshold = self.controller.target - self.controller.start_tolerance()
         info = {"status": "insufficient_data", "predicted_minimum": None, "threshold": threshold}
         self.start_prediction = info
         if self.prediction_mode == "eco":
@@ -2615,6 +2625,7 @@ class HeatingRuntime(PredictiveOffControl):
             "auto_external_override": self.controller.auto_external_override,
             "preset": self.preset,
             "prediction_mode": self.prediction_mode,
+            "temperature_hold": self.controller.temperature_hold,
             "sunrise_enabled": self.sunrise_enabled,
             "departure_time": self.departure_time.isoformat(),
             "departure_history": list(self.departure.history),
@@ -2815,18 +2826,34 @@ class HeatingRuntime(PredictiveOffControl):
                 if self.curve_tracker.heater is False:
                     self.curve_tracker.invalidate("MANUAL_PRESET_CHANGE")
         previous_target = self.controller.target
+        previous_band = self.controller.start_tolerance(), self.controller.stop_tolerance()
         self.preset = preset
         self.controller.set_target(
             self.controller.settings.home_temperature if preset == "home"
             else self.controller.settings.away_temperature
         )
-        if self.controller.target != previous_target:
+        if (self.controller.target != previous_target
+                or previous_band != (self.controller.start_tolerance(), self.controller.stop_tolerance())):
             self._buffer_climate_target()
             self._clear_pending_runtime_off_schedule()
             # Recalculate the reservation for the new preset target; related: _runtime_cutoff_decision.
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate_hold("MANUAL_TARGET_CHANGE")
             self._clear_runtime_off_schedule()
+        self.evaluate()
+
+    # Reprice active runs only when thresholds actually change. Related: controller.py, storage.py.
+    def set_temperature_hold(self, enabled: bool) -> None:
+        controller = self.controller
+        if controller.stopping:
+            raise ValueError("The integration is stopping")
+        previous = controller.start_tolerance(), controller.stop_tolerance()
+        controller.temperature_hold = enabled
+        if previous != (controller.start_tolerance(), controller.stop_tolerance()):
+            self._clear_pending_runtime_off_schedule()
+            self._clear_runtime_off_schedule()
+            if self.actuator.observed is not False:
+                self.curve_tracker.invalidate_hold("MANUAL_TARGET_CHANGE")
         self.evaluate()
 
     def set_prediction_mode(self, mode: str) -> None:

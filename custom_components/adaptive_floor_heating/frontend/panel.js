@@ -350,9 +350,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         @media (max-width:430px), (min-width:701px) and (max-width:840px) {
           .status-section .accepted-counts { grid-template-columns:minmax(0,1fr) auto; }
         }
-        .status-section dt, .peak-limit-description { word-break:keep-all; overflow-wrap:anywhere; }
+        .status-section dt { word-break:keep-all; overflow-wrap:anywhere; }
         .overview .dial-settings summary { flex-wrap:wrap; }
-        .overview .peak-limit-description { font-size:12px; color:var(--secondary-text-color,#657588); }
         .status-section dd { overflow-wrap:anywhere; }
         .dashboard-charts > .graph { grid-column:1/-1; }
         .graph .graph-detail { position:absolute; width:1px; height:1px; min-height:0; margin:0; overflow:hidden; clip-path:inset(50%); }
@@ -543,12 +542,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .dial-settings { border-top:1px solid var(--divider-color); margin-top:16px; padding-top:16px; }
         .dial-settings summary { display:flex; align-items:baseline; gap:8px; cursor:pointer; min-height:32px; list-style:none; }
         .dial-settings summary::-webkit-details-marker { display:none; }
-        .dial-settings-title::before, .peak-limit-arrow::after { content:"" / ""; display:inline-block; width:.65em; height:.55em; background:currentColor; clip-path:polygon(0 0,100% 0,50% 100%); }
+        .dial-settings-title::before { content:"" / ""; display:inline-block; width:.65em; height:.55em; background:currentColor; clip-path:polygon(0 0,100% 0,50% 100%); }
         .dial-settings-title::before { margin-inline-end:6px; }
         .dial-settings:not([open]) .dial-settings-title::before { transform:rotate(-90deg); }
-        .peak-limit-description { margin-inline-start:auto; text-align:end; }
-        .peak-limit-arrow::after { margin-inline-start:6px; }
-        .peak-limit-arrow { white-space:nowrap; }
         .dial-setting-grid { display:grid; grid-template-columns:minmax(0,1fr); gap:12px; }
         .dial-setting-grid .control-row { display:grid; grid-template-columns:minmax(0,1fr); gap:5px; margin:8px 0; }
         .dial-setting-grid label { color:var(--secondary-text-color,#657588); font-size:12px; }
@@ -557,11 +553,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .dial-setting-grid .prediction-on-control, .sunrise-heading label { min-height:44px; gap:7px; }
         .prediction-setting-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:8px; }
         .prediction-setting-row .prediction-on-control { flex:none; white-space:nowrap; }
-        .prediction-setting-row .peak-limit-setting { min-width:0; max-width:100%; }
         @media (max-width:400px) { .prediction-setting-row { flex-direction:column; align-items:flex-start; } }
         .dial-settings-title { flex:none; }
-        .prediction-setting-row .peak-limit-control { flex-wrap:wrap; gap:6px; }
-        .peak-limit-control input { box-sizing:border-box; width:54px; min-width:54px; min-height:44px; }
         .sunrise-settings { border-top:1px solid var(--divider-color,#d9e0e7); padding-top:6px; }
         .sunrise-heading { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:4px 12px; }
         .sunrise-status { color:var(--secondary-text-color,#657588); font-size:12px; }
@@ -789,9 +782,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         <div class="dial-setting-grid">
           <div class="prediction-setting-row">
             <label class="prediction-on-control" for="prediction-${index}">예측 ON <input type="checkbox" role="switch" id="prediction-${index}" data-selector="prediction_mode" aria-label="예측 ON" aria-describedby="prediction-samples-${index}"></label>
-            <div class="peak-limit-setting">
-              <label class="peak-limit-control">최고점 관측 한도 <input type="number" data-peak-limit aria-label="최고점 관측 시간 한도 (시간)" aria-describedby="peak-limit-description-${index}">시간</label>
-            </div>
+            <label class="prediction-on-control">온도 유지 <input type="checkbox" role="switch" data-selector="temperature_hold" aria-label="온도 유지"></label>
           </div>
           <small id="prediction-samples-${index}" data-switch-samples="prediction_mode" hidden></small>
           <div class="sunrise-settings" hidden>
@@ -825,16 +816,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       this.renderState();
       this.sendCommand({command:"select", kind:select.dataset.selector, option});
     }));
-    this.shadowRoot.querySelectorAll("[data-sunrise-time], [data-peak-limit]").forEach(input => input.addEventListener("input", () => {
+    this.shadowRoot.querySelectorAll("[data-sunrise-time]").forEach(input => input.addEventListener("input", () => {
       input.dataset.dirty = "true";
     }));
     this.shadowRoot.querySelectorAll("[data-save-sunrise]").forEach(button => button.addEventListener("click", () => {
       const kind = button.dataset.saveSunrise;
       const input = button.parentElement.querySelector(`[data-sunrise-time="${kind}"]`);
       this.sendCommand({command:"sunrise_time", kind, value:input.value, input});
-    }));
-    this.shadowRoot.querySelectorAll("[data-peak-limit]").forEach(input => input.addEventListener("change", () => {
-      this.sendCommand({command:"peak_limit", kind:"peak_limit", value:input.valueAsNumber, input});
     }));
     this.shadowRoot.querySelectorAll(".controls").forEach(controls => {
       const settings = document.createElement("details");
@@ -843,15 +831,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const title = document.createElement("span");
       title.className = "dial-settings-title";
       title.textContent = "예측 운전 설정";
-      const peakLimitDescription = document.createElement("span");
-      peakLimitDescription.className = "peak-limit-description";
-      peakLimitDescription.id = controls.querySelector("[data-peak-limit]").getAttribute("aria-describedby");
-      peakLimitDescription.append("난방 종료 후 최고점 관측 최대 ");
-      const endOfDescription = document.createElement("span");
-      endOfDescription.className = "peak-limit-arrow";
-      endOfDescription.textContent = "시간";
-      peakLimitDescription.append(endOfDescription);
-      summary.append(title, peakLimitDescription);
+      summary.append(title);
       settings.append(summary);
       const grid = controls.querySelector(".dial-setting-grid"), note = grid.nextElementSibling;
       grid.before(settings); settings.append(grid,note);
@@ -3637,7 +3617,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const setting = {prediction_mode:["switch","prediction_on"],sunrise_saving:["switch","sunrise_saving"],
       sunrise_start:["time","sunrise_start"],sunrise_end:["time","sunrise_end"],
       departure_time:["time","departure_time"],
-      peak_limit:["number","peak_observation_hours"]};
+      temperature_hold:["switch","temperature_hold"]};
     if (!Object.hasOwn(setting, kind)) return null;
     const [domain, key] = setting[kind];
     const climate = this.registry.find(entry => entry.unique_id === this.selectedEntry);
@@ -3658,7 +3638,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       this.draftKey = key;
       this.targetDirty = false;
       this.commandMessage = "";
-      this.shadowRoot.querySelectorAll("[data-sunrise-time], [data-peak-limit]").forEach(input => delete input.dataset.dirty);
+      this.shadowRoot.querySelectorAll("[data-sunrise-time]").forEach(input => delete input.dataset.dirty);
     }
     if (!this.targetDirty) this.targetDraft = typeof attrs.temperature === "number" && Number.isFinite(attrs.temperature) ? String(attrs.temperature) : "";
     const blocked = unavailable || this.commandBusy || this.registryStatus !== "ready" || this._hass?.connection?.connected === false;
@@ -3712,20 +3692,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         const needsSamples = Number.isInteger(count) && Number.isInteger(required) && count < required;
         select.disabled = blocked || sibling?.domain !== "switch" || (needsSamples && !select.checked);
         const note = controls.querySelector(`[data-switch-samples="${select.dataset.selector}"]`);
+        if (!note) return;
         note.hidden = !needsSamples;
         const english = /^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
         note.textContent = needsSamples ? (english
           ? `Heating samples: ${count}/${required}` : `일반 난방 학습 ${count}/${required}회`) : "";
       });
       const sunrise = controls.querySelector(".sunrise-settings");
-      // Keep local edits through HA state updates; related: number.py, time.py.
-      const limit = this.selector("peak_limit")?.state;
-      const limitInput = controls.querySelector("[data-peak-limit]");
-      limitInput.min = limit?.attributes?.min ?? 1;
-      limitInput.max = limit?.attributes?.max ?? 12;
-      limitInput.step = limit?.attributes?.step ?? 1;
-      if (!limitInput.dataset.dirty) limitInput.value = limit?.state ?? "";
-      limitInput.disabled = blocked || !limit;
       const savingSwitch = this.selector("sunrise_saving");
       // Only show times for an enabled switch. Related: switch.py, time.py.
       sunrise.querySelector(".sunrise-times").hidden = !(savingSwitch ? savingSwitch.state.state === "on" : attrs.sunrise_saving_enabled === true);
@@ -3804,16 +3777,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           || !/^(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,3})?)?$/.test(data.value)) return;
       target = sibling.entry.entity_id;
       domain = "time"; service = "set_value"; payload = {time:data.value};
-    } else if (data.command === "peak_limit") {
-      const sibling = this.selector("peak_limit");
-      const {min = 1, max = 12} = sibling?.state.attributes ?? {};
-      if (!sibling || !Number.isInteger(data.value) || data.value < min || data.value > max) {
-        this.commandMessage = `최고점 관측 시간 한도를 ${min}~${max}시간 범위의 정수로 입력해 주세요.`;
-        this.renderState();
-        return;
-      }
-      target = sibling.entry.entity_id;
-      domain = "number"; service = "set_value"; payload = {value:data.value};
     } else return;
     const generation = this.generation;
     this.commandBusy = true;
@@ -3889,10 +3852,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   // Build controls from server limits and render entity names as text. Related: panel.en.js.
   drawOptions(root, view, {numbers, sensors, values}, saved) {
     const groups = [
-      ["온도 제어", "목표 온도를 기준으로 난방 시작과 정지 편차를 조절합니다.",
-        {cold_tolerance:"난방 시작 편차", hot_tolerance:"AUTO 정지 편차", heat_hot_tolerance:"HEAT 정지 편차"}],
-      ["운전 시간", "시간은 분 단위입니다. 배율은 장시간 난방 후 대기시간에 적용됩니다.",
-        {minimum_on_time:"최소 가동시간", initial_maximum_on_minutes:"최대 연속 가동시간", minimum_off_time:"최소 정지시간", minimum_off_multiplier:"최소 정지시간 배율"}],
+      // Blank hold offsets track the base controls. Related: controller.py, config_flow.py.
+      ["온도 제어", "온도 유지는 AUTO 재실에서만 적용됩니다. 유지 편차를 비우면 해당 기본 편차의 절반을 사용합니다.",
+        {cold_tolerance:"난방 시작 편차", hot_tolerance:"AUTO 정지 편차", heat_hot_tolerance:"HEAT 정지 편차",
+         hold_cold_tolerance:"온도 유지 시작 편차", hold_hot_tolerance:"온도 유지 정지 편차"}],
+      ["운전 시간", "최고점 관측 한도는 난방 정지 후 잔열을 관측하는 최대 시간입니다.",
+        {minimum_on_time:"최소 가동시간", initial_maximum_on_minutes:"최대 연속 가동시간", minimum_off_time:"최소 정지시간",
+         minimum_off_multiplier:"최소 정지시간 배율", peak_observation_hours:"최고점 관측 한도"}],
       ["프리셋 온도", "재실과 외출 시 사용할 목표 온도입니다.",
         {home_temperature:"재실 (HOME)", away_temperature:"외출 (AWAY)"}],
       ["보호 설정", "온도 보고 한도와 난방기 통신이 끊겼을 때의 학습 유예 시간을 설정합니다.",
@@ -3949,20 +3915,27 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           const minus = add(controls,"button","−");
           input = add(controls,"input");
           input.type = "number";
-          input.required = true;
-          input.step = "any";
-          if (min != null) input.min = Math.min(min,values[key]);
+          const linked = key === "hold_cold_tolerance" || key === "hold_hot_tolerance";
+          input.required = !linked;
+          input.step = linked || key === "peak_observation_hours" ? step : "any";
+          if (min != null) input.min = values[key] == null ? min : Math.min(min,values[key]);
           if (max != null) input.max = max;
-          input.value = values[key];
+          input.value = values[key] ?? "";
+          if (linked) {
+            const base = fields[key.slice(5)].input;
+            const refresh = () => { input.placeholder = (base.valueAsNumber / 2).toFixed(2); };
+            base.addEventListener("input", refresh);
+            refresh();
+          }
           const plus = add(controls,"button","+");
           add(controls,"span",unit);
           for (const [button,sign] of [[minus,-1],[plus,1]]) {
             button.setAttribute("aria-label",label+" "+button.textContent);
             button.onclick = event => {
               event.preventDefault();
-              const next = (input.valueAsNumber || 0) + sign*(unit === "min" ? 1 : step);
+              const next = (input.valueAsNumber || Number(input.placeholder) || 0) + sign*(unit === "min" ? 1 : step);
               input.value = Number(Math.max(input.min || -Infinity,Math.min(input.max || Infinity,next)).toFixed(2));
-              input.oninput();
+              input.dispatchEvent(new Event("input"));
             };
           }
         }
@@ -3970,7 +3943,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         if (key === "temperature_sensor") input.required = true;
         fields[key] = {input,name,unit};
         input.oninput = () => {
-          const value = sensors[key] ? input.value || null : input.valueAsNumber;
+          const value = sensors[key] ? input.value || null : !input.required && input.value === "" ? null : input.valueAsNumber;
           if (value === values[key]) delete changes[key];
           else changes[key] = value;
           row.classList.toggle("changed",key in changes);

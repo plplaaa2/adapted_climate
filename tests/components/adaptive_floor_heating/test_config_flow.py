@@ -137,6 +137,14 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.options["minimum_on_time"], 450)
         self.assertEqual(entry.options["other"], 7)
         self.assertEqual(edit(self.hass, entry, {"minimum_on_time": 4}, before), {"error": "stale"})
+        # Preserve independent automatic offsets. Related: config_flow.py, controller.py.
+        saved = edit(self.hass, entry, {"hold_cold_tolerance": .15, "peak_observation_hours": 8}, result["values"])
+        self.assertEqual(saved["values"]["peak_observation_hours"], 8)
+        self.assertIsNone(saved["values"]["hold_hot_tolerance"])
+        for invalid in (0, .11, True, 3):
+            self.assertIn("error", edit(self.hass, entry, {"hold_hot_tolerance": invalid}, saved["values"]))
+        reset = edit(self.hass, entry, {"hold_cold_tolerance": None}, saved["values"])
+        self.assertIsNone(reset["values"]["hold_cold_tolerance"])
 
     def new_flow(self, flow_id):
         flow = self.flow_module.ConfigFlow()

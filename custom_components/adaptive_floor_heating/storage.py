@@ -410,6 +410,8 @@ def decode_state(
         "hybrid_feedback": {**_decode_residual_feedback(data.get("hybrid_feedback")), "bias": 0.0},
         "preset": preset, "preset_temperature": configured_preset_temperature,
         "prediction_mode": prediction_mode,
+        # Older snapshots default to the regular band. Related: runtime.py.
+        "temperature_hold": data.get("temperature_hold") is True,
         "sunrise_enabled": data.get("sunrise_enabled") is True and sunrise_start is not None and sunrise_end is not None,
         "sunrise_start": sunrise_start or "00:00:00",
         "sunrise_end": sunrise_end or "00:00:00",
@@ -466,6 +468,7 @@ class RuntimeStore:
             "preset": "home", "preset_temperature": home_temperature, "faults": [],
             # New switches start OFF until enough learning is available. Related: switch.py.
             "prediction_mode": "eco",
+            "temperature_hold": False,
             "sunrise_enabled": False, "sunrise_start": "00:00:00", "sunrise_end": "00:00:00",
             "prediction_bias": {model: 0.0 for model in PERSISTED_LEARNING_MODELS},
             "prediction_errors": {model: [] for model in PERSISTED_LEARNING_MODELS},

@@ -812,6 +812,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         times, switches = [], []
         await platform.async_setup_entry(self.hass, self.entry, times.extend)
         await switch_platform.async_setup_entry(self.hass, self.entry, switches.extend)
+        # This switch works before forecast activation. Related: switch.py, storage.py.
+        from custom_components.adaptive_floor_heating.storage import decode_state
+        hold = next(entity for entity in switches if isinstance(entity, switch_platform.TemperatureHoldSwitch))
+        self.assertFalse(hold.is_on)
+        await hold.async_turn_on()
+        self.assertTrue(decode_state(self.runtime.snapshot())["temperature_hold"])
+        await hold.async_turn_off()
+        self.assertFalse(hold.is_on)
         start, end, departure = times
         self.assertEqual(departure.native_value, time())
         await departure.async_set_value(time(8))

@@ -114,7 +114,7 @@ class PredictiveOffControl:
                 return model.predicted_peak(cycle.baseline, minutes, outdoor, points=points)
             return None
 
-        floor = self.controller.target - min(.5, self.controller.settings.cold_tolerance)
+        floor = self.controller.target - min(.5, self.controller.start_tolerance())
         result = last_run(getattr(self.curve_store, "morning_holds", ()),
                           elapsed=elapsed, planned=elapsed if standalone else plan["planned_minutes"],
                           remaining=(morning["deadline"] - time.time()) / 60,

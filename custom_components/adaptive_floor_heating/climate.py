@@ -30,6 +30,7 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
         "temperature_sensor_entity_id", "heater_confirmed_on", "heater_command_pending",
         "curve_fallback_reason", "hybrid_control_support", "start_prediction", "start_learning",
         "heating_prediction_info", "prediction_on", "sunrise_saving_enabled",
+        "temperature_hold", "effective_start_tolerance", "effective_stop_tolerance",
         "sunrise_saving_active", "active_off_model", "runtime_off_plan",
         "last_off_prediction", "last_peak_comparison", "curve_learning_counts",
         "runtime_learning_samples", "curve_rejected_counts", "curve_last_quality_reason",
@@ -143,6 +144,10 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
             "start_learning": getattr(getattr(runtime, "curve_store", None), "start_summary", None),
             "heating_prediction_info": runtime.heating_prediction_info,
             "prediction_on": runtime.prediction_mode != "eco",
+            # Report active limits without changing saved settings. Related: controller.py.
+            "temperature_hold": runtime.controller.temperature_hold,
+            "effective_start_tolerance": runtime.controller.start_tolerance(),
+            "effective_stop_tolerance": runtime.controller.stop_tolerance(),
             "sunrise_saving_enabled": runtime.sunrise_enabled,
             "sunrise_saving_active": runtime.sunrise_saving_active,
             "active_off_model": runtime.active_off_model,

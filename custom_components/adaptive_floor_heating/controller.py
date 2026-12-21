@@ -9,6 +9,7 @@ from .const import (
     CONF_CLIMATE_COMMAND_WAIT, DEFAULT_CLIMATE_COMMAND_WAIT, MAX_CLIMATE_COMMAND_WAIT,
     CONF_COLD_TOLERANCE, CONF_HOT_TOLERANCE, CONF_MIN_OFF, CONF_MIN_ON,
     CONF_HEAT_HOT_TOLERANCE, DEFAULT_HEAT_HOT_TOLERANCE,
+    CONF_HOLD_COLD, CONF_HOLD_HOT,
     CONF_SENSOR_TIMEOUT, DEFAULT_MIN_OFF, DEFAULT_MIN_ON, DEFAULT_SENSOR_TIMEOUT,
     CONF_HEATER_UNAVAILABLE_GRACE, DEFAULT_HEATER_UNAVAILABLE_GRACE, MAX_HEATER_UNAVAILABLE_GRACE,
     CONF_INITIAL_MAX_ON_MINUTES, MIN_INITIAL_MAX_ON_MINUTES, MAX_INITIAL_MAX_ON_MINUTES,
@@ -40,6 +41,9 @@ class Settings:
     climate_command_wait: int = DEFAULT_CLIMATE_COMMAND_WAIT
     # Preserve the legacy double wait for existing entries. Related: runtime.py, config_flow.py.
     minimum_off_multiplier: float = DEFAULT_MIN_OFF_MULTIPLIER
+    # None follows half the corresponding configured tolerance. Related: config_flow.py.
+    hold_cold_tolerance: float | None = None
+    hold_hot_tolerance: float | None = None
 
     @classmethod
     def from_options(cls, options: dict[str, Any]) -> "Settings":
@@ -70,6 +74,13 @@ class Settings:
             values[key] = int(value) if integer else float(value)
             if key in (CONF_HOME_TEMPERATURE, CONF_AWAY_TEMPERATURE):
                 values[key] = round(values[key], 1)
+        for key in (CONF_HOLD_COLD, CONF_HOLD_HOT):
+            value = options.get(key)
+            if value is not None:
+                if (type(value) not in (int, float) or not .05 <= value <= 2
+                        or abs(value * 20 - round(value * 20)) > 1e-8):
+                    raise ValueError(key)
+                values[key] = round(value, 2)
         return cls(**values)
 
 
@@ -102,6 +113,8 @@ class ThermostatController:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.mode = "off"
+        self.temperature_hold = False
+        self.preset = "home"
         self.target = DEFAULT_TARGET
         self.faults: set[str] = set()
         self.auto_external_override = False
@@ -146,10 +159,20 @@ class ThermostatController:
             self.auto_external_override = False
         self.mode = mode
 
-    # Share mode-specific stop thresholds with learning and prediction; related: runtime.py.
+    # Apply the same band to thermostat, forecasts and learning. Related: runtime.py, predictive_off_control.py.
+    def _effective(self, base: float, override: float | None, mode: str) -> float:
+        if mode == "auto" and self.preset == "home" and self.temperature_hold:
+            return min(base, override if override is not None else base / 2)
+        return base
+
+    def start_tolerance(self) -> float:
+        return self._effective(self.settings.cold_tolerance, self.settings.hold_cold_tolerance, self.mode)
+
     def stop_tolerance(self, mode: str | None = None) -> float:
         mode = self.mode if mode is None else mode
-        return self.settings.heat_hot_tolerance if mode == "heat" else self.settings.hot_tolerance
+        if mode == "heat":
+            return self.settings.heat_hot_tolerance
+        return self._effective(self.settings.hot_tolerance, self.settings.hold_hot_tolerance, mode)
 
     def stop_target(self, mode: str | None = None, *, sunrise: bool = False) -> float:
         return self.target if sunrise else self.target + self.stop_tolerance(mode)
@@ -187,7 +210,7 @@ class ThermostatController:
                 end = changed_at + self.settings.minimum_on_time
                 return Decision(True, "WAIT_MIN_ON", end) if now < end else Decision(False, "IDLE")
             return Decision(True, "HEATING")
-        if self.temperature <= self.target - self.settings.cold_tolerance:
+        if self.temperature <= self.target - self.start_tolerance():
             end = changed_at + self.settings.minimum_off_time
             if minimum_off_deadline is not None and isfinite(minimum_off_deadline):
                 end = max(end, minimum_off_deadline)

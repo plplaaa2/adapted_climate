@@ -29,6 +29,7 @@ async def async_setup_entry(hass, entry, async_add_entities) -> None:
     async_add_entities([
         PredictionOnSwitch(entry, entry.runtime_data),
         SunriseSavingSwitch(entry, entry.runtime_data),
+        TemperatureHoldSwitch(entry, entry.runtime_data),
     ])
 
 
@@ -69,6 +70,38 @@ class PredictionOnSwitch(SwitchEntity):
 
     async def async_turn_off(self, **kwargs) -> None:
         self._runtime.set_prediction_mode("eco")
+
+
+# No forecast training gate for thermostat-only control. Related: runtime.py, frontend/panel.js.
+class TemperatureHoldSwitch(SwitchEntity):
+    _attr_should_poll = False
+    _attr_has_entity_name = True
+    _attr_translation_key = "temperature_hold"
+    _attr_icon = "mdi:thermometer-lines"
+
+    def __init__(self, entry, runtime) -> None:
+        self._runtime = runtime
+        self._attr_unique_id = f"{entry.entry_id}_temperature_hold"
+        self.entity_id = entity_id(runtime.hass, entry, "switch", "temperature_hold")
+        self._attr_device_info = DeviceInfo(
+            identifiers={(DOMAIN, entry.entry_id)}, name=device_name(runtime.hass, entry),
+            entry_type=DeviceEntryType.SERVICE,
+        )
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self.async_on_remove(self._runtime.subscribe(self.async_write_ha_state))
+        await self._runtime.async_start()
+
+    @property
+    def is_on(self) -> bool:
+        return self._runtime.controller.temperature_hold
+
+    async def async_turn_on(self, **kwargs) -> None:
+        self._runtime.set_temperature_hold(True)
+
+    async def async_turn_off(self, **kwargs) -> None:
+        self._runtime.set_temperature_hold(False)
 
 
 class SunriseSavingSwitch(SwitchEntity):

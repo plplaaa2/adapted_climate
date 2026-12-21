@@ -21,6 +21,8 @@ from homeassistant.helpers import entity_registry, selector
 from .const import (
     CONF_AWAY_TEMPERATURE,
     CONF_COLD_TOLERANCE,
+    CONF_HOLD_COLD, CONF_HOLD_HOT, CONF_PEAK_OBSERVATION_HOURS,
+    MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS,
     CONF_DEVICE_NAME,
     CONF_CLIMATE_HIGH,
     CONF_CLIMATE_COMMAND_WAIT,
@@ -652,7 +654,11 @@ _OPTIONAL_SENSOR_FIELDS = {
 # Related: curve_api.py, controller.py, frontend/panel.js.
 def panel_options(hass, entry, changes=None, previous=None):
     heater = entry.data.get(CONF_HEATER, "")
-    numbers = [*_HEATING_SETTING_FIELDS, *_OPERATING_TIME_FIELDS, *_PRESET_FIELDS]
+    # Panel overrides are nullable to keep half-band defaults live. Related: frontend/panel.js, controller.py.
+    numbers = [*_HEATING_SETTING_FIELDS, (CONF_HOLD_COLD, .05, 2, .05, "°C"),
+               (CONF_HOLD_HOT, .05, 2, .05, "°C"), *_OPERATING_TIME_FIELDS,
+               (CONF_PEAK_OBSERVATION_HOURS, MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS, 1, "h"),
+               *_PRESET_FIELDS]
     sensors = {CONF_TEMPERATURE_SENSOR: {"domain": "sensor", "device_class": "temperature"},
                **_OPTIONAL_SENSOR_FIELDS}
     options = {**vars(Settings()), CONF_TEMPERATURE_SENSOR: entry.data.get(CONF_TEMPERATURE_SENSOR),
@@ -671,6 +677,8 @@ def panel_options(hass, entry, changes=None, previous=None):
     if not changes or changes.keys() - values.keys():
         return {"error": "invalid"}
     for key, value in changes.items():
+        if key in (CONF_HOLD_COLD, CONF_HOLD_HOT) and value is None:
+            continue
         if key in sensors:
             if value is not None and not isinstance(value, str):
                 return {"error": key}

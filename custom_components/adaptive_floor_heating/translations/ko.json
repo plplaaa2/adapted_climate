@@ -164,6 +164,7 @@
       "peak_observation_hours": {"name": "최고점 관측 시간 한도"}
     },
     "switch": {
+      "temperature_hold": {"name": "온도 유지"},
       "sunrise_saving": {"name": "일출 절약"}
     },
     "time": {

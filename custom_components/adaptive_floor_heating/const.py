@@ -68,6 +68,9 @@ OFF_RETRY_DELAYS = (5.0, 10.0)
 CONF_COLD_TOLERANCE = "cold_tolerance"
 CONF_HOT_TOLERANCE = "hot_tolerance"
 CONF_HEAT_HOT_TOLERANCE = "heat_hot_tolerance"
+# Optional per-side overrides. Related: controller.py, config_flow.py.
+CONF_HOLD_COLD = "hold_cold_tolerance"
+CONF_HOLD_HOT = "hold_hot_tolerance"
 CONF_MIN_ON = "minimum_on_time"
 # Keep the persisted option key while applying the cap to every run; related: controller.py, runtime.py.
 CONF_INITIAL_MAX_ON_MINUTES = "initial_maximum_on_minutes"

@@ -45,7 +45,7 @@ const fs = require("node:fs");
         {platform:"adaptive_floor_heating",entity_id:"time.departure",unique_id:"bedroom_departure_time",config_entry_id:"bedroom"},
         {platform:"adaptive_floor_heating",entity_id:"time.bedroom_start",unique_id:"bedroom_sunrise_start",config_entry_id:"bedroom"},
         {platform:"adaptive_floor_heating",entity_id:"time.bedroom_end",unique_id:"bedroom_sunrise_end",config_entry_id:"bedroom"},
-        {platform:"adaptive_floor_heating",entity_id:"number.bedroom_limit",unique_id:"bedroom_peak_observation_hours",config_entry_id:"bedroom"},
+        {platform:"adaptive_floor_heating",entity_id:"switch.bedroom_hold",unique_id:"bedroom_temperature_hold",config_entry_id:"bedroom"},
         {platform:"adaptive_floor_heating",entity_id:"time.living_start",unique_id:"living_sunrise_start",config_entry_id:"living"},
       ];
       const state = (name, temperature) => ({state:"auto",attributes:{friendly_name:name,current_temperature:temperature,temperature:23,min_temp:18,max_temp:30,target_temp_step:0.1,supported_features:17,hvac_modes:["off","heat","auto"],preset_modes:["home","away"],preset_mode:"home",heater_confirmed_on:true,heater_command_pending:false,control_state:"HEATING",faults:[]}});
@@ -203,7 +203,7 @@ const fs = require("node:fs");
     assert.equal(await savingStatus.textContent(),"적용 중");
     await start.fill("22:45:10");
     await page.evaluate(() => {
-      window.hass.states["number.bedroom_limit"] = {state:"6",attributes:{min:1,max:12,step:1}};
+      window.hass.states["switch.bedroom_hold"] = {state:"off",attributes:{}};
       window.panel.hass={...window.hass};
     });
     assert.equal(await start.inputValue(),"22:45:10");
@@ -219,13 +219,12 @@ const fs = require("node:fs");
     const beforeInvalidTime = await page.evaluate(() => window.serviceCalls.length);
     await page.evaluate(() => window.panel.sendCommand({command:"sunrise_time",kind:"sunrise_start",value:"25:00"}));
     assert.equal(await page.evaluate(() => window.serviceCalls.length),beforeInvalidTime);
-    const peakLimit = controls.getByRole("spinbutton",{name:"최고점 관측 시간 한도 (시간)"});
-    assert.equal(await peakLimit.inputValue(),"6");
-    await peakLimit.fill("8");
-    await peakLimit.press("Tab");
+    // Hold replaces the dashboard timer. Related: panel.js, switch.py.
+    assert.equal(await controls.locator("[data-peak-limit]").count(),0);
+    await controls.getByRole("switch",{name:"온도 유지",exact:true}).click();
     await page.waitForFunction(() => !window.panel.commandBusy);
     assert.deepEqual(await page.evaluate(() => window.serviceCalls.at(-1)),
-      {domain:"number",service:"set_value",data:{entity_id:"number.bedroom_limit",value:8}});
+      {domain:"switch",service:"turn_on",data:{entity_id:"switch.bedroom_hold"}});
     assert.equal(await controls.getByRole("combobox",{name:"OFF 모델 선택",exact:true}).count(),0);
     assert.equal(await controls.getByRole("combobox",{name:"AUTO 학습 모델",exact:true}).count(),0);
     assert.equal(await policy.isChecked(), true);
@@ -375,10 +374,11 @@ const fs = require("node:fs");
         }
         // Exercise all six option cards with a single palette. Related: frontend/panel.js.
         const values={cold_tolerance:0.3,hot_tolerance:0.2,heat_hot_tolerance:0.4,
+          hold_cold_tolerance:null,hold_hot_tolerance:null,peak_observation_hours:6,
           minimum_on_time:query.changes?.minimum_on_time ?? 5,minimum_off_time:10,
           initial_maximum_on_minutes:90,minimum_off_multiplier:1.5,home_temperature:23,away_temperature:18,
           sensor_timeout:30,heater_unavailable_grace:5,climate_low:15,climate_high:28,climate_command_wait:5};
-        const numbers=Object.keys(values).map(key=>[key,0,120,0.1,
+        const numbers=Object.keys(values).map(key=>[key,0,120,key.startsWith("hold_")?.05:.1,
           /time|minutes|grace/.test(key)?"min":key==="minimum_off_multiplier"?"×":key==="climate_command_wait"?"s":"°C"]);
         return {numbers,sensors:{temperature_sensor:{domain:"sensor"},outdoor_temperature_sensor:{domain:"sensor"}},
           values:{...values,temperature_sensor:"sensor.living_temperature",outdoor_temperature_sensor:null}};
@@ -386,6 +386,12 @@ const fs = require("node:fs");
     });
     await page.setViewportSize({width:320,height:800});
     const timer = settings.locator('[name="minimum_on_time"]');
+    const cold=settings.locator('[name="hold_cold_tolerance"]');
+    assert.equal(await cold.getAttribute("placeholder"),"0.15");
+    assert.equal(await settings.locator('[name="hold_hot_tolerance"]').getAttribute("placeholder"),"0.10");
+    assert.equal(await settings.locator('[name="peak_observation_hours"]').inputValue(),"6");
+    await cold.fill("0.25");
+    await cold.fill("");
     await settings.locator("label").filter({has:page.locator('[name="minimum_on_time"]')}).getByText("+",{exact:true}).click();
     assert.equal(await timer.inputValue(),"6");
     assert.ok(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
