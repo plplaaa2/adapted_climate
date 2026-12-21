@@ -227,7 +227,39 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         #settings.dark .option-actions { background:#1c2532; border-color:#374557; }
         #settings.dark .option-actions button:last-child { background:var(--accent); color:#10223b; }
         @media(max-width:440px) { #settings article.box { padding:15px; } }
-        nav { display: flex; flex-wrap: wrap; gap: 4px; }
+        /* Segmented navigation and compact device actions. Related: panel.en.js, test_panel_frontend.cjs. */
+        header,.room-row { --bar-blue:#2169c9; --bar-tint:#eaf2fe; --bar-bg:var(--card-background-color,#fff); }
+        header.dark,.room-row.dark { --bar-blue:#96c5ff; --bar-tint:#273a54; --bar-bg:#1d2735; color-scheme:dark; }
+        header { background:var(--bar-bg); }
+        header nav { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:4px; padding:4px; border-radius:16px; background:var(--secondary-background-color,#eef2f8); }
+        header nav button { display:flex; align-items:center; justify-content:center; gap:7px; padding:6px 14px; font-size:14px; min-width:0; border-radius:12px; }
+        header nav button[aria-selected=true],header nav button[aria-selected=true]:hover { background:#2169c9; color:white; font-weight:600; box-shadow:0 2px 6px #135aa32b; }
+        header.dark nav button[aria-selected=true] { background:#305f99; color:white; }
+        header nav button::before { content:""; width:18px; height:18px; flex:none; background:currentColor; mask:var(--tab-icon) center/contain no-repeat; }
+        #tab-dashboard { --tab-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'/%3E%3C/svg%3E"); }
+        #tab-prediction { --tab-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 18l7-7 4 4 7-9M14 6h7v7'/%3E%3C/svg%3E"); }
+        #tab-learning { --tab-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 6l10-4 10 4-10 4zM2 12l10 4 10-4M2 18l10 4 10-4'/%3E%3C/svg%3E"); }
+        #tab-settings { --tab-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 7h5m4 0h9M3 17h9m4 0h5M12 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M16 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0'/%3E%3C/svg%3E"); }
+        .room-row { display:flex; align-items:center; gap:6px; margin-bottom:var(--panel-space); padding:9px 14px; border:1px solid var(--divider-color,#dae4ef); border-radius:18px; background:var(--bar-bg); box-shadow:0 4px 14px #162d4b0a; }
+        .room-row label,.room-actions > button { display:grid; place-items:center; width:44px; height:44px; padding:0; border-radius:14px; color:var(--bar-blue); background:var(--bar-tint); flex:none; }
+        .room-row label { cursor:pointer; }
+        #room { min-width:0; padding:6px; border:0; background:var(--bar-bg); font-size:17px; font-weight:600; text-overflow:ellipsis; }
+        .room-actions { position:relative; margin-left:auto; display:flex; gap:6px; }
+        .room-actions > button { border-radius:50%; }
+        .room-actions > button:hover:not(:disabled),.room-actions > button[aria-expanded=true] { background:var(--bar-blue); color:var(--bar-bg); }
+        .room-actions svg { width:21px; height:21px; }
+        .room-actions .learning-reset { position:absolute; top:calc(100% + 6px); right:0; z-index:2; white-space:nowrap; width:auto; padding:0 18px; border-radius:12px; background:var(--bar-bg); border:1px solid var(--divider-color,#dae4ef); box-shadow:0 6px 20px #142a4933; }
+        .room-actions .learning-reset:hover:not(:disabled) { background:var(--error-color,#b3261e); color:white; }
+        .room-row.dark .learning-reset { color:#ffaba8; }
+        @media(max-width:820px) { header nav { width:100%; } }
+        @media(max-width:540px) {
+          header nav { gap:2px; }
+          header nav button { flex-direction:column; gap:4px; padding:6px 1px; font-size:12px; overflow-wrap:anywhere; }
+          .room-row { padding:7px; gap:2px; }
+          .room-actions { gap:2px; }
+          .room-row label,.room-actions > button { width:38px; height:38px; min-height:38px; }
+          #room { font-size:15px; padding-inline:2px; }
+        }
         button { font: inherit; color: var(--secondary-text-color, #657588); border: 0; border-radius: 10px; padding: 10px 14px; background: transparent; cursor: pointer; min-height: 44px; transition: background-color .16s ease, color .16s ease, border-color .16s ease; }
         button:hover:not(:disabled) { color: var(--primary-text-color, #253549); background: var(--secondary-background-color, #edf3f8); }
         button[aria-selected="true"] { color: var(--primary-color, #03a9f4); background: var(--secondary-background-color, #edf3f8); font-weight: 600; }
@@ -278,7 +310,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           .prediction-history-rows summary span:first-child { grid-column:1/-1; }
           #prediction .prediction-summary dl,#prediction .prediction-accuracy>dl,#prediction .common-result:not(:empty) { display:grid; }
         }
-        .room-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; padding: 12px 14px; border: 1px solid var(--divider-color, #e1e6ec); border-radius: 12px; background: var(--card-background-color, #fff); }
         select { max-width: 100%; min-height: 44px; padding: 8px 12px; font: inherit; color: var(--primary-text-color, #253549); background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #e1e6ec); border-radius: 8px; }
         .temperature { font-size: 42px; font-variant-numeric: tabular-nums; margin: 16px 0; }
         dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin: 0; }
@@ -626,7 +657,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         </nav>
       </header>
       <main>
-        <div class="room-row"><label for="room">방 / 통합</label><select id="room" aria-label="방 / 통합 선택" disabled></select></div>
+        <div class="room-row"><label for="room" title="방 / 통합"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 10L12 3L21 10V21H15V14H9V21H3Z"/></svg></label><select id="room" aria-label="방 / 통합 선택" disabled></select></div>
         <p class="notice" role="status">항목을 불러오는 중입니다.</p>
         <section id="dashboard" role="tabpanel" aria-labelledby="tab-dashboard">
           <div class="overview">
@@ -851,7 +882,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       <form method="dialog"><button value="cancel" autofocus>취소</button><button class="learning-reset-confirm" value="reset">학습 리셋 실행</button></form>
     </dialog>`);
     const resetDialog = learningRoot.querySelector(".learning-reset-dialog");
-    learningRoot.querySelector(".learning-reset").addEventListener("click", () => this.confirmLearningReset());
     resetDialog.addEventListener("close", () => {
       if (resetDialog.open) return;
       const request = this.learningResetConfirmation;
@@ -903,7 +933,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     // Share right-aligned actions across tabs; related: panel.en.js and download/reset handlers.
     const roomActions = document.createElement("div");
     roomActions.className = "room-actions";
-    roomActions.style.cssText = "margin-left:auto;display:flex;align-items:center;gap:4px;flex-wrap:wrap";
     const refresh = document.createElement("button");
     refresh.className = "panel-refresh";
     refresh.setAttribute("aria-label", "새로고침");
@@ -916,7 +945,35 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       button.title = label;
       button.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19 9h-4V3H9v6H5l7 7zM5 18v3h14v-3z"/></svg>';
     }
-    roomActions.append(refresh, predictionDownload, download, this.shadowRoot.querySelector(".learning-reset"));
+    // Disclose reset separately and keep the existing confirmation. Related: test_learning_frontend.cjs.
+    const more = document.createElement("button");
+    more.className = "room-more";
+    more.title = "학습 더보기";
+    more.setAttribute("aria-label", more.title);
+    more.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>';
+    const reset = this.shadowRoot.querySelector(".learning-reset");
+    reset.id = "room-reset";
+    more.setAttribute("aria-controls", reset.id);
+    this.setResetOpen = open => {
+      more.setAttribute("aria-expanded", String(open));
+      reset.hidden = !open;
+    };
+    more.addEventListener("click", () => this.setResetOpen(reset.hidden));
+    roomActions.addEventListener("keydown", event => {
+      if (event.key === "Escape" && !reset.hidden) {
+        this.setResetOpen(false);
+        more.focus();
+      }
+    });
+    for (const type of ["focusin","pointerdown"]) this.shadowRoot.addEventListener(type, event => {
+      if (!reset.hidden && !more.contains(event.target) && !reset.contains(event.target)) this.setResetOpen(false);
+    });
+    reset.addEventListener("click", () => {
+      this.setResetOpen(false);
+      more.focus();
+      this.confirmLearningReset();
+    });
+    roomActions.append(refresh, predictionDownload, download, more, reset);
     this.shadowRoot.querySelector(".room-row").append(roomActions);
     this.syncRoomActions();
     this.startGraphLifecycle();
@@ -940,7 +997,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   set hass(value) {
     this._hass = value;
     // Follow the selected HA theme independently of OS preferences. Related: test_sensor_frontend.cjs.
-    for (const tab of this.shadowRoot.querySelectorAll("#dashboard,#prediction,#learning,#settings")) {
+    for (const tab of this.shadowRoot.querySelectorAll("header,.room-row,#dashboard,#prediction,#learning,#settings")) {
       tab.classList.toggle("dark", Boolean(value?.themes?.darkMode));
     }
     this.syncPanelLanguage();
@@ -1915,7 +1972,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
 
   // Keep download/reset actions scoped to their analysis tab; related: selectTab and panel.en.js.
   syncRoomActions() {
-    for (const [selector, tab] of [[".prediction-download","prediction"],[".learning-download","learning"],[".learning-reset","learning"]]) {
+    // The initial tab is selected before toolbar construction. Related: connectedCallback.
+    this.setResetOpen?.(false);
+    for (const [selector, tab] of [[".prediction-download","prediction"],[".learning-download","learning"],[".room-more","learning"]]) {
       const button = this.shadowRoot.querySelector(selector);
       if (button) button.hidden = this.activeTab !== tab;
     }
