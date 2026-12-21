@@ -47,7 +47,7 @@ When the heater's state is temporarily unknown, the integration holds temperatur
 
 The **common heating curve** shows cumulative temperature changes for complete five-minute intervals while the heater was confirmed ON. It pools samples across starting and outdoor temperatures. An existing long-term heating curve can contribute one reference value to the average without increasing the observation count. That reference may include residual heat after shutdown. Retained raw intervals from eligible cycles are imported once, and subsequent eligible cycles are accumulated. Deleted observations cannot be reconstructed.
 
-The **observed mean** excludes the long-term reference. When evaluating an extension, the controller uses two consecutive intervals with at least three observations each. **Current run** shows only completed intervals. The latest difference can differ from the lag recorded when an extension was granted.
+The **observed mean** excludes the long-term reference. **Current run** shows only completed intervals. This curve is for reference only and does not drive prediction or shutdown control.
 
 Regular, Predictive ON and Sunrise Saving heating records and their associated cooling records require a confirmed runtime at least as long as the configured minimum heating time. The required number of completed five-minute heating intervals is `max(2, floor(minimum heating minutes / 5) - 1)`. For example, a 15-minute minimum requires two intervals, while 30 and 32 minutes both require five. Learning Analysis shows the recorded values and thresholds.
 

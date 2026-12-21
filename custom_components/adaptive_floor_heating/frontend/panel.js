@@ -1592,7 +1592,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const state = this.selectedState();
     const key = this.isConnected && this.registryStatus==="ready" && entry && state
       && !["unknown","unavailable"].includes(state.state) && this._hass?.connection?.connected!==false
-      ? JSON.stringify([entry.entity_id,this.generation]) : null;
+      ? JSON.stringify([entry.entity_id,this.generation,state.attributes?.learning_summary?.excluded_heating_records,
+          state.attributes?.learning_summary?.normal_heating_cycles]) : null;
     if(key!==this.predictionHistoryKey){
       this.predictionHistoryKey=key;
       this.predictionHistoryRequest++;
@@ -1641,7 +1642,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
 
   // Plot paired errors with shared dates and scale from saved OFF evidence. Related: curve_storage.py, panel.en.js.
   drawDashboardCycleCharts(status, unit, factor, timestamp, numeric) {
-    const cycles = (this.dashboardCycleHistory?.cycles || [])
+    // Use all completed runs for duration, retaining accepted-only error series. Related: curve_history_query.py.
+    const ordered = history => (history?.cycles || [])
       .map(cycle => ({cycle, time: Date.parse(cycle.off_at)}))
       .filter(({time}) => numeric(time))
       .sort((a, b) => a.time - b.time)
@@ -1665,6 +1667,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       ["duration", [duration], "min", 1],
       ["difference", [difference, thresholdDifference], unit, 2],
     ]) {
+      const cycles = ordered(key === "duration" ? this.predictionHistory : this.dashboardCycleHistory);
       const chart = this.shadowRoot.querySelector(`[data-cycle-chart="${key}"]`);
       const series = readers.map(read => cycles.map(({cycle}) => read(cycle)));
       const points = series.flat().filter(numeric);
@@ -1749,16 +1752,35 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const noRecord = status === "loading" ? "기록 조회 중" : status === "ready" ? "기록 없음" : "정보 없음";
     const duration = numeric(latest?.heating_duration_minutes) && latest.heating_duration_minutes >= 0
       ? `${latest.heating_duration_minutes.toFixed(1)}분` : noRecord;
-    const comparison = latest?.analysis?.prediction_comparison;
+    // Display OFF-only evidence without inferring a peak. Related: runtime.py, curve_storage.py, panel.en.js.
+    const evidenceFor = cycle => cycle?.analysis?.prediction_comparison ?? cycle?.analysis?.off_snapshot;
+    // Older excluded rounds may retain the OFF estimate only in the sunrise baseline. Related: runtime.py.
+    const peakFor = (cycle, record) => record?.predictions?.curve ?? cycle?.analysis?.sunrise_prediction?.predicted_peak
+      ?? (cycle?.accepted === false ? cycle.analysis?.sunrise_peak_excess?.predicted_peak : null);
+    const changeFor = cycle => {
+      if (!numeric(cycle?.start_temperature) || !numeric(cycle.off_temperature)) return noRecord;
+      const delta = (cycle.off_temperature - cycle.start_temperature) * factor;
+      return `${temperature(cycle.start_temperature)} → ${temperature(cycle.off_temperature)} (${delta > 0 ? "+" : ""}${delta.toFixed(1)} ${unit})`;
+    };
+    const exclusion = cycle => cycle.end_reason === "NEXT_ON_BEFORE_PEAK"
+      ? (this.panelEnglish ? "Restart before peak confirmation" : "최고점 확인 전 재난방")
+      : this.panelEnglish ? cycle.quality_reason || "Excluded" : this.cycleReason(cycle.quality_reason);
+    const unconfirmed = this.panelEnglish ? "Unconfirmed" : "미확정";
+    const comparison = evidenceFor(latest);
     const actual = latest?.peak_temperature ?? comparison?.actual_peak;
-    const predicted = comparison?.predictions?.curve ?? latest?.analysis?.sunrise_prediction?.predicted_peak;
+    const predicted = peakFor(latest, comparison);
     const difference = numeric(actual) && numeric(predicted) ? actual - predicted : null;
     const dashboardValues = {
+      period: latest ? `${timestamp(latest.started_at)} → ${timestamp(latest.off_at)}` : noRecord,
+      result: !latest ? noRecord : latest.accepted === false
+        ? (this.panelEnglish ? "Excluded · " : "제외 · ") + exclusion(latest) : (this.panelEnglish ? "Included" : "반영"),
+      change: changeFor(latest),
+      forecast: numeric(predicted) ? temperature(predicted) : noRecord,
       accuracy: status === "ready" ? accuracy?.count > 0 && numeric(accuracy.mean_absolute_error)
         ? `${accuracy.count}회 · 평균 절대오차 ${(accuracy.mean_absolute_error * factor).toFixed(2)} ${unit}`
         : "비교 기록 없음" : noRecord,
       duration,
-      peak: numeric(actual) ? temperature(actual) : noRecord,
+      peak: numeric(actual) ? temperature(actual) : latest?.accepted === false ? unconfirmed : noRecord,
       difference: numeric(difference) ? `${difference > 0 ? "+" : ""}${(difference * factor).toFixed(2)} ${unit}`
         : status === "ready" ? "비교 기록 없음" : noRecord,
       residual: numeric(latest?.residual_rise) ? `${(latest.residual_rise * factor).toFixed(2)} ${unit}` : noRecord,
@@ -1832,12 +1854,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     if(rows.historySignature===signature)return;
     rows.historySignature=signature;
     rows.replaceChildren();
-    for(const cycle of (this.predictionHistory?.cycles||[]).slice(0,5)){
-      const saved=cycle.analysis?.prediction_comparison;
+    const stopTime = cycle => Date.parse(cycle.off_at || cycle.ended_at);
+    for(const cycle of [...(this.predictionHistory?.cycles||[])].sort((a,b)=>stopTime(b)-stopTime(a)).slice(0,5)){
+      const saved=evidenceFor(cycle);
       const latest=latestComparison;
       const off=Date.parse(cycle.off_at)/1000;
-      const comparison=saved || (numeric(off) && numeric(latest?.off_at) && Math.abs(off-latest.off_at)<=30?latest:null);
-      const predicted=comparison?.predictions?.curve;
+      const comparison=saved || (cycle.accepted !== false && numeric(off) && numeric(latest?.off_at) && Math.abs(off-latest.off_at)<=30?latest:null);
+      const predicted=peakFor(cycle, comparison);
       const actual=comparison?.actual_peak ?? cycle.peak_temperature;
       const difference=numeric(predicted)&&numeric(actual)?predicted-actual:null;
       const errorText=numeric(difference)?`${difference>0?"+":""}${(difference*factor).toFixed(2)} ${unit}`:"비교 불가";
@@ -2147,7 +2170,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       metric(tr("실측 평균","Observed mean"),fmt(matched.observed_mean));
       metric(tr("이번 난방","Current run"),fmt(live[matched.index]));
       metric(tr("이번 난방 − 평균","Run − mean"),fmt(live[matched.index]-matched.observed_mean));
-      if(matched.samples<3)notice.textContent=tr("해당 구간은 실측 3회 미만으로 연장 판단에 사용되지 않습니다.","Fewer than three observations. This interval cannot trigger an extension.");
+      if(matched.samples<3)notice.textContent=tr("해당 구간의 실측 표본이 3회 미만입니다.","Fewer than three observations for this interval.");
     }
     if(Number.isFinite(plan?.common_extension) && plan.common_extension>0){
       metric(tr("공통곡선 누적 연장","Curve extension"),minutes(Number(plan.common_extension.toFixed(2))));
@@ -2200,7 +2223,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     if(!rows.length)return;
     const details=add(root,"details");details.open=!!expanded;
     add(details,"summary",tr("구간별 학습 데이터","Interval data"));
-    add(details,"p",tr("공통곡선에는 장기 참고값이 포함될 수 있습니다. 연장 판단에는 실제 관측 평균을 사용합니다.","The common curve may include a long-term reference. Extension decisions use observed means."));
+    add(details,"p",tr("공통곡선에는 장기 참고값이 포함될 수 있습니다. 실측 평균은 이 참고값을 제외합니다.","The common curve may include a long-term reference. The observed mean excludes it."));
     const wrap=add(details,"div");wrap.className="analysis-table-wrap";
     const table=add(wrap,"table");table.className="analysis-table";
     const header=add(table,"tr");
