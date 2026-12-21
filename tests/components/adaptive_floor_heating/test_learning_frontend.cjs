@@ -93,7 +93,18 @@ const assert=require("node:assert/strict");const path=require("node:path");
     await card.getByRole("combobox", {name:"예측 반영률 구간"}).selectOption("1");
     assert.match(await card.locator(".learning-weighting").textContent(), /5–10분.*100%.*Warm 사용/);
     await panel.locator('.analysis-stat[data-kind="WARM_HEATING"]').click();
-    if(process.argv[3])await page.screenshot({path:process.argv[3],fullPage:true});
+    // Capture both themes, restoring the fixture before interaction checks. Related: frontend/panel.js.
+    if(process.argv[3]){
+      await page.screenshot({path:process.argv[3],fullPage:true});
+      const original=await panel.evaluate(el=>{
+        const style=el.style.cssText;
+        el.style.cssText+=";--primary-background-color:#10151e;--card-background-color:#202020;--primary-text-color:#eee;--secondary-text-color:#bbb;--divider-color:#384252;--secondary-background-color:#292929";
+        el.hass={...window.hass,themes:{darkMode:true}};
+        return style;
+      });
+      await page.screenshot({path:process.argv[3]+".dark.png",fullPage:true,animations:"disabled"});
+      await panel.evaluate((el,style)=>{el.style.cssText=style;el.hass=window.hass;},original);
+    }
     assert.deepEqual(await panel.locator(".analysis-stat").evaluateAll(options=>options.map(option=>option.dataset.kind)),["WARM_HEATING","PREDICTIVE_WARM_HEATING","COOLING","SOLAR_GAIN","SUNRISE_HEATING"]);
     await page.evaluate(() => {
       const current = window.data.curves.WARM_HEATING.current;
