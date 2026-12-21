@@ -197,6 +197,40 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .option-actions span { flex:1 1 140px; }
         .option-actions button:last-child { background:var(--primary-color,#0288d1); color:var(--text-primary-color,white); }
         #settings button:disabled { opacity:.5; cursor:default; }
+        /* A single blue accent for option groups, even when some fields are omitted. Related: curve_api.py, test_panel_frontend.cjs. */
+        #settings { --accent:#348be5; }
+        #settings.dark { --accent:#84bdff; }
+        #settings .option-grid article {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M10 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0ZM13 10v8M4 6h2M4 10h2'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid article:has([name=minimum_on_time]) {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0ZM12 7v5l4 2'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid article:has([name=home_temperature]) {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 11l9-8 9 8M5 10v11h5v-7h4v7h5V10'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid article:has([name=sensor_timeout]) {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M12 2l8 3v6q0 7-8 11-8-4-8-11V5ZM8 12l3 3 5-6'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid article:has([name=climate_low]) {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2ZM7 8h10M7 15h3M14 15h4M16 13v4'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid article:has([name=temperature_sensor]) {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 9Q12-1 22 9M5 13q7-7 14 0M8 17q4-4 8 0M12 20v.1'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid { gap:var(--panel-space); }
+        #settings h2 { margin-bottom:8px; }
+        #settings small { margin-bottom:10px; min-height:3em; word-break:keep-all; overflow-wrap:anywhere; }
+        #settings label > span:has(input) > span { min-width:26px; font-size:13px; color:var(--secondary-text-color,#657588); }
+        #settings label > span:has(input) { display:flex; gap:4px; align-items:center; font-variant-numeric:tabular-nums; }
+        #settings label button { width:38px; padding:0; font-size:19px; color:color-mix(in srgb,var(--accent) 65%,var(--ink)); }
+        #settings label button:hover:not(:disabled), #settings label.changed input { background:var(--tint); }
+        #settings label.changed :is(input,select), #settings label :focus-visible { border-color:var(--accent); }
+        #settings label :is(input,select) { min-width:0; max-width:100%; border-radius:10px; }
+        #settings .option-actions { z-index:2; border-radius:16px; box-shadow:0 -4px 18px #0001; }
+        #settings.dark .option-actions { background:#1c2532; border-color:#374557; }
+        #settings.dark .option-actions button:last-child { background:var(--accent); color:#10223b; }
+        @media(max-width:440px) { #settings article.box { padding:15px; } }
         nav { display: flex; flex-wrap: wrap; gap: 4px; }
         button { font: inherit; color: var(--secondary-text-color, #657588); border: 0; border-radius: 10px; padding: 10px 14px; background: transparent; cursor: pointer; min-height: 44px; transition: background-color .16s ease, color .16s ease, border-color .16s ease; }
         button:hover:not(:disabled) { color: var(--primary-text-color, #253549); background: var(--secondary-background-color, #edf3f8); }
@@ -316,7 +350,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           --accent:#6974de;
           --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 12H21M7 8V2M4 5L7 2L10 5M17 16V22M14 19L17 22L20 19'/%3E%3C/svg%3E");
         }
-        :is(#dashboard,#prediction,#learning) :is(article.box,.analysis-stat) {
+        :is(#dashboard,#prediction,#learning,#settings) :is(article.box,.analysis-stat) {
           --surface:var(--card-background-color,#fff);
           --ink:var(--primary-text-color,#253549);
           --tint:color-mix(in srgb,var(--accent) 12%,var(--surface));
@@ -327,11 +361,11 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           box-shadow:0 5px 18px rgb(28 44 76 / 5%);
         }
         /* Keep dark cards neutral and concentrate color in labels. Related: test_sensor_frontend.cjs. */
-        :is(#dashboard,#prediction,#learning).dark { color-scheme:dark; }
+        :is(#dashboard,#prediction,#learning,#settings).dark { color-scheme:dark; }
         #dashboard.dark .overview > :first-child, #prediction.dark [data-direction=on], #learning.dark [data-kind=WARM_HEATING] { --accent:#ffb37a; }
         #dashboard.dark .overview > :nth-child(2), #prediction.dark :is(.prediction-summary,[data-direction=off]), #learning.dark [data-kind=PREDICTIVE_WARM_HEATING] { --accent:#afa4ff; }
         #dashboard.dark .overview > :nth-child(3), #prediction.dark .prediction-accuracy, #learning.dark :is(.analysis-curves,.analysis-detail) { --accent:#5cdaca; }
-        :is(#dashboard,#prediction,#learning).dark :is(article.box,.analysis-stat) {
+        :is(#dashboard,#prediction,#learning,#settings).dark :is(article.box,.analysis-stat) {
           --surface:color-mix(in srgb,var(--card-background-color,#202020) 58%,#1c2a40);
           --ink:var(--primary-text-color,#edf3fa);
           --divider-color:color-mix(in srgb,var(--surface) 85%,var(--ink));
@@ -340,7 +374,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           border-color:var(--divider-color);
           box-shadow:0 5px 16px #0002;
         }
-        :is(#dashboard,#prediction,#learning).dark .phase, :is(#dashboard,#prediction,#learning).dark select, :is(#dashboard,#prediction,#learning).dark input[type=number] {
+        :is(#dashboard,#prediction,#learning,#settings).dark .phase, :is(#dashboard,#prediction,#learning,#settings).dark select, :is(#dashboard,#prediction,#learning,#settings).dark input[type=number] {
           background:color-mix(in srgb,var(--surface) 76%,#080f1b);
           border-color:var(--divider-color);
         }
@@ -348,12 +382,12 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         #dashboard.dark h2 button:hover { background:color-mix(in srgb,var(--accent) 22%,var(--surface)); }
         #dashboard.dark .arc-track { stroke:var(--divider-color); }
         #dashboard.dark .heating .arc-value, #dashboard.dark .heating .arc-handle { stroke:var(--accent); }
-        :is(#dashboard,#prediction,#learning) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2) { display:flex; align-items:center; justify-content:flex-start; gap:10px; font-size:17px; }
-        :is(#dashboard,#prediction,#learning) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2)::before {
+        :is(#dashboard,#prediction,#learning,#settings) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2) { display:flex; align-items:center; justify-content:flex-start; gap:10px; font-size:17px; }
+        :is(#dashboard,#prediction,#learning,#settings) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2)::before {
           content:""; flex:none; width:36px; height:36px; border-radius:12px;
           background:var(--tint);
         }
-        :is(#dashboard,#prediction,#learning) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2)::after {
+        :is(#dashboard,#prediction,#learning,#settings) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2)::after {
           content:""; position:absolute; width:36px; height:36px;
           mask:var(--symbol) center/22px no-repeat;
           background:color-mix(in srgb,var(--accent) 82%,var(--ink));
@@ -397,13 +431,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           :is(#learning,#prediction) article.box { padding:15px; }
         }
         @media (hover:hover) and (prefers-reduced-motion:no-preference) {
-          :is(#dashboard,#prediction,#learning) article.box { transition:box-shadow .2s,border-color .2s; }
-          :is(#dashboard,#prediction,#learning) article.box:hover { border-color:color-mix(in srgb,var(--accent) 45%,var(--surface)); box-shadow:0 7px 22px rgb(28 44 76 / 9%); }
+          :is(#dashboard,#prediction,#learning,#settings) article.box { transition:box-shadow .2s,border-color .2s; }
+          :is(#dashboard,#prediction,#learning,#settings) article.box:hover { border-color:color-mix(in srgb,var(--accent) 45%,var(--surface)); box-shadow:0 7px 22px rgb(28 44 76 / 9%); }
           #dashboard h2 button:hover { background:var(--tint); }
         }
         @media(max-width:440px) {
           #dashboard .box { padding:15px; }
-          :is(#dashboard,#prediction,#learning) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2) { font-size:15px; gap:6px; }
+          :is(#dashboard,#prediction,#learning,#settings) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2) { font-size:15px; gap:6px; }
           #dashboard h2 button { padding:0 6px; font-size:12px; }
         }
         /* Dashboard chart layout. Related file: frontend/panel.js (dashboard markup). */
@@ -913,7 +947,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   set hass(value) {
     this._hass = value;
     // Follow the selected HA theme independently of OS preferences. Related: test_sensor_frontend.cjs.
-    for (const tab of this.shadowRoot.querySelectorAll("#dashboard,#prediction,#learning")) {
+    for (const tab of this.shadowRoot.querySelectorAll("#dashboard,#prediction,#learning,#settings")) {
       tab.classList.toggle("dark", Boolean(value?.themes?.darkMode));
     }
     this.syncPanelLanguage();
