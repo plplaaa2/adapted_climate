@@ -266,6 +266,7 @@ export default {
   "기록을 선택해 주세요.": "Select a record.",
   "학습 커브": "Learning curve",
   "학습 커브 종류": "Learning curve type",
+  "학습 더보기": "More learning actions",
   "학습 리셋": "Reset learning",
   "학습을 리셋할까요?": "Reset learning?",
   "취소": "Cancel",
