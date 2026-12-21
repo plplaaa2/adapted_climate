@@ -362,7 +362,14 @@ const assert=require("node:assert/strict"),path=require("node:path");
   if(process.argv[3]){
     await page.screenshot({path:process.argv[3],fullPage:true});
     await page.evaluate(()=>{window.panel.style.setProperty("--card-background-color","#202020");window.panel.style.setProperty("--secondary-background-color","#292929");window.panel.style.setProperty("--primary-text-color","#eee");window.panel.style.setProperty("--secondary-text-color","#bbb");});
-    await page.screenshot({path:process.argv[3].replace(/\.png$/,"-dark.png"),fullPage:true});
+    // Render a settled HA dark theme for dashboard review. Related: frontend/panel.js.
+    await page.evaluate(()=>{
+      window.panel.style.setProperty("--primary-background-color","#10151e");
+      window.panel.style.setProperty("--divider-color","#384252");
+      window.panel.hass={...window.hass,themes:{darkMode:true}};
+      window.scrollTo(0,0);
+    });
+    await page.screenshot({path:process.argv[3].replace(/\.png$/,"-dark.png"),fullPage:true,animations:"disabled"});
   }
   assert.deepEqual(errors,[]);
   console.log("PASS dashboard columns, mobile order, shared forecast states, accepted counts and sensor history removal.");
