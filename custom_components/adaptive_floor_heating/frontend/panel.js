@@ -446,6 +446,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .cycle-chart svg { display: block; width: 100%; }
         .cycle-chart text { fill: var(--secondary-text-color, #657588); font-size: 12px; }
         .cycle-chart .grid { stroke: var(--divider-color, #e1e6ec); }
+        /* Match runtime strokes and markers to heating. Related: test_cycle_frontend.cjs. */
+        #dashboard [data-cycle-chart="duration"] { --primary-color:#cf600d; }
+        #dashboard.dark [data-cycle-chart="duration"] { --primary-color:#ffb37a; }
         .cycle-chart .series { fill: none; stroke: var(--primary-color, #03a9f4); stroke-width: 2; }
         .cycle-chart circle { fill: var(--primary-color, #03a9f4); }
         .cycle-chart .series-setpoint { stroke: var(--warning-color, #b45f06); stroke-dasharray: 5 3; }
