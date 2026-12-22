@@ -31,7 +31,7 @@ from .curve_storage import CYCLE_RETENTION_DAYS, FORECAST_HISTORY_BACKFILL, HEAT
 from .history import ThermalObservation
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
-from .start_learning import below_prediction, start_delay
+from .start_learning import StartTrace, below_prediction, start_delay
 from .departure_cooling import DepartureObserver, morning_runtime, regular_coverage, safe_until, solar_deadline
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
@@ -140,6 +140,8 @@ class HeatingRuntime(PredictiveOffControl):
         self._sunrise_coast = False
         self.start_prediction = {"status": "insufficient_data", "predicted_minimum": None}
         self._start_request = None
+        # Diagnostic history never enters the predictive request. Related: start_learning.py.
+        self._start_trace = StartTrace()
         self.heating_prediction_info = {"model": None}
         # Curve observation is separate from the existing thermal model and actuator.
         # Related: curve_learning.py, curve_storage.py, select.py.
@@ -1084,6 +1086,12 @@ class HeatingRuntime(PredictiveOffControl):
                     if aggregate is True:
                         if tracked is not None and start_reason == "PREDICTIVE_START" and tracked.started_at == wall_now:
                             tracked.start_request = self._start_request
+                        # Bind only an acknowledged local start. Related: curve_tracker.py, curve_storage.py.
+                        if tracked is not None and tracked.started_at == wall_now and start_reason != "UNKNOWN":
+                            tracked.start_trace = self._start_trace.confirmed(tracked.id, start_reason, wall_now)
+                            if tracked.start_trace:
+                                self._queue_operation("on_prediction", wall_now, tracked.start_trace)
+                        self._start_trace = StartTrace()
                         self._start_request = None
                     self._sunrise_diagnostic = (
                         (tracked.id, tracked.curve_type, tracked.sunrise_peak_excess)
@@ -1978,6 +1986,9 @@ class HeatingRuntime(PredictiveOffControl):
         self.decision = decision
         # Observe the final decision without changing actuation. Related: predictive_off_control.py.
         self._track_saving_wait(wall_now, decision.heating)
+        # Discard stale decisions outside AUTO. Related: start_learning.py, actuator.py.
+        if self.controller.mode != "auto" and self._start_trace.context is not None:
+            self._start_trace = StartTrace()
         target_buffered = self.climate_targets is not None and self._climate_target_timer is not None
         if self.controller.mode != "off" and not (
             self.actuator.observed is None and self._startup_heater_waiting(now)
@@ -2039,6 +2050,9 @@ class HeatingRuntime(PredictiveOffControl):
                     self.start_prediction["command"] = "buffered"
                 else:
                     self.start_prediction["command"] = "pending" if self.actuator.busy else "requested"
+            # Observe the final gate before dispatch. Related: start_learning.py, curve_storage.py.
+            if self.controller.mode == "auto" and self.actuator.observed is False and not self._learning_reset_pending:
+                self._record_start_decision(decision, now, target_buffered, response_buffered)
             if (not target_buffered and not response_buffered) or protective_stop:
                 # Freeze before dispatch and preserve through coalesced calls. Related: actuator.py.
                 if not decision.heating:
@@ -2463,6 +2477,42 @@ class HeatingRuntime(PredictiveOffControl):
                 return Decision(False, "PREDICTIVE_WAIT", off_at + peak_delay * 60)
         return decision
 
+    # Snapshot forecast inputs and command gates without overriding the thermostat.
+    # Related: start_learning.py, actuator.py, departure_cooling.py, frontend/panel.js.
+    def _record_start_decision(self, decision, now, target_buffered, response_buffered):
+        row = deepcopy(self.start_prediction)
+        target = self.controller.target
+        threshold = target - self.controller.start_tolerance()
+        command = row.get("command", "none")
+        if decision.heating:
+            if self.actuator.busy and self.actuator.desired:
+                command = "pending"
+            elif target_buffered or response_buffered or self.actuator.busy:
+                command = "buffered"
+            else:
+                command = "requested"
+        reason = row.get("reason")
+        if command == "buffered":
+            reason = "target_buffer" if target_buffered else "actuator_busy"
+        elif command == "overridden":
+            reason = "controller_override"
+        elif decision.heating and decision.state != "PREDICTIVE_ON" and command != "pending":
+            temperature = self.controller.temperature
+            reason = "threshold" if temperature is not None and temperature <= threshold else "controller_start"
+        elif reason is None and row.get("status") == "blocked":
+            reason = "minimum_off" if now < self._minimum_off_deadline() else decision.state
+        elif reason is None and row.get("status") == "waiting":
+            reason = "minimum_above_threshold"
+        elif reason is None and row.get("status") in ("disabled", "no_cooling"):
+            reason = row["status"]
+        row.update(at=time.time(), target=target, threshold=threshold, preset=self.preset,
+                   enabled=self.prediction_mode != "eco", temperature=self.controller.temperature,
+                   decision=decision.state, command=command, reason=reason,
+                   saving_status=self.morning_plan.get("status"),
+                   saving_deadline=self.morning_plan.get("deadline"))
+        if self._start_trace.observe(row):
+            self._queue_operation("on_decision", row["at"], row)
+
     # Publish the actual ON evidence without changing the decision; related: curve_learning.py, climate.py, frontend/panel.js.
     def _predictive_start(self, decision: Decision, now: float) -> Decision:
         """Use continuous cooling evidence over the full response delay; related: climate.py, switch.py."""
@@ -2787,6 +2837,7 @@ class HeatingRuntime(PredictiveOffControl):
         self._off_diagnostic_at = self._off_peak_forecast = None
         self._predictive_stop = None
         self._start_request = None
+        self._start_trace = StartTrace()
         self._sunrise_coast = False
         self._pending_tracker_restore = None
         self._pending_operating_state = None

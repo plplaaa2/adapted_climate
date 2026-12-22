@@ -37,6 +37,8 @@ const assert=require("node:assert/strict"),path=require("node:path");
         callService:()=>{throw Error("analysis dispatched a control command");},callWS:async query=>{
           if(query.type==="config/entity_registry/list")return [{platform:"adaptive_floor_heating",entity_id:"climate.living",unique_id:"living"},{platform:"adaptive_floor_heating",entity_id:"climate.bedroom",unique_id:"bedroom"}];
           if(query.type==="history/history_during_period")return {};
+          // Exercise both exports without dispatching commands. Related: runtime.py, frontend/panel.js.
+          if(query.type==="adaptive_floor_heating/operation_history")return {status:"ready",events:window.onEvents};
           if(query.type==="adaptive_floor_heating/curve_memory")return {status:"ready",curves};
           window.calls.push(query);
           if(window.fail)throw Error("unauthorized");if(window.unavailable)return {status:"unavailable",cycles:[]};
@@ -59,6 +61,14 @@ const assert=require("node:assert/strict"),path=require("node:path");
       const [first,second]=window.exportCycles;
       first.id="hold-1";
       first.analysis={...first.analysis,prediction_comparison:{off_control:{automatic_saving:saving}}};
+      const trace={cycle_id:first.id,trace_id:"trace-1",start_reason:"THRESHOLD_START",
+        last_forecast:{predicted_minimum:22.6},request:{threshold:22.5}};
+      first.analysis.start_trace=trace;
+      first.analysis.start_result={actual_minimum:22.3,lower_shortfall:.2};
+      window.onEvents=[{kind:"on_decision",at:100,data:{trace_id:"trace-1",command:"buffered"}},
+        {kind:"on_prediction",at:101,data:trace},
+        {kind:"on_result",at:900,data:{cycle_id:first.id,start_result:first.analysis.start_result}}];
+      window.hass.states["climate.living"].attributes.operation_history_available=true;
       second.analysis={...second.analysis,off_snapshot:{off_control:{automatic_saving:{applied:false}}}};
     });
     await panel.locator(".room-actions .learning-download").click();
@@ -72,6 +82,13 @@ const assert=require("node:assert/strict"),path=require("node:path");
     assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.rows[2].analysis.prediction_comparison),undefined);
     assert.match(await analysis.locator(".learning-download-status").textContent(),/205건/);
     await page.evaluate(()=>{window.exportCycles=window.cycles;});
+    await page.evaluate(()=>window.panel.downloadPredictionData());
+    const [cycle,events]=await page.evaluate(()=>[window.exports[0].data.cycles.rows[0],
+      window.exports[1].data.operation_history.events]);
+    assert.equal(events[0].data.command,"buffered");
+    assert.equal(events[1].data.cycle_id,cycle.id);
+    assert.deepEqual(events[1].data,cycle.analysis.start_trace);
+    assert.deepEqual(events[2].data.start_result,cycle.analysis.start_result);
     assert.equal(await analysis.locator(".analysis-stat").count(),5);
     // Verify the selected type drives history. Related: frontend/panel.js.
     assert.equal(await analysis.locator(".analysis-record").count(),3);

@@ -267,6 +267,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             "PEAK_CONFIRMED", "BALANCED", now, now+1800, now+2400, now+2700,
             {0: -.1, 1: -.1, 2: 0, 3: .1, 4: .1, 5: .1, 6: .2, 7: .1}, .3, None,
             start_temperature=22.7, off_temperature=22.8, peak_temperature=23.1,
+            start_trace={"cycle_id": "on-test", "trace_id": "trace-1"},
             start_request={"predicted_minimum": 22.4, "threshold": 22.5, "cooling_source": "global",
                            "cooling_basis": "below_target", "response_delay_minutes": 20})
         self.assertTrue((await self.store.save(result))[0])
@@ -278,6 +279,14 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["last"]["actual_minimum"], 22.5)
         self.assertEqual(summary["delay_mae_minutes"], 10)
         self.assertEqual(summary["by_source"]["below_target_global"]["count"], 1)
+        # Match JSON exports through SQLite after reopen. Related: curve_storage.py.
+        rows = await self.store.read_operation_history(now, now+3600)
+        outcomes = [r["data"] for r in rows if r["kind"] == "on_result"]
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(outcomes[0]["cycle_id"], "on-test")
+        self.assertEqual(outcomes[0]["start_result"]["actual_minimum"], 22.5)
+        cycles = await self.store.read_cycles()
+        self.assertEqual(cycles["cycles"][0]["analysis"]["start_trace"]["trace_id"], "trace-1")
         with closing(sqlite3.connect(self.store.path)) as conn, conn:
             conn.execute("UPDATE cycles SET analysis_json=json_remove(analysis_json,'$.start_result')")
         await self.store.open()
@@ -289,6 +298,41 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.start_summary["delay_samples"], 1)
         await self.store.reset()
         self.assertEqual(self.store.start_records, [])
+
+    # Verify bounded history, context isolation and last valid estimate. Related: start_learning.py.
+    # Confirm threshold misses without counting a comparison. Related: curve_storage.py, start_learning.py.
+    async def test_threshold_start_evidence_is_not_a_prediction(self):
+        now = datetime.now(UTC).timestamp() - 7200
+        result = CurveResult(
+            "threshold", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "BALANCED", now, now+1800, now+2400, now+2700,
+            {0: -.1, 1: -.1, 2: 0, 3: .1, 4: .1, 5: .1, 6: .2, 7: .1}, .3, None,
+            start_temperature=22.5, off_temperature=22.6, peak_temperature=22.9,
+            start_trace={"cycle_id": "threshold", "trace_id": "prior", "request": {"threshold": 22.5},
+                         "last_forecast": {"predicted_minimum": 22.6}})
+        self.assertTrue((await self.store.save(result))[0])
+        row = (await self.store.read_cycles())["cycles"][0]
+        self.assertEqual(row["analysis"]["start_result"]["lower_shortfall"], .2)
+        self.assertNotIn("minimum_error", row["analysis"]["start_result"])
+        self.assertEqual(self.store.start_summary["comparisons"], 0)
+
+    def test_start_trace_threshold_fallback(self):
+        from custom_components.adaptive_floor_heating.start_learning import StartTrace
+        trace = StartTrace()
+        row = dict(at=100, preset="home", target=23, threshold=22.5, enabled=True,
+                   command="none", status="waiting", predicted_minimum=22.55)
+        self.assertTrue(trace.observe(dict(row)))
+        self.assertFalse(trace.observe(dict(row, at=110, predicted_minimum=22.53)))
+        for i in range(15):
+            trace.observe(dict(row, at=120+i, command="buffered", reason=str(i)))
+        trace.observe(dict(row, at=140, command="requested", predicted_minimum=None))
+        saved = trace.confirmed("cycle", "THRESHOLD_START", 142)
+        self.assertEqual(saved["last_forecast"]["predicted_minimum"], 22.55)
+        self.assertEqual(saved["confirmation_seconds"], 2)
+        self.assertEqual(len(saved["decisions"]), 12)
+        trace.observe(dict(row, target=24, threshold=23.5, at=145, predicted_minimum=None))
+        self.assertIsNone(trace.forecast)
+        self.assertIsNone(trace.confirmed("other", "THRESHOLD_START", 150))
 
     def test_start_timing_requires_confirmed_rebound(self):
         from custom_components.adaptive_floor_heating.start_learning import start_result

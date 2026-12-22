@@ -21,7 +21,7 @@ from .curve_learning import (
 )
 from .curve_memory import CurveMemory
 from . import curve_history_query
-from .start_learning import cooling_bins, load_starts, start_result, start_summary
+from .start_learning import cooling_bins, finite, load_starts, start_result, start_summary
 from . import operation_history_storage
 from .peak_prediction import control_hold, heating_outdoor_bucket, long_term_control_supported
 from .peak_prediction import sample as peak_sample
@@ -869,6 +869,14 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 outcome, outcome_weight, _safe_evidence(result.outdoor_mean), _safe_evidence(result.outdoor_end),
                 result.cycle_id, result.curve_type,
             ))
+            # Publish measured minima atomically with the matching heating analysis.
+            # Related: start_learning.py, operation_history_storage.py, frontend/panel.js.
+            if "start_trace" in evidence:
+                on_result = {"cycle_id": result.cycle_id, "trace_id": evidence["start_trace"].get("trace_id"),
+                             "confirmed_at": result.started_at, "accepted": accepted,
+                             "quality_reason": reason, "start_result": evidence.get("start_result")}
+                conn.execute("INSERT OR IGNORE INTO operation_history VALUES (?,?,?)",
+                             ("on_result", result.ended_at, json.dumps(_safe_evidence(on_result), allow_nan=False)))
             # Accumulate absolute error once in the same cycle transaction; related: panel.js, curve_api.py.
             comparison = evidence.get("prediction_comparison") or {}
             predicted = comparison.get("predictions", {}).get("curve")
@@ -1038,6 +1046,14 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                                      result.start_request, result.started_at)
                 if start:
                     evidence["start_result"] = start
+                # Preserve the decision independently of training. Related: start_learning.py, runtime.py.
+                if result.start_trace and result.start_trace.get("cycle_id") == result.cycle_id:
+                    evidence["start_trace"] = result.start_trace
+                    # Measure threshold misses without inventing a predictive request. Related: start_learning.py.
+                    request = result.start_trace.get("request")
+                    if (isinstance(request, dict) and finite(request.get("threshold"))
+                            and finite(start.get("actual_minimum"))):
+                        start["lower_shortfall"] = max(0, round(request["threshold"] - start["actual_minimum"], 4))
             # Solar-rise windows end before a physical Peak; do not label them as Peak-confirmed.
             # Related: curve_learning.py SolarGainObservation and frontend/panel.js.
             if result.curve_type == "SOLAR_GAIN":

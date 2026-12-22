@@ -2,12 +2,56 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import deepcopy
 from datetime import datetime
 import json
 from math import exp, isfinite
 from statistics import mean
+from uuid import uuid4
 
 from .outdoor_learning import outdoor_neighborhood, outdoor_weight
+
+
+# Keep diagnostic history independent of training. Related: runtime.py, curve_tracker.py, curve_storage.py.
+class StartTrace:
+    """Bound the history attached to a confirmed AUTO start."""
+
+    def __init__(self):
+        self.context = self.trace_id = None
+        self.last = self.forecast = self.request = None
+        self.transitions = []
+
+    def observe(self, row):
+        context = (row["preset"], row["target"], row["threshold"], row["enabled"])
+        if context != self.context and row["command"] != "pending":
+            self.context = context
+            self.trace_id = uuid4().hex
+            self.transitions.clear()
+            self.last = self.forecast = None
+        row["trace_id"] = self.trace_id
+        if row["command"] != "pending":
+            self.request = row if row["command"] == "requested" else None
+            if finite(row.get("predicted_minimum")):
+                self.forecast = row
+        # Keep state changes immediately and sample steady decisions every five minutes.
+        fields = ("status", "reason", "command", "decision", "cooling_source", "cooling_basis")
+        if (self.last and all(row.get(k) == self.last.get(k) for k in fields)
+                and row["at"] - self.last["at"] < 300):
+            return False
+        self.last = row
+        self.transitions.append(row)
+        self.transitions = self.transitions[-12:]
+        return True
+
+    def confirmed(self, cycle_id, start_reason, at):
+        if self.request is None:
+            return None
+        return deepcopy({
+            "cycle_id": cycle_id, "trace_id": self.trace_id, "start_reason": start_reason,
+            "confirmed_at": at, "request": self.request, "last_forecast": self.forecast,
+            "confirmation_seconds": max(0, at - self.request["at"]),
+            "decisions": self.transitions,
+        })
 
 
 def finite(value):

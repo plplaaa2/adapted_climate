@@ -472,6 +472,8 @@ class CurveTracker:
             sunrise_prediction=cycle.sunrise_prediction,
             heating_learning_checks=cycle.heating_learning_checks(),
             start_request=cycle.start_request,
+            # Pass confirmed diagnostics through to curve_storage.py.
+            start_trace=cycle.start_trace,
             heating_hold=(self._hold_record(cycle, reason) if cycle.peak_at is None
                           and (reason != "PEAK_TIMEOUT" or cycle.invalid_reason) else None),
         ))
@@ -757,6 +759,8 @@ class CurveTracker:
             "sunrise_saving": cycle.sunrise_saving, "sunrise_prediction": cycle.sunrise_prediction,
             "hold_settings": cycle.hold_settings,
             "start_request": cycle.start_request,
+            # Retain the ON history across restarts. Related: curve_types.py, runtime.py.
+            "start_trace": cycle.start_trace,
             "hold_crossing": list(cycle.hold_crossing) if cycle.hold_crossing is not None else None,
             "hold_maximum": list(cycle.hold_maximum) if cycle.hold_maximum is not None else None,
             "hold_exclusion": cycle.hold_exclusion,
@@ -876,6 +880,7 @@ class CurveTracker:
                                 if isinstance(data.get("sunrise_prediction"), dict) else None),
             hold_settings=data.get("hold_settings") if isinstance(data.get("hold_settings"), dict) else None,
             start_request=data.get("start_request") if isinstance(data.get("start_request"), dict) else None,
+            start_trace=data.get("start_trace") if isinstance(data.get("start_trace"), dict) else None,
             hold_crossing=hold_crossing, hold_maximum=hold_maximum,
             hold_exclusion=data.get("hold_exclusion") if isinstance(data.get("hold_exclusion"), str) else None,
             off_setpoint=opt_num("off_setpoint"), off_stop_tolerance=opt_num("off_stop_tolerance"),

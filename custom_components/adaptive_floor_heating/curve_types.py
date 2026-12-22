@@ -70,6 +70,8 @@ class CurveCycle:
     minimum_heating_seconds: float | None = None
     # Freeze the acknowledged ON request across restart. Related: curve_tracker.py.
     start_request: dict | None = None
+    # Diagnostic evidence only. Related: runtime.py, curve_tracker.py.
+    start_trace: dict | None = None
 
     def heating_learning_checks(self) -> tuple[dict, ...]:
         """Use confirmed ON coverage only; related: runtime.py and curve_storage.py."""
@@ -200,6 +202,8 @@ class CurveResult:
     start_request: dict | None = None
     # Time-weighted weather per complete cooling interval. Related: curve_tracker.py.
     cooling_weather: dict[int, float] = field(default_factory=dict)
+    # Keep threshold starts out of predictive training. Related: curve_storage.py.
+    start_trace: dict | None = None
 
 
 @dataclass(frozen=True)

@@ -2615,6 +2615,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime.decision.state, "IDLE")
         self.assertEqual(self.calls, [])
         self.assertIsNotNone(self.runtime._timer)
+        # A safety wait remains observable without dispatch. Related: runtime.py.
+        self.assertEqual(self.runtime._start_trace.last["reason"], "minimum_off")
 
         self.runtime.actuator.changed_at = now - 61
         base = self.runtime.controller.decide(now, False, self.runtime.actuator.changed_at)
@@ -3454,6 +3456,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.runtime.actuator.predictive_start_requested)
         self.assertEqual(self.runtime.curve_tracker.cycle.start_request["predicted_minimum"], 22.35)
         self.assertEqual(self.runtime.curve_tracker.cycle.start_request["command"], "requested")
+        # A pending command must not overwrite the original forecast. Related: runtime.py, start_learning.py.
+        trace = self.runtime.curve_tracker.cycle.start_trace
+        self.assertEqual(trace["request"]["predicted_minimum"], 22.35)
+        self.assertEqual(trace["decisions"][-1]["command"], "pending")
         self.confirm_commands = True
 
     # Verify preset transitions through actual command confirmation, not just a model return value.
@@ -3492,6 +3498,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                          "PREDICTIVE_START" if predictive else "THRESHOLD_START")
         self.assertEqual(self.runtime.curve_tracker.cycle.curve_type,
                          "PREDICTIVE_WARM_HEATING" if predictive else "WARM_HEATING")
+        # Both start types carry evidence across reload. Related: curve_tracker.py, runtime.py.
+        tracker = self.runtime.curve_tracker
+        trace = tracker.cycle.start_trace
+        self.assertEqual(trace["cycle_id"], tracker.cycle.id)
+        self.assertEqual(trace["request"]["threshold"], 22.5)
+        self.assertEqual(trace["request"]["command"], "requested")
+        if not predictive:
+            self.assertIsNone(tracker.cycle.start_request)
+            self.assertEqual(trace["request"]["reason"], "threshold")
+        restored = tracker._restore_cycle(tracker._dump_cycle(tracker.cycle))
+        self.assertEqual(restored.start_trace, trace)
         self.runtime.curve_store = None
 
     # Distinguish thermostat starts from predictive starts. Related: runtime.py, controller.py.
@@ -3545,6 +3562,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await self.settle()
                 self.assertTrue(r.actuator.observed)
                 self.assertEqual(r.curve_tracker.cycle.start_reason, "PREDICTIVE_START")
+                # Distinguish a saving delay from an actuator delay. Related: runtime.py.
+                trace = r.curve_tracker.cycle.start_trace
+                self.assertTrue(any(row["reason"] == "morning_saving" for row in trace["decisions"]))
                 # Count only the deferred interval. Related: runtime.py, departure_cooling.py.
                 saved = r._saving_evidence(False)
                 self.assertTrue(saved["start_deferred"])
