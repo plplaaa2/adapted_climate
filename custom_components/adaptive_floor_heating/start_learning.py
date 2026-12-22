@@ -35,7 +35,10 @@ class StartTrace:
                 self.forecast = row
         # Keep state changes immediately and sample steady decisions every five minutes.
         fields = ("status", "reason", "command", "decision", "cooling_source", "cooling_basis")
+        # Preserve shadow threshold crossings between snapshots. Related: start_minimum.py.
         if (self.last and all(row.get(k) == self.last.get(k) for k in fields)
+                and row.get("minimum_estimate", {}).get("threshold_crossed")
+                == self.last.get("minimum_estimate", {}).get("threshold_crossed")
                 and row["at"] - self.last["at"] < 300):
             return False
         self.last = row
@@ -275,6 +278,18 @@ def load_starts(conn, *, backfill=False):
             request = json.loads(trace) if isinstance(trace, str) and trace.startswith("{") else record.get("request")
             record["delay_context"] = _stored_context(
                 request if isinstance(request, dict) else {}, json.loads(hold) if hold else {}, baseline, outdoor)
+            # Load only consecutive observed ON bins, never extrapolate past OFF or raw expiry.
+            # Related: curve_storage.py, start_minimum.py.
+            if record["delay_context"] and finite(minutes) and minutes > 0:
+                deltas = []
+                for index, delta in conn.execute(
+                    """SELECT bucket_index,delta_c FROM cycle_buckets
+                       WHERE cycle_id=? AND curve_type=? AND bucket_index<? ORDER BY bucket_index""",
+                    (cycle_id, kind, int(minutes / 5))):
+                    if index != len(deltas) or not finite(delta):
+                        break
+                    deltas.append(delta)
+                record["_on_deltas"] = tuple(deltas)
             records.append((datetime.fromisoformat(ended).timestamp(), record))
     return records
 
@@ -309,12 +324,21 @@ def start_summary(records):
     if paired:
         for name in ("baseline", "candidate"):
             shadow[name + "_mae_minutes"] = mean(abs(row[name + "_error_minutes"]) for row in paired)
+    # Report paired errors only; threshold-only outcomes have no live forecast. Related: climate.py.
+    minima = [row["minimum_comparison"] for _, row in records
+              if isinstance(row.get("minimum_comparison"), dict)
+              and all(finite(row["minimum_comparison"].get(k)) for k in ("baseline_error", "candidate_error"))]
+    minimum_shadow = {"comparisons": len(minima)}
+    if minima:
+        for name in ("baseline", "candidate"):
+            minimum_shadow[name + "_mae"] = mean(abs(row[name + "_error"]) for row in minima)
     return {"delay_samples": len(records), "comparisons": len(comparisons), "delay_shadow": shadow,
+            "minimum_shadow": minimum_shadow,
             "by_source": {k: {"count": len(v), "mae": mean(v)} for k, v in by_source.items()},
             "delay_mae_minutes": (mean(abs(r["delay_error_minutes"]) for r in comparisons)
                                   if comparisons and all(finite(r.get("delay_error_minutes")) for r in comparisons)
                                   else None),
-            "last": comparisons[0] if comparisons else None,
+            "last": ({k: v for k, v in comparisons[0].items() if k != "_on_deltas"} if comparisons else None),
             "mae": mean(abs(row["minimum_error"]) for row in comparisons) if comparisons else None,
             "below_threshold": sum(row.get("lower_shortfall", 0) > 0 for row in comparisons)}
 

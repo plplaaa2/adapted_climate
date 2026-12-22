@@ -32,6 +32,7 @@ from .history import ThermalObservation
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
 from .start_learning import StartTrace, below_prediction, compare_delay, delay_context, start_delay
+from .start_minimum import minimum_forecast
 from .departure_cooling import DepartureObserver, morning_runtime, regular_coverage, safe_until, solar_deadline
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
@@ -2533,6 +2534,30 @@ class HeatingRuntime(PredictiveOffControl):
         if baseline is None and (len(records) >= 3 or isinstance(self.curve_store, CurveStore)):
             baseline, _ = start_delay(self.curve_store, row["at"])
         row["delay_estimate"] = compare_delay(records, row["at"], context, baseline)
+        # Compare only within the current OFF period. Related: start_minimum.py, curve_tracker.py.
+        if (context is None or self._curve_storage_failed or self.controller.sensor_fault
+                or self._sensor_misses.get(self.sensor, 0) or row["temperature"] >= row["target"]):
+            return
+        tracker = self.curve_tracker
+        below = tracker._below_target_cooling
+        cycle = tracker.cycle
+        peak_at = below_at = None
+        if cycle is None:
+            if (below and not self.sunrise_saving_active
+                    and abs(below.lower_temperature - row["threshold"]) < 1e-5):
+                below_at = below.started_at
+            comparison = self.last_peak_comparison or {}
+            recorded = comparison.get("off_at")
+            if off_at is not None and recorded is not None and abs(off_at - recorded) <= 2:
+                peak_at = comparison.get("peak_at")
+        elif not cycle.invalid_reason and cycle.heating_saved:
+            off_at, peak_at = cycle.off_at, cycle.peak_at
+        if off_at is None or peak_at is None or peak_at < off_at:
+            peak_at = None
+        estimate = minimum_forecast(row, self.curve_store, self.observation.history.samples,
+                                    now, self.actuator.changed_at, below_at, peak_at)
+        if estimate:
+            row["minimum_estimate"] = estimate
 
     # Publish the actual ON evidence without changing the decision; related: curve_learning.py, climate.py, frontend/panel.js.
     def _predictive_start(self, decision: Decision, now: float) -> Decision:

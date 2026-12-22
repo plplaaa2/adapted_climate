@@ -267,7 +267,11 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             "PEAK_CONFIRMED", "BALANCED", now, now+1800, now+2400, now+2700,
             {0: -.1, 1: -.1, 2: 0, 3: .1, 4: .1, 5: .1, 6: .2, 7: .1}, .3, None,
             start_temperature=22.7, off_temperature=22.8, peak_temperature=23.1,
-            start_trace={"cycle_id": "on-test", "trace_id": "trace-1"},
+            # Pair only the frozen shadow estimate. Related: start_minimum.py, curve_storage.py.
+            start_trace={"cycle_id": "on-test", "trace_id": "trace-1",
+                         "request": {"predicted_minimum": 22.4, "target": 23, "threshold": 22.5,
+                                     "temperature": 22.7, "minimum_estimate": {
+                                         "status": "hybrid", "predicted_minimum": 22.48}}},
             start_request={"predicted_minimum": 22.4, "threshold": 22.5, "cooling_source": "global",
                            "cooling_basis": "below_target", "response_delay_minutes": 20})
         self.assertTrue((await self.store.save(result))[0])
@@ -279,12 +283,17 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["last"]["actual_minimum"], 22.5)
         self.assertEqual(summary["delay_mae_minutes"], 10)
         self.assertEqual(summary["by_source"]["below_target_global"]["count"], 1)
+        self.assertEqual(summary["minimum_shadow"],
+                         {"comparisons": 1, "baseline_mae": .1, "candidate_mae": .02})
+        self.assertNotIn("_on_deltas", summary["last"])
+        self.assertEqual(len(self.store.start_records[0][1]["_on_deltas"]), 6)
         # Match JSON exports through SQLite after reopen. Related: curve_storage.py.
         rows = await self.store.read_operation_history(now, now+3600)
         outcomes = [r["data"] for r in rows if r["kind"] == "on_result"]
         self.assertEqual(len(outcomes), 1)
         self.assertEqual(outcomes[0]["cycle_id"], "on-test")
         self.assertEqual(outcomes[0]["start_result"]["actual_minimum"], 22.5)
+        self.assertEqual(outcomes[0]["start_result"]["minimum_comparison"]["candidate_error"], .02)
         cycles = await self.store.read_cycles()
         self.assertEqual(cycles["cycles"][0]["analysis"]["start_trace"]["trace_id"], "trace-1")
         with closing(sqlite3.connect(self.store.path)) as conn, conn:

@@ -3691,6 +3691,23 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r._apply_curve_prediction(base, now).state, "PREDICTIVE_ON")
             self.assertEqual(r.start_prediction["cooling_basis"], "below_target")
             self.assertAlmostEqual(r.start_prediction["predicted_minimum"], 22.45)
+            # Hybrid diagnostics must use the same OFF and leave control intact. Related: start_minimum.py.
+            r.curve_tracker.last_off_at = wall - 1800
+            r.last_peak_comparison = {"off_at": wall - 1800, "peak_at": wall - 300}
+            model.buckets["COOLING"] = {i: (-.05, 3) for i in (1, 2)}
+            r.observation.history.clear()
+            for i in range(3):
+                r.observation.history.add(now-600+i*300, 22.85-i*.1)
+            r._record_start_decision(Decision(True, "PREDICTIVE_ON"), now, False, False)
+            estimate = r._start_trace.request["minimum_estimate"]
+            self.assertEqual(estimate["status"], "hybrid")
+            self.assertEqual(set(estimate["deltas"]), {"below_target", "peak", "trend"})
+            self.assertAlmostEqual(estimate["predicted_minimum"], 22.475)
+            self.assertNotIn("minimum_estimate", r.start_prediction)
+            self.assertAlmostEqual(r.start_prediction["predicted_minimum"], 22.45)
+            r.last_peak_comparison["off_at"] -= 100
+            r._record_start_decision(Decision(True, "PREDICTIVE_ON"), now, False, False)
+            self.assertNotIn("peak", r._start_trace.request["minimum_estimate"]["deltas"])
             self.assertEqual(model.response_delay_minutes("PREDICTIVE_WARM_HEATING"), 60)
             r.curve_store.start_records.pop()
             r._apply_curve_prediction(base, now)
