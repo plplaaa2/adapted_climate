@@ -2356,6 +2356,29 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.runtime.set_target(21)
         self.assertIsNotNone(tracker.cycle.invalid_reason)
 
+    # Keep confirmed OFF forecasts through mode changes. Related: runtime.py, issue #87.
+    async def test_mode_change_preserves_confirmed_off_comparison(self):
+        await self.runtime.async_start()
+        self.write("sensor.room", "18")
+        self.runtime.set_mode("auto")
+        await self.settle()
+        self.assertIs(self.runtime.actuator.observed, True)
+        self.write("sensor.room", "20.5")
+        await self.settle()
+        self.assertIs(self.runtime.actuator.observed, False)
+        off_at = self.runtime.last_off_prediction["off_at"]
+        self.runtime._off_predictions = {"curve": 21.3}
+        self.runtime.last_off_prediction.update(
+            predictions={"curve": 21.3}, confidences={"curve": .7}, comparison_counts={"curve": 5})
+        self.runtime.set_mode("off")
+        await self.settle()
+        self.runtime._record_peak_comparison(21.0, off_at, off_at + 600, completed_at=off_at + 900)
+        comparison = self.runtime.last_peak_comparison
+        self.assertEqual(comparison["predictions"], {"curve": 21.3})
+        self.assertAlmostEqual(comparison["errors"]["curve"], .3)
+        self.assertEqual(comparison["confidences"], {"curve": .7})
+        self.assertEqual(comparison["comparison_counts"], {"curve": 5})
+
     # Verify a new thermostat target keeps valid OFF observations and the original comparison; related: runtime.py.
     async def test_target_change_while_off_keeps_peak_learning(self):
         await self.start_heating()

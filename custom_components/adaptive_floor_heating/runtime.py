@@ -2778,9 +2778,10 @@ class HeatingRuntime(PredictiveOffControl):
             confirmed_heater = None
         self.controller.set_mode(mode, self.hass.loop.time(), confirmed_heater, self.actuator.changed_at)
         if mode != previous_mode:
+            # Preserve confirmed OFF forecasts until peak comparison. Related: test_runtime.py, issue #87.
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate("MANUAL_MODE_CHANGE")
-            self._off_predictions = {}
+                self._off_predictions = {}
             self._clear_runtime_off_schedule()
         if mode != previous_mode:
             self._recovery_overrides.clear()
