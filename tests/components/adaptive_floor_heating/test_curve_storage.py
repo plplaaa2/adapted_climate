@@ -299,7 +299,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.store.reset()
         self.assertEqual(self.store.start_records, [])
 
-    # Verify bounded history, context isolation and last valid estimate. Related: start_learning.py.
+    # Compare two candidates on the same accepted observations. Related: start_learning.py, runtime.py.
     # Confirm threshold misses without counting a comparison. Related: curve_storage.py, start_learning.py.
     async def test_threshold_start_evidence_is_not_a_prediction(self):
         now = datetime.now(UTC).timestamp() - 7200
@@ -308,14 +308,62 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             "PEAK_CONFIRMED", "BALANCED", now, now+1800, now+2400, now+2700,
             {0: -.1, 1: -.1, 2: 0, 3: .1, 4: .1, 5: .1, 6: .2, 7: .1}, .3, None,
             start_temperature=22.5, off_temperature=22.6, peak_temperature=22.9,
-            start_trace={"cycle_id": "threshold", "trace_id": "prior", "request": {"threshold": 22.5},
+            start_trace={"cycle_id": "threshold", "trace_id": "prior",
+                         "request": {"threshold": 22.5, "target": 23, "temperature": 22.5,
+                                     "temperature_slope": -.4, "off_minutes": 120, "outdoor_temperature": 4,
+                                     "delay_estimate": {"source": "weather", "baseline_minutes": 19,
+                                                        "estimated_minutes": 12}},
                          "last_forecast": {"predicted_minimum": 22.6}})
         self.assertTrue((await self.store.save(result))[0])
         row = (await self.store.read_cycles())["cycles"][0]
         self.assertEqual(row["analysis"]["start_result"]["lower_shortfall"], .2)
+        self.assertEqual(row["analysis"]["start_result"]["delay_comparison"],
+                         {"baseline_error_minutes": -9, "candidate_error_minutes": -2})
+        await self.store.open()
+        self.assertEqual(self.store.start_records[0][1]["delay_context"],
+                         {"gap": .5, "group": "maintenance", "slope": -.4, "off_minutes": 120, "outdoor": 4})
+        self.assertEqual(self.store.start_summary["delay_shadow"],
+                         {"context_samples": 1, "comparisons": 1, "baseline_mae_minutes": 9,
+                          "candidate_mae_minutes": 2})
         self.assertNotIn("minimum_error", row["analysis"]["start_result"])
         self.assertEqual(self.store.start_summary["comparisons"], 0)
 
+    # Keep recovery, future data and missing measurements distinct. Related: start_learning.py.
+    def test_conditional_start_delay(self):
+        from custom_components.adaptive_floor_heating.start_learning import (
+            _stored_context, compare_delay, delay_context, delay_errors)
+        live = delay_context(23, 22.5, 22.5, 3, -.5, 120)
+        self.assertEqual(live["group"], "maintenance")
+        recovery = delay_context(23, 21, 22.5, 3, -.5, 120)
+        self.assertEqual(recovery["group"], "recovery")
+        self.assertIsNone(_stored_context({}, {}, 22.5, 3))
+        old = _stored_context({}, {"target_temperature": 23, "cold_tolerance": .5}, 22.5, 3)
+        self.assertIsNone(old["slope"])
+        self.assertIsNone(old["off_minutes"])
+        def sample(minutes, context=live, stamp=100):
+            return stamp, {"delay_minutes": minutes, "delay_context": context}
+        records = [sample(0), sample(30), sample(30), sample(0, recovery), sample(5, stamp=201)]
+        result = compare_delay(records, 200, live, 18)
+        self.assertEqual(result["source"], "weather")
+        self.assertEqual(result["baseline_minutes"], 18)
+        self.assertEqual(result["sample_count"], 3)
+        self.assertEqual(result["zero_samples"], 1)
+        self.assertEqual(result["estimated_minutes"], 20)
+        self.assertEqual(result["context"], live)
+        for key, value in (("slope", -2), ("off_minutes", 600), ("gap", .1), ("outdoor", 7)):
+            changed = [sample(0, dict(live, **{key: value})), sample(30), sample(30)]
+            self.assertGreater(compare_delay(changed, 200, live, 18)["estimated_minutes"], 20)
+        self.assertEqual(compare_delay(records, 200, dict(live, outdoor=None), 18)["source"], "gap")
+        for context, reason in ((None, "missing_context"), (recovery, "insufficient_matches"),
+                                (dict(live, outdoor=15), "insufficient_weather_matches")):
+            result = compare_delay(records, 200, context, 18)
+            self.assertEqual(result["estimated_minutes"], 18)
+            self.assertEqual(result["source"], "fallback")
+            self.assertEqual(result["reason"], reason)
+            self.assertIsNone(delay_errors({"delay_estimate": result}, 30))
+        self.assertEqual(compare_delay([sample(0)] * 3, 200, live, 18)["estimated_minutes"], 5)
+
+    # Verify bounded history, context isolation and last valid estimate. Related: start_learning.py.
     def test_start_trace_threshold_fallback(self):
         from custom_components.adaptive_floor_heating.start_learning import StartTrace
         trace = StartTrace()

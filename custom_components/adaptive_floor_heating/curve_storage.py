@@ -21,7 +21,7 @@ from .curve_learning import (
 )
 from .curve_memory import CurveMemory
 from . import curve_history_query
-from .start_learning import cooling_bins, finite, load_starts, start_result, start_summary
+from .start_learning import cooling_bins, delay_errors, finite, load_starts, start_result, start_summary
 from . import operation_history_storage
 from .peak_prediction import control_hold, heating_outdoor_bucket, long_term_control_supported
 from .peak_prediction import sample as peak_sample
@@ -1051,6 +1051,9 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                     evidence["start_trace"] = result.start_trace
                     # Measure threshold misses without inventing a predictive request. Related: start_learning.py.
                     request = result.start_trace.get("request")
+                    # Evaluate frozen candidates only after the measured rebound. Related: start_learning.py.
+                    if errors := delay_errors(request, start.get("delay_minutes")):
+                        start["delay_comparison"] = errors
                     if (isinstance(request, dict) and finite(request.get("threshold"))
                             and finite(start.get("actual_minimum"))):
                         start["lower_shortfall"] = max(0, round(request["threshold"] - start["actual_minimum"], 4))

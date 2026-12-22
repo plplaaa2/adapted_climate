@@ -31,7 +31,7 @@ from .curve_storage import CYCLE_RETENTION_DAYS, FORECAST_HISTORY_BACKFILL, HEAT
 from .history import ThermalObservation
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
-from .start_learning import StartTrace, below_prediction, start_delay
+from .start_learning import StartTrace, below_prediction, compare_delay, delay_context, start_delay
 from .departure_cooling import DepartureObserver, morning_runtime, regular_coverage, safe_until, solar_deadline
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
@@ -2510,8 +2510,29 @@ class HeatingRuntime(PredictiveOffControl):
                    decision=decision.state, command=command, reason=reason,
                    saving_status=self.morning_plan.get("status"),
                    saving_deadline=self.morning_plan.get("deadline"))
+        # Compare ON timing on the diagnostic copy only. Related: start_learning.py, curve_storage.py.
+        if self.preset != "away" and row["enabled"] and command != "pending":
+            try:
+                self._observe_start_delay(row, now)
+            except Exception as err:
+                # Optional analysis must never prevent the scheduled actuator request. Related: actuator.py.
+                _LOGGER.warning("ON delay comparison unavailable (%s)", type(err).__name__)
         if self._start_trace.observe(row):
             self._queue_operation("on_decision", row["at"], row)
+
+    # Keep candidate inputs local to the recorded decision. Related: start_learning.py, curve_storage.py.
+    def _observe_start_delay(self, row, now):
+        off_at = self.curve_tracker.last_off_at
+        elapsed = (row["at"] - off_at) / 60 if off_at is not None and off_at <= row["at"] else None
+        outdoor = self._optional_temperature(self.outdoor_sensor, now)
+        slope = self.observation.temperature_slope
+        context = delay_context(row["target"], row["temperature"], row["threshold"], outdoor, slope, elapsed)
+        row.update(off_minutes=elapsed, temperature_slope=slope, outdoor_temperature=outdoor)
+        records = getattr(self.curve_store, "start_records", ())
+        baseline = row.get("response_delay_minutes")
+        if baseline is None and (len(records) >= 3 or isinstance(self.curve_store, CurveStore)):
+            baseline, _ = start_delay(self.curve_store, row["at"])
+        row["delay_estimate"] = compare_delay(records, row["at"], context, baseline)
 
     # Publish the actual ON evidence without changing the decision; related: curve_learning.py, climate.py, frontend/panel.js.
     def _predictive_start(self, decision: Decision, now: float) -> Decision:

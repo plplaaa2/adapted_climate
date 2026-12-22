@@ -64,7 +64,10 @@ const assert=require("node:assert/strict"),path=require("node:path");
       const trace={cycle_id:first.id,trace_id:"trace-1",start_reason:"THRESHOLD_START",
         last_forecast:{predicted_minimum:22.6},request:{threshold:22.5}};
       first.analysis.start_trace=trace;
-      first.analysis.start_result={actual_minimum:22.3,lower_shortfall:.2};
+      // Keep shadow estimates and matched errors across both exports. Related: start_learning.py.
+      trace.request.delay_estimate={mode:"shadow",baseline_minutes:18,estimated_minutes:25,source:"gap"};
+      first.analysis.start_result={actual_minimum:22.3,lower_shortfall:.2,delay_minutes:30,
+        delay_comparison:{baseline_error_minutes:12,candidate_error_minutes:5}};
       window.onEvents=[{kind:"on_decision",at:100,data:{trace_id:"trace-1",command:"buffered"}},
         {kind:"on_prediction",at:101,data:trace},
         {kind:"on_result",at:900,data:{cycle_id:first.id,start_result:first.analysis.start_result}}];
@@ -89,6 +92,8 @@ const assert=require("node:assert/strict"),path=require("node:path");
     assert.equal(events[1].data.cycle_id,cycle.id);
     assert.deepEqual(events[1].data,cycle.analysis.start_trace);
     assert.deepEqual(events[2].data.start_result,cycle.analysis.start_result);
+    assert.equal(events[1].data.request.delay_estimate.estimated_minutes,25);
+    assert.equal(events[2].data.start_result.delay_comparison.candidate_error_minutes,5);
     assert.equal(await analysis.locator(".analysis-stat").count(),5);
     // Verify the selected type drives history. Related: frontend/panel.js.
     assert.equal(await analysis.locator(".analysis-record").count(),3);

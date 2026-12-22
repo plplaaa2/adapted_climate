@@ -3503,6 +3503,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         trace = tracker.cycle.start_trace
         self.assertEqual(trace["cycle_id"], tracker.cycle.id)
         self.assertEqual(trace["request"]["threshold"], 22.5)
+        # Shadow delay stays off the actuator request. Related: start_learning.py, runtime.py.
+        estimate = trace["request"]["delay_estimate"]
+        self.assertEqual(estimate["mode"], "shadow")
+        self.assertEqual(estimate["context"]["group"], "maintenance")
+        self.assertEqual(estimate["source"], "fallback")
+        self.assertNotIn("delay_estimate", tracker.cycle.start_request or {})
         self.assertEqual(trace["request"]["command"], "requested")
         if not predictive:
             self.assertIsNone(tracker.cycle.start_request)
@@ -3633,6 +3639,34 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r._morning_plan(sunrise+6000)["deadline"], sunrise+7200)
             weather.state = "cloudy"
             self.assertEqual(r._morning_plan(sunrise+6000)["status"], "solar_unavailable")
+        r.curve_store = None
+
+    # Compare a distinct candidate without moving the ON threshold. Related: runtime.py, start_learning.py.
+    async def test_start_delay_shadow_never_changes_command(self):
+        import time
+        from custom_components.adaptive_floor_heating.start_learning import delay_context
+        from custom_components.adaptive_floor_heating.controller import Decision
+        await self.runtime.async_start()
+        r = self.runtime
+        r.controller.target, r.controller.temperature = 23, 22.6
+        r.prediction_mode = "balanced"
+        now, wall = self.hass.loop.time(), time.time()
+        records = [(wall - 60, {"delay_minutes": minutes,
+                                "delay_context": delay_context(23, temp, 22.5)})
+                   for temp, minutes in ((22.6, 20), (22.6, 25), (22.6, 30), (21, 0))]
+        r.curve_store = SimpleNamespace(start_records=records)
+        r.start_prediction = {"status": "waiting", "predicted_minimum": 22.55}
+        decision = Decision(False, "IDLE")
+        r._record_start_decision(decision, now, False, False)
+        estimate = r._start_trace.last["delay_estimate"]
+        self.assertAlmostEqual(estimate["baseline_minutes"], 18.75)
+        self.assertEqual(estimate["estimated_minutes"], 25)
+        self.assertNotIn("delay_estimate", r.start_prediction)
+        self.assertEqual(r._start_trace.last["command"], "none")
+        with patch.object(r, "_observe_start_delay", side_effect=ValueError("bad input")):
+            r._record_start_decision(Decision(True, "HEATING"), now, False, False)
+        self.assertEqual(r._start_trace.request["command"], "requested")
+        self.assertNotIn("delay_estimate", r._start_trace.request)
         r.curve_store = None
 
     async def test_predictive_start_below_target_delay_and_fallback(self):
