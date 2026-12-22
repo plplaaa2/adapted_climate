@@ -262,11 +262,14 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await field("live-peak").textContent(),"예측 대기");
   assert.match(await panel.locator(".prediction-explanation").textContent(),/기본 온도 제어/);
   const compact=await page.evaluate(()=>{
-    const attrs=window.hass.states["climate.room"].attributes;
+    // Preserve per-cycle saving evidence through compact export. Related: frontend/panel.js.
+    const attrs=structuredClone(window.hass.states["climate.room"].attributes);
+    attrs.last_off_prediction.off_control={automatic_saving:{applied:true,reason:"deferred_start"}};
     return window.panel.compactPredictionHistory({"climate.room":[{s:"auto",lu:1,a:attrs}]},"climate.room")["climate.room"][0].a;
   });
   assert.equal(compact.active_off_model,"additive");
   assert.equal(compact.last_off_prediction.off_model,"hybrid");
+  assert.equal(compact.last_off_prediction.off_control.automatic_saving.reason,"deferred_start");
   await page.evaluate(()=>{
     const attrs=window.hass.states["climate.room"].attributes;
     attrs.curve_fallback_reason=null;

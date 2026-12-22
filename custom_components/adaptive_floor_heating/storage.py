@@ -21,6 +21,21 @@ def _valid_wall_time(value: Any) -> bool:
             and isfinite(value) and 0 <= value <= 253402300799)
 
 
+# Keep optional per-cycle saving diagnostics bounded. Related: runtime.py, curve_storage.py.
+def _valid_saving_evidence(data) -> bool:
+    flags = {"enabled", "applied", "start_deferred", "saving_off"}
+    times = {"deadline", "start_deadline"}
+    numbers = {"normal_target", "saving_target", "start_delay_minutes", "advance_minutes"}
+    labels = {"status", "reason", "kind", "start_kind"}
+    return (isinstance(data, dict) and set(data) == flags | times | numbers | labels
+            and all(type(data[key]) is bool for key in flags)
+            and all(data[key] is None or _valid_wall_time(data[key]) for key in times)
+            and all(data[key] is None or (type(data[key]) in (int, float) and isfinite(data[key]))
+                    for key in numbers)
+            and all(data[key] is None or (isinstance(data[key], str) and len(data[key]) <= 64)
+                    for key in labels))
+
+
 # Validate optional OFF decision evidence without changing storage schema; related: runtime.py.
 def _valid_runtime_limits(value) -> bool:
     labels = {
@@ -51,7 +66,8 @@ def _valid_off_control(value) -> bool:
     extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining",
                  "peak_deficit", "early_minimum_minutes", "common_gap", "common_extension"}
     return (isinstance(value, dict)
-            and required <= set(value) <= required | optional | extension
+            and required <= set(value) <= required | optional | extension | {"automatic_saving"}
+            and ("automatic_saving" not in value or _valid_saving_evidence(value["automatic_saving"]))
             and all(type(value[key]) in (int, float) and isfinite(value[key]) and value[key] >= 0
                     for key in extension & value.keys())
             and all(_valid_runtime_limits(value[key]) for key in optional & value.keys())

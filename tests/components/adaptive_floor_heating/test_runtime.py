@@ -350,6 +350,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(recorded["off_model"], "runtime")
                 self.assertEqual(recorded["off_control"]["action"], "plan_off")
                 self.assertFalse(recorded["off_control"]["forecast_available"])
+                # Ordinary stops do not imply saving. Related: storage.py, runtime.py.
+                saving = recorded["off_control"]["automatic_saving"]
+                self.assertFalse(saving["applied"])
+                self.assertIsNone(saving["advance_minutes"])
                 self.assertEqual(set(recorded["confidences"]), {"curve", "existing"})
                 self.assertEqual(decode_state(self.runtime.snapshot())["last_off_prediction"], recorded)
                 readings = diagnostic_snapshot(self.runtime)
@@ -3101,6 +3105,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             if planned and weather == "sunny":
                 self.assertEqual(actions[-2:], ["turn_on", "turn_off"])
                 self.assertFalse(r.actuator.observed)
+                # Cross-check the frozen decision and persisted comparison. Related: runtime.py, storage.py.
+                from custom_components.adaptive_floor_heating.storage import _valid_off_control
+                control = r.last_off_prediction["off_control"]
+                saving = control["automatic_saving"]
+                self.assertTrue(_valid_off_control(control))
+                self.assertTrue(saving["applied"] and saving["saving_off"])
+                self.assertEqual(saving["saving_target"], r.last_off_prediction["decision_target"])
+                self.assertEqual(saving["kind"], "workday" if day == "on" else "holiday")
+                self.assertEqual(saving["normal_target"], r.controller.stop_target("auto"))
+                self.assertFalse(saving["start_deferred"])
+                off_at = r.last_off_prediction["off_at"]
+                r._record_peak_comparison(23, off_at, off_at+600, completed_at=off_at+900)
+                self.assertEqual(r.last_peak_comparison["off_control"]["automatic_saving"], saving)
                 self.assertEqual(r.last_off_prediction["decision_target"], 22.9)
                 self.assertEqual(r.controller.target, 23)
                 self.assertEqual(r.preset, "home")
@@ -3528,6 +3545,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await self.settle()
                 self.assertTrue(r.actuator.observed)
                 self.assertEqual(r.curve_tracker.cycle.start_reason, "PREDICTIVE_START")
+                # Count only the deferred interval. Related: runtime.py, departure_cooling.py.
+                saved = r._saving_evidence(False)
+                self.assertTrue(saved["start_deferred"])
+                self.assertAlmostEqual(saved["start_delay_minutes"], 5, places=2)
+                self.assertFalse(saved["saving_off"])
                 self.assertEqual(sum(action == "turn_on" for _, action, _ in self.calls), 1)
         finally:
             r.curve_store = None

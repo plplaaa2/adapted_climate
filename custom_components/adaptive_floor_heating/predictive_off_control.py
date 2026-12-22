@@ -75,6 +75,8 @@ class PredictiveOffControl:
     # Evaluate the committed plan without modifying its deadline or learning floors.
     # Related: departure_cooling.py, runtime.py, curve_storage.py.
     def _morning_cutoff(self, now, cycle, plan, forecast, temperature):
+        # Record how far the existing review progressed. Related: runtime.py, storage.py.
+        self._saving_review_reason = "ineligible"
         morning = self.morning_plan
         # Allow a measured shorter run even if the upper target has no reservation.
         # Related: departure_cooling.py, runtime.py.
@@ -99,8 +101,10 @@ class PredictiveOffControl:
         sunrise = self.sunrise_saving_active
         if not standalone and limits.get("prediction_source") != ("sunrise_runtime" if sunrise else "regular_runtime"):
             return None
+        self._saving_review_reason = "minimum_runtime"
         if elapsed < max(limits.get("applied_minimum") or 0, self.controller.settings.minimum_on_time / 60):
             return None
+        self._saving_review_reason = "insufficient_runtime_evidence"
         model = self.curve_store.sunrise_runtime_model if sunrise else self.curve_store.model
         outdoor = self._optional_temperature(self.outdoor_sensor, now)
         if self.outdoor_sensor and (outdoor is None or self._sensor_misses.get(self.outdoor_sensor)):
@@ -115,6 +119,7 @@ class PredictiveOffControl:
             return None
 
         floor = self.controller.target - min(.5, self.controller.start_tolerance())
+        self._saving_review_reason = "no_supported_hold"
         result = last_run(getattr(self.curve_store, "morning_holds", ()),
                           elapsed=elapsed, planned=elapsed if standalone else plan["planned_minutes"],
                           remaining=(morning["deadline"] - time.time()) / 60,
@@ -122,6 +127,7 @@ class PredictiveOffControl:
                           floor=floor, peak=forecast["predicted_peak"], peak_at=peak_at, sunrise=sunrise)
         if result:
             morning.update(candidates=result["candidates"], floor=floor)
+            self._saving_review_reason = "cutoff_not_confirmed"
             if result["stop_now"]:
                 return result["candidates"][0]["required_peak"]
         return None
@@ -186,6 +192,7 @@ class PredictiveOffControl:
             try:
                 morning_target = self._morning_cutoff(now, cycle, plan, forecast, temperature)
             except Exception as err:
+                self._saving_review_reason = "review_error"
                 _LOGGER.warning("Morning OFF unavailable (%s)", type(err).__name__)
         if morning_target is not None:
             deficit = 0.0

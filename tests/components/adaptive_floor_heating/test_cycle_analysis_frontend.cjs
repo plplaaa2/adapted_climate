@@ -53,12 +53,23 @@ const assert=require("node:assert/strict"),path=require("node:path");
     await page.waitForFunction(()=>window.panel.cyclesStatus==="ready");
     assert.match(await panel.locator(".cycle-retention").innerText(),/회차·진단 최근 30일 · 원시 5분 관측 최근 14일 보관/);
     await page.evaluate(()=>{window.exportCycles=Array.from({length:205},(_,index)=>({...window.cycles[0],id:`export-${index}`}));window.exports=[];window.panel.downloadJsonFile=(data,name)=>window.exports.push({data,name});});
+    // Verify comparison, unconfirmed OFF and legacy exports. Related: frontend/panel.js.
+    await page.evaluate(()=>{
+      const saving={applied:true,reason:"saving_off"};
+      const [first,second]=window.exportCycles;
+      first.id="hold-1";
+      first.analysis={...first.analysis,prediction_comparison:{off_control:{automatic_saving:saving}}};
+      second.analysis={...second.analysis,off_snapshot:{off_control:{automatic_saving:{applied:false}}}};
+    });
     await panel.locator(".room-actions .learning-download").click();
     await page.waitForFunction(()=>window.exports.length===1);
     assert.equal(await page.evaluate(()=>window.exports[0].data.schema),"adaptive_floor_heating.learning_export.v1");
     assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.included),205);
     assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.rows[204].id),"export-204");
     assert.equal(await page.evaluate(()=>window.exports[0].data.heating_holds.rows[0].outdoor_end),2);
+    assert.equal(await page.evaluate(()=>window.exports[0].data.heating_holds.rows[0].automatic_saving.reason),"saving_off");
+    assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.rows[1].analysis.off_snapshot.off_control.automatic_saving.applied),false);
+    assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.rows[2].analysis.prediction_comparison),undefined);
     assert.match(await analysis.locator(".learning-download-status").textContent(),/205건/);
     await page.evaluate(()=>{window.exportCycles=window.cycles;});
     assert.equal(await analysis.locator(".analysis-stat").count(),5);
