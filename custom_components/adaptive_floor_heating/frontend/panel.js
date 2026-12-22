@@ -781,8 +781,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       controls.querySelector(".command-message").insertAdjacentHTML("beforebegin", `
         <div class="dial-setting-grid">
           <div class="prediction-setting-row">
-            <label class="prediction-on-control" for="prediction-${index}">예측 ON <input type="checkbox" role="switch" id="prediction-${index}" data-selector="prediction_mode" aria-label="예측 ON" aria-describedby="prediction-samples-${index}"></label>
-            <label class="prediction-on-control">온도 유지 <input type="checkbox" role="switch" data-selector="temperature_hold" aria-label="온도 유지"></label>
+            <label class="prediction-on-control" for="prediction-${index}">온도 유지 <input type="checkbox" role="switch" id="prediction-${index}" data-selector="prediction_mode" aria-label="온도 유지" aria-describedby="prediction-samples-${index}"></label>
+            <label class="prediction-on-control">정밀제어 <input type="checkbox" role="switch" data-selector="temperature_hold" aria-label="정밀제어"></label>
           </div>
           <small id="prediction-samples-${index}" data-switch-samples="prediction_mode" hidden></small>
           <div class="sunrise-settings" hidden>
@@ -830,7 +830,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const summary = document.createElement("summary");
       const title = document.createElement("span");
       title.className = "dial-settings-title";
-      title.textContent = "예측 운전 설정";
+      title.textContent = "운전설정";
       summary.append(title);
       settings.append(summary);
       const grid = controls.querySelector(".dial-setting-grid"), note = grid.nextElementSibling;
@@ -3862,9 +3862,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   drawOptions(root, view, {numbers, sensors, values}, saved) {
     const groups = [
       // Blank hold offsets track the base controls. Related: controller.py, config_flow.py.
-      ["온도 제어", "온도 유지는 AUTO 재실에서만 적용됩니다. 유지 편차를 비우면 해당 기본 편차의 절반을 사용합니다.",
+      ["온도 제어", "정밀제어는 AUTO 재실에서만 적용됩니다. 정밀제어 편차를 비우면 해당 기본 편차의 절반을 사용합니다.",
         {cold_tolerance:"난방 시작 편차", hot_tolerance:"AUTO 정지 편차", heat_hot_tolerance:"HEAT 정지 편차",
-         hold_cold_tolerance:"온도 유지 시작 편차", hold_hot_tolerance:"온도 유지 정지 편차"}],
+         hold_cold_tolerance:"정밀제어 시작 편차", hold_hot_tolerance:"정밀제어 정지 편차"}],
       ["운전 시간", "최고점 관측 한도는 난방 정지 후 잔열을 관측하는 최대 시간입니다.",
         {minimum_on_time:"최소 가동시간", initial_maximum_on_minutes:"최대 연속 가동시간", minimum_off_time:"최소 정지시간",
          minimum_off_multiplier:"최소 정지시간 배율", peak_observation_hours:"최고점 관측 한도"}],

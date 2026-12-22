@@ -49,7 +49,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await panel.locator(".sensor-choice").count(),0);
   assert.equal(await panel.locator(".sensor-period,.sensor-observation,.sensor-chart").count(),0);
   assert.equal(await panel.locator(".forecast-status").textContent(),"예측 가능");
-  assert.equal(await panel.locator('input[role="switch"][aria-label="예측 ON"]').count(),1);
+  assert.equal(await panel.locator('input[role="switch"][aria-label="온도 유지"]').count(),1);
   // Dashboard counts use the same accepted records as learning analysis. Related: panel.js.
   await page.evaluate(()=>{
     window.panel.learningData={curves:{WARM_HEATING:{accepted:6,rejected:99},COOLING:{accepted:0,rejected:20}}};

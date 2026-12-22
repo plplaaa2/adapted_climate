@@ -163,7 +163,11 @@ const fs = require("node:fs");
     assert.equal(await controls.locator(".dial-target").textContent(),"23.0");
     assert.equal(await arc.evaluate(element => getComputedStyle(element).touchAction), "auto");
     // Verify the replacement switch dispatches only to the owned entry.
-    const policy = controls.getByRole("switch",{name:"예측 ON",exact:true});
+    // Check display names against the unchanged control bindings. Related: frontend/panel.js.
+    assert.equal(await controls.locator(".dial-settings-title").textContent(),"운전설정");
+    const policy = controls.getByRole("switch",{name:"온도 유지",exact:true});
+    assert.equal(await policy.getAttribute("data-selector"),"prediction_mode");
+    assert.equal(await controls.getByRole("switch",{name:"정밀제어",exact:true}).getAttribute("data-selector"),"temperature_hold");
     const saving = controls.getByRole("switch",{name:"일출 절약",exact:true});
     const start = controls.getByLabel("시작 시각",{exact:true});
     const end = controls.getByLabel("종료 시각",{exact:true});
@@ -221,7 +225,7 @@ const fs = require("node:fs");
     assert.equal(await page.evaluate(() => window.serviceCalls.length),beforeInvalidTime);
     // Hold replaces the dashboard timer. Related: panel.js, switch.py.
     assert.equal(await controls.locator("[data-peak-limit]").count(),0);
-    await controls.getByRole("switch",{name:"온도 유지",exact:true}).click();
+    await controls.getByRole("switch",{name:"정밀제어",exact:true}).click();
     await page.waitForFunction(() => !window.panel.commandBusy);
     assert.deepEqual(await page.evaluate(() => window.serviceCalls.at(-1)),
       {domain:"switch",service:"turn_on",data:{entity_id:"switch.bedroom_hold"}});
@@ -252,7 +256,7 @@ const fs = require("node:fs");
     assert.equal(await page.evaluate(() => window.serviceCalls.length), beforeSelectInvalid);
     await page.evaluate(() => {window.hass.states["switch.bedroom_policy"].state="on";window.panel.hass={...window.hass};});
     await panel.locator("#room").selectOption("living_climate");
-    assert.equal(await panel.locator("#dashboard .controls").getByRole("switch",{name:"예측 ON",exact:true}).isDisabled(), true);
+    assert.equal(await panel.locator("#dashboard .controls").getByRole("switch",{name:"온도 유지",exact:true}).isDisabled(), true);
     assert.equal(await controls.locator(".sunrise-settings").isVisible(),false);
     await page.evaluate(() => {
       window.hass.states["climate.custom_living"].attributes.sunrise_saving_enabled=false;
