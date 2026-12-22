@@ -68,7 +68,10 @@ const assert=require("node:assert/strict"),path=require("node:path");
       trace.request.delay_estimate={mode:"shadow",baseline_minutes:18,estimated_minutes:25,source:"gap"};
       // Keep the shadow minimum separate from active control. Related: start_minimum.py, panel.js.
       trace.request.minimum_estimate={mode:"shadow",status:"hybrid",predicted_minimum:22.4,group_count:2};
+      // Verify feedback and exclusions in both JSON exports. Related: start_feedback.py.
+      trace.request.feedback={mode:"shadow",corrected_minimum:22.3,guard_margin:.1};
       first.analysis.start_result={actual_minimum:22.3,lower_shortfall:.2,delay_minutes:30,
+        start_feedback:{status:"saving"},
         minimum_comparison:{candidate_error:-.1,baseline_error:null},
         delay_comparison:{baseline_error_minutes:12,candidate_error_minutes:5}};
       window.onEvents=[{kind:"on_decision",at:100,data:{trace_id:"trace-1",command:"buffered"}},
@@ -98,6 +101,8 @@ const assert=require("node:assert/strict"),path=require("node:path");
     assert.equal(events[1].data.request.delay_estimate.estimated_minutes,25);
     assert.equal(events[2].data.start_result.delay_comparison.candidate_error_minutes,5);
     assert.equal(events[1].data.request.minimum_estimate.predicted_minimum,22.4);
+    assert.equal(events[1].data.request.feedback.corrected_minimum,22.3);
+    assert.equal(events[2].data.start_result.start_feedback.status,"saving");
     assert.equal(events[2].data.start_result.minimum_comparison.baseline_error,null);
     assert.equal(await analysis.locator(".analysis-stat").count(),5);
     // Verify the selected type drives history. Related: frontend/panel.js.

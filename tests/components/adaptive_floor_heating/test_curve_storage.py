@@ -268,8 +268,10 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             {0: -.1, 1: -.1, 2: 0, 3: .1, 4: .1, 5: .1, 6: .2, 7: .1}, .3, None,
             start_temperature=22.7, off_temperature=22.8, peak_temperature=23.1,
             # Pair only the frozen shadow estimate. Related: start_minimum.py, curve_storage.py.
-            start_trace={"cycle_id": "on-test", "trace_id": "trace-1",
-                         "request": {"predicted_minimum": 22.4, "target": 23, "threshold": 22.5,
+            start_trace={"cycle_id": "on-test", "trace_id": "trace-1", "confirmation_seconds": 1,
+                         "request": {"command": "requested", "enabled": True,
+                                     "feedback": {"corrected_minimum": 22.49},
+                                     "predicted_minimum": 22.4, "target": 23, "threshold": 22.5,
                                      "temperature": 22.7, "minimum_estimate": {
                                          "status": "hybrid", "predicted_minimum": 22.48}}},
             start_request={"predicted_minimum": 22.4, "threshold": 22.5, "cooling_source": "global",
@@ -285,6 +287,9 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["by_source"]["below_target_global"]["count"], 1)
         self.assertEqual(summary["minimum_shadow"],
                          {"comparisons": 1, "baseline_mae": .1, "candidate_mae": .02})
+        # Reopen without double counting. Related: start_feedback.py, curve_storage.py.
+        self.assertEqual(summary["feedback_shadow"]["minimum"],
+                         {"comparisons": 1, "raw_mae": .02, "corrected_mae": .01})
         self.assertNotIn("_on_deltas", summary["last"])
         self.assertEqual(len(self.store.start_records[0][1]["_on_deltas"]), 6)
         # Match JSON exports through SQLite after reopen. Related: curve_storage.py.
@@ -294,6 +299,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(outcomes[0]["cycle_id"], "on-test")
         self.assertEqual(outcomes[0]["start_result"]["actual_minimum"], 22.5)
         self.assertEqual(outcomes[0]["start_result"]["minimum_comparison"]["candidate_error"], .02)
+        self.assertEqual(outcomes[0]["start_result"]["start_feedback"]["status"], "eligible")
         cycles = await self.store.read_cycles()
         self.assertEqual(cycles["cycles"][0]["analysis"]["start_trace"]["trace_id"], "trace-1")
         with closing(sqlite3.connect(self.store.path)) as conn, conn:
@@ -317,8 +323,9 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             "PEAK_CONFIRMED", "BALANCED", now, now+1800, now+2400, now+2700,
             {0: -.1, 1: -.1, 2: 0, 3: .1, 4: .1, 5: .1, 6: .2, 7: .1}, .3, None,
             start_temperature=22.5, off_temperature=22.6, peak_temperature=22.9,
-            start_trace={"cycle_id": "threshold", "trace_id": "prior",
-                         "request": {"threshold": 22.5, "target": 23, "temperature": 22.5,
+            start_trace={"cycle_id": "threshold", "trace_id": "prior", "confirmation_seconds": 1,
+                         "request": {"enabled": True, "command": "requested",
+                                     "threshold": 22.5, "target": 23, "temperature": 22.5,
                                      "temperature_slope": -.4, "off_minutes": 120, "outdoor_temperature": 4,
                                      "delay_estimate": {"source": "weather", "baseline_minutes": 19,
                                                         "estimated_minutes": 12}},
@@ -326,6 +333,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.store.save(result))[0])
         row = (await self.store.read_cycles())["cycles"][0]
         self.assertEqual(row["analysis"]["start_result"]["lower_shortfall"], .2)
+        self.assertEqual(row["analysis"]["start_result"]["start_feedback"]["shortfall"], .2)
         self.assertEqual(row["analysis"]["start_result"]["delay_comparison"],
                          {"baseline_error_minutes": -9, "candidate_error_minutes": -2})
         await self.store.open()

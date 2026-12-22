@@ -31,6 +31,7 @@ from .curve_storage import CYCLE_RETENTION_DAYS, FORECAST_HISTORY_BACKFILL, HEAT
 from .history import ThermalObservation
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
+from .start_feedback import shadow_feedback
 from .start_learning import StartTrace, below_prediction, compare_delay, delay_context, start_delay
 from .start_minimum import minimum_forecast
 from .departure_cooling import DepartureObserver, morning_runtime, regular_coverage, safe_until, solar_deadline
@@ -2558,6 +2559,9 @@ class HeatingRuntime(PredictiveOffControl):
                                     now, self.actuator.changed_at, below_at, peak_at)
         if estimate:
             row["minimum_estimate"] = estimate
+        # Attach feedback only to the copied diagnostic row. Related: start_feedback.py, start_learning.py.
+        if feedback := shadow_feedback(row, records):
+            row["feedback"] = feedback
 
     # Publish the actual ON evidence without changing the decision; related: curve_learning.py, climate.py, frontend/panel.js.
     def _predictive_start(self, decision: Decision, now: float) -> Decision:

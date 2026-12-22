@@ -10,6 +10,7 @@ from statistics import mean
 from uuid import uuid4
 
 from .outdoor_learning import outdoor_neighborhood, outdoor_weight, valid_outdoor
+from .start_feedback import feedback_summary
 
 
 # Keep diagnostic history independent of training. Related: runtime.py, curve_tracker.py, curve_storage.py.
@@ -20,6 +21,8 @@ class StartTrace:
         self.context = self.trace_id = None
         self.last = self.forecast = self.request = None
         self.transitions = []
+        # Preserve exclusions even after older decisions roll out. Related: start_feedback.py.
+        self.buffered = self.saving_deferred = False
 
     def observe(self, row):
         context = (row["preset"], row["target"], row["threshold"], row["enabled"])
@@ -27,7 +30,10 @@ class StartTrace:
             self.context = context
             self.trace_id = uuid4().hex
             self.transitions.clear()
+            self.buffered = self.saving_deferred = False
             self.last = self.forecast = None
+        self.buffered |= row["command"] in ("buffered", "overridden")
+        self.saving_deferred |= row.get("reason") == "morning_saving" or row.get("saving_status") == "deferred"
         row["trace_id"] = self.trace_id
         if row["command"] != "pending":
             self.request = row if row["command"] == "requested" else None
@@ -39,6 +45,8 @@ class StartTrace:
         if (self.last and all(row.get(k) == self.last.get(k) for k in fields)
                 and row.get("minimum_estimate", {}).get("threshold_crossed")
                 == self.last.get("minimum_estimate", {}).get("threshold_crossed")
+                and row.get("feedback", {}).get("threshold_crossed")
+                == self.last.get("feedback", {}).get("threshold_crossed")
                 and row["at"] - self.last["at"] < 300):
             return False
         self.last = row
@@ -53,6 +61,7 @@ class StartTrace:
             "cycle_id": cycle_id, "trace_id": self.trace_id, "start_reason": start_reason,
             "confirmed_at": at, "request": self.request, "last_forecast": self.forecast,
             "confirmation_seconds": max(0, at - self.request["at"]),
+            "buffered": self.buffered, "saving_deferred": self.saving_deferred,
             "decisions": self.transitions,
         })
 
@@ -334,6 +343,7 @@ def start_summary(records):
             minimum_shadow[name + "_mae"] = mean(abs(row[name + "_error"]) for row in minima)
     return {"delay_samples": len(records), "comparisons": len(comparisons), "delay_shadow": shadow,
             "minimum_shadow": minimum_shadow,
+            "feedback_shadow": feedback_summary(records),
             "by_source": {k: {"count": len(v), "mae": mean(v)} for k, v in by_source.items()},
             "delay_mae_minutes": (mean(abs(r["delay_error_minutes"]) for r in comparisons)
                                   if comparisons and all(finite(r.get("delay_error_minutes")) for r in comparisons)

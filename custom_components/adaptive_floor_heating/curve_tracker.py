@@ -473,7 +473,9 @@ class CurveTracker:
             heating_learning_checks=cycle.heating_learning_checks(),
             start_request=cycle.start_request,
             # Pass confirmed diagnostics through to curve_storage.py.
-            start_trace=cycle.start_trace,
+            # Keep interrupted holds out of feedback. Related: start_feedback.py, curve_storage.py.
+            start_trace=(dict(cycle.start_trace, hold_exclusion=cycle.hold_exclusion)
+                         if cycle.start_trace and cycle.hold_exclusion else cycle.start_trace),
             heating_hold=(self._hold_record(cycle, reason) if cycle.peak_at is None
                           and (reason != "PEAK_TIMEOUT" or cycle.invalid_reason) else None),
         ))

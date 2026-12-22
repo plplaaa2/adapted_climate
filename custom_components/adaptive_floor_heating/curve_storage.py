@@ -21,6 +21,7 @@ from .curve_learning import (
 )
 from .curve_memory import CurveMemory
 from . import curve_history_query
+from .start_feedback import feedback_result
 from .start_learning import cooling_bins, delay_errors, finite, load_starts, start_result, start_summary
 from .start_minimum import minimum_errors
 from . import operation_history_storage
@@ -1097,6 +1098,10 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 if (accepted and "off_snapshot" not in comparison and not result.sunrise_saving
                         and comparison.get("off_model") in ("hybrid", "runtime")):
                     evidence["control_feedback"] = 1
+            # Score the original ON snapshot only after matching OFF and saving evidence.
+            # Related: start_feedback.py, start_learning.py, operation_history_storage.py.
+            if "start_trace" in evidence and "start_result" in evidence:
+                evidence["start_result"]["start_feedback"] = feedback_result(result, evidence, accepted)
             outdoor_cooling = [
                 (group, index, *candidate.outdoor_cooling[group, index])
                 for index, group in result.cooling_outdoor_groups.items()

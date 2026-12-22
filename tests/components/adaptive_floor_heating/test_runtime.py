@@ -3703,6 +3703,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(estimate["status"], "hybrid")
             self.assertEqual(set(estimate["deltas"]), {"below_target", "peak", "trend"})
             self.assertAlmostEqual(estimate["predicted_minimum"], 22.475)
+            # Repeat confirmed misses without changing the actual ON model. Related: start_feedback.py.
+            context = r._start_trace.request["delay_estimate"]["context"]
+            r.curve_store.start_records = [(wall-i, {"delay_minutes": 10, "delay_context": context,
+                "start_feedback": {"status": "eligible", "minimum_error": -.2,
+                                   "shortfall": .3, "delay_error": 10}}) for i in range(1, 4)]
+            r._record_start_decision(Decision(True, "PREDICTIVE_ON"), now, False, False)
+            feedback = r._start_trace.request["feedback"]
+            self.assertEqual(feedback["corrected_minimum"], 22.325)
+            self.assertEqual(feedback["corrected_minutes"], 15)
+            self.assertNotIn("feedback", r.start_prediction)
             self.assertNotIn("minimum_estimate", r.start_prediction)
             self.assertAlmostEqual(r.start_prediction["predicted_minimum"], 22.45)
             r.last_peak_comparison["off_at"] -= 100
