@@ -30,7 +30,8 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
         "temperature_sensor_entity_id", "heater_confirmed_on", "heater_command_pending",
         "curve_fallback_reason", "hybrid_control_support", "start_prediction", "start_learning",
         "heating_prediction_info", "prediction_on", "sunrise_saving_enabled",
-        "temperature_hold", "effective_start_tolerance", "effective_stop_tolerance",
+        "automatic_saving_enabled",
+        "effective_start_tolerance", "effective_stop_tolerance",
         "sunrise_saving_active", "active_off_model", "runtime_off_plan",
         "last_off_prediction", "last_peak_comparison", "curve_learning_counts",
         "runtime_learning_samples", "curve_rejected_counts", "curve_last_quality_reason",
@@ -143,12 +144,12 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
             # Completed predictive ON diagnostics. Related: start_learning.py, curve_storage.py.
             "start_learning": getattr(getattr(runtime, "curve_store", None), "start_summary", None),
             "heating_prediction_info": runtime.heating_prediction_info,
-            "prediction_on": runtime.prediction_mode != "eco",
+            "prediction_on": runtime.prediction_on,
             # Report active limits without changing saved settings. Related: controller.py.
-            "temperature_hold": runtime.controller.temperature_hold,
             "effective_start_tolerance": runtime.controller.start_tolerance(),
             "effective_stop_tolerance": runtime.controller.stop_tolerance(),
             "sunrise_saving_enabled": runtime.sunrise_enabled,
+            "automatic_saving_enabled": runtime.automatic_saving,
             "sunrise_saving_active": runtime.sunrise_saving_active,
             "active_off_model": runtime.active_off_model,
             # Expose the fallback plan independently of the current model; related: runtime.py, frontend/panel.js.

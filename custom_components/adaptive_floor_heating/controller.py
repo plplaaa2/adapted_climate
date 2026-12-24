@@ -9,14 +9,14 @@ from .const import (
     CONF_CLIMATE_COMMAND_WAIT, DEFAULT_CLIMATE_COMMAND_WAIT, MAX_CLIMATE_COMMAND_WAIT,
     CONF_COLD_TOLERANCE, CONF_HOT_TOLERANCE, CONF_MIN_OFF, CONF_MIN_ON,
     CONF_HEAT_HOT_TOLERANCE, DEFAULT_HEAT_HOT_TOLERANCE,
-    CONF_HOLD_COLD, CONF_HOLD_HOT,
     CONF_SENSOR_TIMEOUT, DEFAULT_MIN_OFF, DEFAULT_MIN_ON, DEFAULT_SENSOR_TIMEOUT,
     CONF_HEATER_UNAVAILABLE_GRACE, DEFAULT_HEATER_UNAVAILABLE_GRACE, MAX_HEATER_UNAVAILABLE_GRACE,
     CONF_INITIAL_MAX_ON_MINUTES, MIN_INITIAL_MAX_ON_MINUTES, MAX_INITIAL_MAX_ON_MINUTES,
     DEFAULT_INITIAL_MAX_ON_MINUTES,
     CONF_PEAK_OBSERVATION_HOURS, DEFAULT_PEAK_OBSERVATION_HOURS,
     MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS,
-    DEFAULT_AWAY_TEMPERATURE, DEFAULT_HOME_TEMPERATURE, DEFAULT_TARGET, DEFAULT_TOLERANCE, MAX_TARGET, MIN_TARGET,
+    DEFAULT_AWAY_TEMPERATURE, DEFAULT_HOME_TEMPERATURE, DEFAULT_PREDICTION_MODE, DEFAULT_TARGET, DEFAULT_TOLERANCE,
+    MAX_TARGET, MIN_TARGET,
     CONF_HOME_TEMPERATURE, CONF_AWAY_TEMPERATURE,
     OVERHEAT_RESET, OVERHEAT_TEMPERATURE,
 )
@@ -41,15 +41,17 @@ class Settings:
     climate_command_wait: int = DEFAULT_CLIMATE_COMMAND_WAIT
     # Preserve the legacy double wait for existing entries. Related: runtime.py, config_flow.py.
     minimum_off_multiplier: float = DEFAULT_MIN_OFF_MULTIPLIER
-    # None follows half the corresponding configured tolerance. Related: config_flow.py.
-    hold_cold_tolerance: float | None = None
-    hold_hot_tolerance: float | None = None
+    # Minutes inside daylight. Related: runtime.py, config_flow.py.
+    sunrise_delay_minutes: int = 60
+    sunset_advance_minutes: int = 60
 
     @classmethod
     def from_options(cls, options: dict[str, Any]) -> "Settings":
         """Reject invalid settings before starting any actuator."""
         values = {}
         for key, lower, upper, integer in (
+            ("sunrise_delay_minutes", 0, 180, True),
+            ("sunset_advance_minutes", 0, 180, True),
             (CONF_COLD_TOLERANCE, 0.1, 2.0, False),
             (CONF_HOT_TOLERANCE, 0.1, 2.0, False),
             (CONF_HEAT_HOT_TOLERANCE, 0.0, 2.0, False),
@@ -74,13 +76,6 @@ class Settings:
             values[key] = int(value) if integer else float(value)
             if key in (CONF_HOME_TEMPERATURE, CONF_AWAY_TEMPERATURE):
                 values[key] = round(values[key], 1)
-        for key in (CONF_HOLD_COLD, CONF_HOLD_HOT):
-            value = options.get(key)
-            if value is not None:
-                if (type(value) not in (int, float) or not .05 <= value <= 2
-                        or abs(value * 20 - round(value * 20)) > 1e-8):
-                    raise ValueError(key)
-                values[key] = round(value, 2)
         return cls(**values)
 
 
@@ -113,7 +108,6 @@ class ThermostatController:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.mode = "off"
-        self.temperature_hold = False
         self.preset = "home"
         self.target = DEFAULT_TARGET
         self.faults: set[str] = set()
@@ -123,6 +117,8 @@ class ThermostatController:
         self.sensor_fault = False
         self.startup_off_seen = False
         self.stopping = False
+        self.prediction_on = False
+        self.prediction_mode = DEFAULT_PREDICTION_MODE
 
     # Accept the shared checked sensor snapshot; related: runtime.py and test_controller.py.
     def report_temperature(self, temperature: float | None, now: float) -> None:
@@ -160,19 +156,19 @@ class ThermostatController:
         self.mode = mode
 
     # Apply the same band to thermostat, forecasts and learning. Related: runtime.py, predictive_off_control.py.
-    def _effective(self, base: float, override: float | None, mode: str) -> float:
-        if mode == "auto" and self.preset == "home" and self.temperature_hold:
-            return min(base, override if override is not None else base / 2)
-        return base
-
-    def start_tolerance(self) -> float:
-        return self._effective(self.settings.cold_tolerance, self.settings.hold_cold_tolerance, self.mode)
+    def start_tolerance(self, mode: str | None = None) -> float:
+        mode = self.mode if mode is None else mode
+        tolerance = self.settings.cold_tolerance
+        if mode == "auto" and self.prediction_on:
+            reduction = {"eco": 0.0, "balanced": 0.1, "comfort": 0.2}.get(self.prediction_mode, 0.0)
+            tolerance = max(0.0, round(tolerance - reduction, 4))
+        return tolerance
 
     def stop_tolerance(self, mode: str | None = None) -> float:
         mode = self.mode if mode is None else mode
         if mode == "heat":
             return self.settings.heat_hot_tolerance
-        return self._effective(self.settings.hot_tolerance, self.settings.hold_hot_tolerance, mode)
+        return self.settings.hot_tolerance
 
     def stop_target(self, mode: str | None = None, *, sunrise: bool = False) -> float:
         return self.target if sunrise else self.target + self.stop_tolerance(mode)

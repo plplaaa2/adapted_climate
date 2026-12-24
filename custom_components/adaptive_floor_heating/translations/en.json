@@ -165,13 +165,11 @@
       "peak_observation_hours": {"name": "Peak observation limit"}
     },
     "switch": {
-      "temperature_hold": {"name": "Temperature hold"},
+      "automatic_saving": {"name": "Morning saving"},
       "sunrise_saving": {"name": "Sunrise saving"}
     },
     "time": {
-      "sunrise_start": {"name": "Sunrise saving start"},
-      "departure_time": {"name": "Departure observation (00:00 off)"},
-      "sunrise_end": {"name": "Sunrise saving end"}
+      "departure_time": {"name": "Departure time (00:00 off)"}
     },
     "select": {
       "prediction_mode": {

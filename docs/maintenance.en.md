@@ -12,11 +12,11 @@
 
 Integration options let you change temperature differentials, operating and protection times, HOME/AWAY temperatures, the indoor and outdoor temperature sensors, and the weather entity used for sunrise learning. Climate options also let you change the external thermostat's lower and upper setpoints. Review the summary on the final **Confirm settings** screen before saving. Saving options stops heating and reloads the integration, so wait for active learning to finish.
 
-Use Climate or the panel for target, mode and preset changes. Dashboard prediction controls include Predictive ON, Temperature hold and sunrise saving. Set the peak observation limit (1–12 hours) in **Settings → Run times**.
+Operation settings include Temperature hold (Predictive ON), Sunrise saving and Morning saving. Set the peak observation limit (1–12 hours) in **Settings → Run times**.
 
-**Temperature hold** defaults to off, applies only in AUTO at HOME, and works independently of Predictive ON. The switch setting survives restart. In **Settings → Temperature control**, set each hold offset independently in 0.05°C steps. Clear either field and save to track half of the corresponding regular start or AUTO stop offset. The smaller regular offset always takes precedence.
+**Temperature control** uses the regular start and AUTO/HEAT stop offsets. The precision switch and its offsets are retired. Morning saving keeps its previous entity ID.
 
-At 23°C with regular offsets of 0.5°C, the default hold thresholds are 22.75°C and 23.25°C. Minimum run and off times and residual heat can move the actual temperature outside that range.
+In **Settings → Sunrise saving**, set the delay after sunrise and the advance before sunset. Both default to 60 minutes.
 
 **Wait for heating to stop before reloading or reinstalling the integration.** Reloading or reinstalling with the heater already confirmed OFF clears the previous minimum OFF wait. If unloading stops a running heater, the restart delay begins at that confirmed stop. For Climate control, the integration confirms OFF when the connected thermostat reports the lower setpoint or its HVAC mode is `off`.
 

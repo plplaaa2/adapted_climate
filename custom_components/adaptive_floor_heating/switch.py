@@ -4,6 +4,7 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.const import EntityCategory
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
+from homeassistant.helpers import entity_registry as er
 
 from .const import DOMAIN
 from .entity_naming import device_name, entity_id
@@ -25,11 +26,15 @@ def _require_activation_samples(runtime):
 
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
-    """Register the replacement predictive-start switch; related: __init__.py."""
+    # Remove only the retired precision switch. Related: time.py, storage.py.
+    registry = er.async_get(hass)
+    for registered in er.async_entries_for_config_entry(registry, entry.entry_id):
+        if registered.domain == "switch" and registered.unique_id == f"{entry.entry_id}_temperature_hold":
+            registry.async_remove(registered.entity_id)
     async_add_entities([
         PredictionOnSwitch(entry, entry.runtime_data),
         SunriseSavingSwitch(entry, entry.runtime_data),
-        TemperatureHoldSwitch(entry, entry.runtime_data),
+        AutomaticSavingSwitch(entry, entry.runtime_data),
     ])
 
 
@@ -57,7 +62,7 @@ class PredictionOnSwitch(SwitchEntity):
 
     @property
     def is_on(self) -> bool:
-        return self._runtime.prediction_mode != "eco"
+        return self._runtime.prediction_on
 
     @property
     def extra_state_attributes(self) -> dict:
@@ -66,23 +71,24 @@ class PredictionOnSwitch(SwitchEntity):
     async def async_turn_on(self, **kwargs) -> None:
         if not self.is_on:
             _require_activation_samples(self._runtime)
-        self._runtime.set_prediction_mode("comfort")
+        self._runtime.set_prediction_on(True)
 
     async def async_turn_off(self, **kwargs) -> None:
-        self._runtime.set_prediction_mode("eco")
+        self._runtime.set_prediction_on(False)
 
 
-# No forecast training gate for thermostat-only control. Related: runtime.py, frontend/panel.js.
-class TemperatureHoldSwitch(SwitchEntity):
+# Keep morning saving independent. Related: runtime.py, frontend/panel.js.
+class AutomaticSavingSwitch(SwitchEntity):
     _attr_should_poll = False
     _attr_has_entity_name = True
-    _attr_translation_key = "temperature_hold"
-    _attr_icon = "mdi:thermometer-lines"
+    _attr_translation_key = "automatic_saving"
+    _attr_icon = "mdi:clock-check-outline"
 
     def __init__(self, entry, runtime) -> None:
         self._runtime = runtime
-        self._attr_unique_id = f"{entry.entry_id}_temperature_hold"
-        self.entity_id = entity_id(runtime.hass, entry, "switch", "temperature_hold")
+        key = self._attr_translation_key
+        self._attr_unique_id = f"{entry.entry_id}_{key}"
+        self.entity_id = entity_id(runtime.hass, entry, "switch", key)
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, entry.entry_id)}, name=device_name(runtime.hass, entry),
             entry_type=DeviceEntryType.SERVICE,
@@ -95,17 +101,17 @@ class TemperatureHoldSwitch(SwitchEntity):
 
     @property
     def is_on(self) -> bool:
-        return self._runtime.controller.temperature_hold
+        return self._runtime.automatic_saving
 
     async def async_turn_on(self, **kwargs) -> None:
-        self._runtime.set_temperature_hold(True)
+        self._runtime.set_automatic_saving(True)
 
     async def async_turn_off(self, **kwargs) -> None:
-        self._runtime.set_temperature_hold(False)
+        self._runtime.set_automatic_saving(False)
 
 
 class SunriseSavingSwitch(SwitchEntity):
-    """Toggle the daily saving schedule; related: runtime.py, time.py."""
+    """Cap AUTO heating during daylight. Related: runtime.py."""
 
     _attr_should_poll = False
     _attr_has_entity_name = True

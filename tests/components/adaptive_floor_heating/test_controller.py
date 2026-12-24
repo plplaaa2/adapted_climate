@@ -15,26 +15,45 @@ class ControllerTests(unittest.TestCase):
         return model
 
     # Exercise independent overrides and both mode gates. Related: controller.py.
-    def test_temperature_hold(self):
+    def test_regular_tolerances(self):
         model = self.model(22.75)
         model.mode = "auto"
         model.report_temperature(22.75, 1800)
         self.assertFalse(model.decide(1800, False, 0).heating)
-        model.temperature_hold = True
-        self.assertTrue(model.decide(1800, False, 0).heating)
-        self.assertEqual(model.stop_target(), 23.25)
-        model.settings = Settings(cold_tolerance=.4, hot_tolerance=.3, hold_hot_tolerance=.35)
-        self.assertEqual(model.start_tolerance(), .2)
+        model.settings = Settings(cold_tolerance=.4, hot_tolerance=.3)
+        self.assertEqual(model.start_tolerance(), .4)
         self.assertEqual(model.stop_target(), 23.3)
-        model.settings = Settings(hold_cold_tolerance=.15, hot_tolerance=.6)
-        self.assertEqual(model.start_tolerance(), .15)
-        self.assertEqual(model.stop_target(), 23.3)
+        model.settings = Settings(hot_tolerance=.6)
         model.preset = "away"
         self.assertEqual(model.start_tolerance(), .5)
         self.assertEqual(model.stop_target(), 23.6)
         model.preset, model.mode = "home", "heat"
         self.assertEqual(model.start_tolerance(), .5)
         self.assertEqual(model.stop_target(), 23)
+
+    def test_auto_prediction_mode_start_tolerance(self):
+        model = self.model(22.6)
+        model.mode = "auto"
+        model.prediction_on = True
+        for prediction_mode, expected_tolerance, should_heat in (
+            ("eco", 0.5, False),
+            ("balanced", 0.4, True),
+            ("comfort", 0.3, True),
+        ):
+            with self.subTest(prediction_mode=prediction_mode):
+                model.prediction_mode = prediction_mode
+                self.assertEqual(model.start_tolerance(), expected_tolerance)
+                self.assertEqual(model.decide(1800, False, 0).heating, should_heat)
+        model.prediction_on = False
+        model.prediction_mode = "comfort"
+        self.assertEqual(model.start_tolerance(), 0.5)
+        self.assertFalse(model.decide(1800, False, 0).heating)
+        model.prediction_on = True
+        model.mode = "heat"
+        self.assertEqual(model.start_tolerance(), 0.5)
+        model.mode = "auto"
+        model.settings = Settings(cold_tolerance=0.1)
+        self.assertEqual(model.start_tolerance(), 0.0)
 
     def test_initial_off_and_startup_gate(self):
         model = ThermostatController(Settings())

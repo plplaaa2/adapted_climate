@@ -1060,6 +1060,11 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(policy["observed_first_drop_c"], .2)
         self.assertEqual(accepted["analysis"]["learning"]["after"]["current"][0]["samples"], 1)
         self.assertEqual(accepted["analysis"]["learning"]["before"]["current"], [])
+        # Distinguish missing history from a measured zero. Related: curve_storage.py.
+        saved = accepted["analysis"]["learning"]
+        self.assertIsNone(saved["before"]["diagnostics"]["current_average_confidence"])
+        self.assertEqual(saved["after"]["diagnostics"]["current_average_confidence"], 0)
+        self.assertIsNone(saved["after"]["diagnostics"]["long_term_average_confidence"])
         saved_promotion = learning["after"]["promotion"]
         self.assertEqual(saved_promotion["first_blocker"]["reasons"], ["INSUFFICIENT_SAMPLES"])
         await self.store.cleanup(now=datetime.fromtimestamp(failed.ended_at, UTC) + timedelta(days=15))

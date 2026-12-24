@@ -197,9 +197,9 @@ def _local_holds(rows, outdoor):
     return outdoor_neighborhood(rows, outdoor, lambda h: h.get("outdoor")) or []
 
 
-# Search observed durations and five-minute steps before the normal cutoff.
-# Related: runtime.py, predictive_off_control.py. Only last_run may authorize early OFF.
-def morning_runtime(holds, model, start, target, outdoor, remaining, elapsed, floor, minimum):
+# Invert tenths of a degree and validate each duration against the full post-stop trace.
+# Related: runtime.py, predictive_off_control.py.
+def morning_runtime(holds, model, start, target, outdoor, remaining, elapsed, floor, minimum, *, setpoint):
     points = model._runtime_curve(outdoor)
     if not points or not model.runtime_samples or start >= target or remaining <= 0:
         return None
@@ -210,9 +210,16 @@ def morning_runtime(holds, model, start, target, outdoor, remaining, elapsed, fl
     peers = [h for h in holds if _comparable(h, start, outdoor, False)]
     if len(peers) < 3:
         return None
-    choices = {lower, upper, *(h["boiler_on_seconds"] / 60 for h in peers)}
-    choices.update(range(ceil(lower / 5) * 5, int(upper) + 1, 5))
-    for minutes in sorted(m for m in choices if lower <= m <= upper):
+    for tenth in range(ceil(setpoint * 10 - 1e-6), int(target * 10 + 1e-6) + 1):
+        candidate = tenth / 10
+        if not points[0][1] - 1e-6 <= candidate - start <= points[-1][1] + 1e-6:
+            continue
+        duration = model.required_heating_minutes(start, candidate, outdoor, points=points)
+        if not finite(duration):
+            continue
+        minutes = max(lower, duration)
+        if minutes > upper + 1e-6:
+            continue
         horizon = remaining - (minutes - elapsed)
         peak = model.predicted_peak(start, minutes, outdoor, points=points)
         if not finite(peak) or peak > target + 1e-6 or horizon <= 0:
@@ -231,9 +238,9 @@ def morning_runtime(holds, model, start, target, outdoor, remaining, elapsed, fl
         if len(runs) < 3 or not min(runs) <= minutes <= max(runs):
             continue
         required = ceil((floor + .05 + max(losses)) * 10 - 1e-6) / 10
-        if peak >= required:
-            return dict(minutes=minutes, required_peak=required, predicted_peak=round(peak, 3),
-                        minimum=round(peak - max(losses), 3), samples=len(runs))
+        if candidate >= required and peak >= candidate - 1e-6:
+            return dict(minutes=minutes, required_peak=candidate, predicted_peak=round(peak, 3),
+                        minimum=round(candidate - max(losses), 3), samples=len(runs))
     return None
 
 
