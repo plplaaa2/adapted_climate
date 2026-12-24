@@ -10,6 +10,7 @@ from .const import (
     CONF_CLIMATE_HIGH, CONF_CLIMATE_LOW,
     CONF_HEATER, CONF_MODE, CONF_ROOM_COUNT, CONF_TEMPERATURE_SENSOR, CONF_ZONES,
     CONF_OUTDOOR_TEMPERATURE_SENSOR, CONF_SUNRISE_WEATHER_ENTITY,
+    CONF_WORKDAY, CONF_TOMORROW,
     DOMAIN, HEATER_HOLD_GRACE_SECONDS, MODE_MULTI_ZONE, MODE_MULTI_ZONE_INTEGRATED, MODE_STANDALONE,
 )
 
@@ -187,6 +188,8 @@ async def _async_update_options(hass: HomeAssistant, entry: ConfigEntry) -> None
                 for key, attribute in (
                     (CONF_OUTDOOR_TEMPERATURE_SENSOR, "outdoor_sensor"),
                     (CONF_SUNRISE_WEATHER_ENTITY, "sunrise_weather_entity"),
+                    (CONF_WORKDAY, "workday_sensor"),
+                    (CONF_TOMORROW, "tomorrow_workday_sensor"),
                 )
             )
             if (Settings.from_options(dict(entry.options)) == runtime.controller.settings

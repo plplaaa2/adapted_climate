@@ -20,6 +20,26 @@ def predict(rows=None, **changes):
 
 
 class HybridPeakTests(unittest.TestCase):
+    # Preserve ordinary control and reject future or unbracketed peaks. Related: peak_prediction.py.
+    def test_short_sunrise_fallback(self):
+        rows = [sample(22.7, 22.2, 22.8, m, 1, i + 10) for i, m in enumerate((30.42, 35, 40))]
+        short = [sample(22.6, 22.6, 22.8, 25, 6, 20), sample(22.7, 22.6, 23.3, 30, 8, 21)]
+        args = dict(start=22.7, temperature=22.2, outdoor=1, now=100, minutes=26.13)
+        evidence = {}
+        run = peak_prediction.forecast_with_sunrise
+        self.assertIsNone(run(rows, [], evidence=evidence, **args))
+        self.assertEqual(evidence["reason"], "NO_DURATION_BRACKET")
+        self.assertIsNone(run(rows, [dict(short[0], completed=101), short[1]], **args))
+        result = run(rows, short, evidence=evidence, **args)
+        self.assertIsNone(evidence["reason"])
+        self.assertEqual(result, forecast(rows + short, **args))
+        self.assertLess(result["predicted_peak"], 23)
+        self.assertIsNone(run(rows, short, **dict(args, minutes=24)))
+        self.assertIsNone(run(rows, short, **dict(args, minutes=41)))
+        self.assertIsNone(run([], short, **args))
+        args["minutes"] = 33
+        self.assertEqual(run(rows, short, **args), forecast(rows, **args))
+
     # Check radius thresholds, missing readings and common fallback; related: peak_prediction.py.
     def test_weather_neighborhood_thresholds_and_fallback(self):
         select = peak_prediction.outdoor_neighborhood
@@ -29,6 +49,26 @@ class HybridPeakTests(unittest.TestCase):
         self.assertEqual(select([5, 5, 5, 5.01, None], 0, lambda row: row), [5, 5, 5])
         self.assertIsNone(select([5, 5, None], 0, lambda row: row))
         self.assertIsNone(select([0] * 5, None, lambda row: row))
+
+    # Verify distinct days, sparse safeguards and invalid weather. Related: outdoor_learning.py, departure_cooling.py.
+    def test_shared_weather_selection(self):
+        from custom_components.adaptive_floor_heating.departure_cooling import solar_deadline
+        select = peak_prediction.outdoor_neighborhood
+        info = {}
+        rows = [(-.1, i) for i in range(5)] + [(4, 8), (True, 9), (float("nan"), 10)]
+        self.assertEqual(select(rows, .1, lambda r: r[0], selection=info), rows[:5])
+        self.assertEqual(info, {"outdoor_radius": 1, "outdoor_selected_samples": 5})
+        self.assertIsNone(select(rows[:1] * 5, .1, lambda r: r[0], identity=lambda r: r[1], selection=info))
+        self.assertEqual(info, {})
+        days = []
+        for temp, i in rows[:6]:
+            day = (i + 1) * 86400
+            rise = day + (7200 if temp == 4 else 4000)
+            days.append({"solar_observation": {"sunrise_at": day, "rise_started_at": rise},
+                         "solar_samples": [{"at": rise, "sunny": 1, "outdoor_temperature": temp}]})
+        today = 12 * 86400
+        self.assertEqual(solar_deadline(days, today, .1), today + 4000)
+        self.assertEqual(solar_deadline(days[1:], today, .1), today + 7200)
 
     # Live residuals use the shared curve. Legacy records still decode. Related: peak_prediction.py.
     def test_common_weather_fallback_and_legacy_weighted_record(self):

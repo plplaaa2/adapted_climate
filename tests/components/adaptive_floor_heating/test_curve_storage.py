@@ -18,6 +18,49 @@ from custom_components.adaptive_floor_heating.curve_storage import (
 
 
 class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
+    # Pair a real OFF with the same cooling record and restore only accepted data.
+    # Related: curve_storage.py, departure_cooling.py.
+    async def test_morning_holds_reload_and_reset(self):
+        t = datetime.now(UTC).timestamp() - 10000
+        tracker = CurveTracker()
+        tracker.seed(False, 22, t)
+        tracker.switch(True, t, hold_settings={"target_temperature": 23, "cold_tolerance": .5})
+        tracker.report_temperature(22.8, t+1800)
+        tracker.switch(False, t+1800, response_observed=True, target_peak_temperature=23.5)
+        for i, temp in enumerate((23.2, 23.5, 23.4, 23.3, 23.2, 23.1, 23, 22.8, 22.5), 1):
+            tracker.report_temperature(temp, t+1800+i*300)
+        for result in tracker.take_results():
+            self.assertTrue((await self.store.save(result))[0])
+        (cycle_id, record), = tracker.take_below_target_cooling()
+        await self.store.save_below_target_cooling(cycle_id, record)
+        await self.store.open()
+        row, = self.store.morning_holds
+        self.assertEqual(row["off"], 22.8)
+        self.assertEqual(row["peak"], 23.5)
+        self.assertEqual(row["below_target_cooling"]["end_reason"], "LOWER_REACHED")
+        self.assertTrue(row["cooling"])
+        await self.store.reset()
+        self.assertFalse(self.store.morning_holds)
+
+    # Verify saving cooling through real tracker and SQLite reload. Related: curve_tracker.py.
+    async def test_saving_cooling_before_rise(self):
+        t = datetime.now(UTC).timestamp() - 10000
+        tracker = CurveTracker()
+        tracker.seed(False, 22, t)
+        tracker.switch(True, t, hold_settings={"target_temperature": 23, "cold_tolerance": .5})
+        tracker.report_temperature(23.6, t+1800)
+        tracker.switch(False, t+1800, response_observed=True, sunrise_saving=True,
+                       target_peak_temperature=23)
+        for i, temp in enumerate((23.5, 23.4, 23.3, 23.2, 23.3), 1):
+            tracker.report_temperature(temp, t+1800+i*300)
+        result = tracker.take_results()[-1]
+        self.assertEqual(result.end_reason, "COOLING_RISE")
+        self.assertTrue(all(delta <= 0 for delta in result.buckets.values()))
+        self.assertTrue((await self.store.save(result))[0])
+        await self.store.open()
+        self.assertEqual(set(self.store.model.buckets["COOLING"]), set(result.buckets))
+        self.assertFalse(self.store.model.runtime_samples)
+
     # Curve-only target error survives reopening, including legacy missing targets.
     # Related: curve_learning.py, curve_storage.py.
     async def test_runtime_curve_target_weights_survive_reopen(self):
@@ -71,6 +114,26 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(conn.execute("SELECT analysis_json FROM cycles WHERE id=?", ("recovered",)).fetchone()[0], payload)
             self.assertEqual(conn.execute("SELECT value FROM schema_meta WHERE key=?", ("sunrise_saving_migration_v1",)).fetchone()[0], "done")
 
+    # Verify rejected runs retain OFF details without accuracy or feedback. Related: runtime.py, curve_storage.py.
+    async def test_unconfirmed_off_history(self):
+        start = datetime.now(UTC).timestamp() - 7200
+        result = CurveResult(
+            "interrupted", "PREDICTIVE_WARM_HEATING", "PREDICTIVE_START", "PREDICTIVE_STOP",
+            "NEXT_ON_BEFORE_PEAK", "COMFORT", start, start + 1568, None, start + 5168,
+            {0: 0, 1: -.2, 2: -.1, 3: -.1, 4: -.1}, None, "INCOMPLETE_PEAK",
+            start_temperature=22.7, off_temperature=22.2)
+        snapshot = {"off_at": result.off_at, "predictions": {"curve": 23.05},
+                    "off_control": {"reason": "NO_DURATION_BRACKET"}}
+        await self.store.save(result, {"off_at": result.off_at, "off_snapshot": snapshot})
+        await self.store.open()
+        history = await self.store.read_cycles(5, heating_only=True)
+        row = history["cycles"][0]
+        self.assertFalse(row["accepted"])
+        self.assertEqual(row["analysis"]["off_snapshot"], snapshot)
+        self.assertNotIn("prediction_comparison", row["analysis"])
+        self.assertNotIn("control_feedback", row["analysis"])
+        self.assertEqual(history["accuracy"]["count"], 0)
+
     async def test_sunrise_runtime_retains_confirmed_shortfall_and_excludes_daylight_peak(self):
         start = datetime.now(UTC).timestamp() - 7200
         saving = CurveResult(
@@ -87,11 +150,15 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.model.runtime_average_samples, [])
         model = self.store.sunrise_runtime_model
         self.assertEqual(len(model.runtime_samples), 1)
+        # Daylight peaks must never enter the fallback. Related: curve_storage.py.
+        self.assertEqual([r["minutes"] for r in model.peak_samples], [20])
+        self.assertEqual(self.store.model.peak_samples, [])
         self.assertEqual(model.runtime_average_samples, [20])
         self.assertEqual(model.runtime_accepted_cycles, 1)
         await self.store.reset()
         await self.store.open()
         self.assertEqual(self.store.sunrise_runtime_model.runtime_samples, [])
+        self.assertEqual(self.store.sunrise_runtime_model.peak_samples, [])
         self.assertEqual(self.store.sunrise_runtime_model.runtime_average_samples, [])
 
     # The window contains ten admitted records, not ten attempts; related: curve_storage.py.
@@ -200,6 +267,13 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             "PEAK_CONFIRMED", "BALANCED", now, now+1800, now+2400, now+2700,
             {0: -.1, 1: -.1, 2: 0, 3: .1, 4: .1, 5: .1, 6: .2, 7: .1}, .3, None,
             start_temperature=22.7, off_temperature=22.8, peak_temperature=23.1,
+            # Pair only the frozen shadow estimate. Related: start_minimum.py, curve_storage.py.
+            start_trace={"cycle_id": "on-test", "trace_id": "trace-1", "confirmation_seconds": 1,
+                         "request": {"command": "requested", "enabled": True,
+                                     "feedback": {"corrected_minimum": 22.49},
+                                     "predicted_minimum": 22.4, "target": 23, "threshold": 22.5,
+                                     "temperature": 22.7, "minimum_estimate": {
+                                         "status": "hybrid", "predicted_minimum": 22.48}}},
             start_request={"predicted_minimum": 22.4, "threshold": 22.5, "cooling_source": "global",
                            "cooling_basis": "below_target", "response_delay_minutes": 20})
         self.assertTrue((await self.store.save(result))[0])
@@ -211,6 +285,23 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(summary["last"]["actual_minimum"], 22.5)
         self.assertEqual(summary["delay_mae_minutes"], 10)
         self.assertEqual(summary["by_source"]["below_target_global"]["count"], 1)
+        self.assertEqual(summary["minimum_shadow"],
+                         {"comparisons": 1, "baseline_mae": .1, "candidate_mae": .02})
+        # Reopen without double counting. Related: start_feedback.py, curve_storage.py.
+        self.assertEqual(summary["feedback_shadow"]["minimum"],
+                         {"comparisons": 1, "raw_mae": .02, "corrected_mae": .01})
+        self.assertNotIn("_on_deltas", summary["last"])
+        self.assertEqual(len(self.store.start_records[0][1]["_on_deltas"]), 6)
+        # Match JSON exports through SQLite after reopen. Related: curve_storage.py.
+        rows = await self.store.read_operation_history(now, now+3600)
+        outcomes = [r["data"] for r in rows if r["kind"] == "on_result"]
+        self.assertEqual(len(outcomes), 1)
+        self.assertEqual(outcomes[0]["cycle_id"], "on-test")
+        self.assertEqual(outcomes[0]["start_result"]["actual_minimum"], 22.5)
+        self.assertEqual(outcomes[0]["start_result"]["minimum_comparison"]["candidate_error"], .02)
+        self.assertEqual(outcomes[0]["start_result"]["start_feedback"]["status"], "eligible")
+        cycles = await self.store.read_cycles()
+        self.assertEqual(cycles["cycles"][0]["analysis"]["start_trace"]["trace_id"], "trace-1")
         with closing(sqlite3.connect(self.store.path)) as conn, conn:
             conn.execute("UPDATE cycles SET analysis_json=json_remove(analysis_json,'$.start_result')")
         await self.store.open()
@@ -222,6 +313,91 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.store.start_summary["delay_samples"], 1)
         await self.store.reset()
         self.assertEqual(self.store.start_records, [])
+
+    # Compare two candidates on the same accepted observations. Related: start_learning.py, runtime.py.
+    # Confirm threshold misses without counting a comparison. Related: curve_storage.py, start_learning.py.
+    async def test_threshold_start_evidence_is_not_a_prediction(self):
+        now = datetime.now(UTC).timestamp() - 7200
+        result = CurveResult(
+            "threshold", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "BALANCED", now, now+1800, now+2400, now+2700,
+            {0: -.1, 1: -.1, 2: 0, 3: .1, 4: .1, 5: .1, 6: .2, 7: .1}, .3, None,
+            start_temperature=22.5, off_temperature=22.6, peak_temperature=22.9,
+            start_trace={"cycle_id": "threshold", "trace_id": "prior", "confirmation_seconds": 1,
+                         "request": {"enabled": True, "command": "requested",
+                                     "threshold": 22.5, "target": 23, "temperature": 22.5,
+                                     "temperature_slope": -.4, "off_minutes": 120, "outdoor_temperature": 4,
+                                     "delay_estimate": {"source": "weather", "baseline_minutes": 19,
+                                                        "estimated_minutes": 12}},
+                         "last_forecast": {"predicted_minimum": 22.6}})
+        self.assertTrue((await self.store.save(result))[0])
+        row = (await self.store.read_cycles())["cycles"][0]
+        self.assertEqual(row["analysis"]["start_result"]["lower_shortfall"], .2)
+        self.assertEqual(row["analysis"]["start_result"]["start_feedback"]["shortfall"], .2)
+        self.assertEqual(row["analysis"]["start_result"]["delay_comparison"],
+                         {"baseline_error_minutes": -9, "candidate_error_minutes": -2})
+        await self.store.open()
+        self.assertEqual(self.store.start_records[0][1]["delay_context"],
+                         {"gap": .5, "group": "maintenance", "slope": -.4, "off_minutes": 120, "outdoor": 4})
+        self.assertEqual(self.store.start_summary["delay_shadow"],
+                         {"context_samples": 1, "comparisons": 1, "baseline_mae_minutes": 9,
+                          "candidate_mae_minutes": 2})
+        self.assertNotIn("minimum_error", row["analysis"]["start_result"])
+        self.assertEqual(self.store.start_summary["comparisons"], 0)
+
+    # Keep recovery, future data and missing measurements distinct. Related: start_learning.py.
+    def test_conditional_start_delay(self):
+        from custom_components.adaptive_floor_heating.start_learning import (
+            _stored_context, compare_delay, delay_context, delay_errors)
+        live = delay_context(23, 22.5, 22.5, 3, -.5, 120)
+        self.assertEqual(live["group"], "maintenance")
+        recovery = delay_context(23, 21, 22.5, 3, -.5, 120)
+        self.assertEqual(recovery["group"], "recovery")
+        self.assertIsNone(_stored_context({}, {}, 22.5, 3))
+        old = _stored_context({}, {"target_temperature": 23, "cold_tolerance": .5}, 22.5, 3)
+        self.assertIsNone(old["slope"])
+        self.assertIsNone(old["off_minutes"])
+        def sample(minutes, context=live, stamp=100):
+            return stamp, {"delay_minutes": minutes, "delay_context": context}
+        records = [sample(0), sample(30), sample(30), sample(0, recovery), sample(5, stamp=201)]
+        result = compare_delay(records, 200, live, 18)
+        self.assertEqual(result["source"], "weather")
+        self.assertEqual(result["baseline_minutes"], 18)
+        self.assertEqual(result["sample_count"], 3)
+        self.assertEqual(result["zero_samples"], 1)
+        self.assertEqual(result["estimated_minutes"], 20)
+        self.assertEqual(result["context"], live)
+        for key, value in (("slope", -2), ("off_minutes", 600), ("gap", .1), ("outdoor", 7)):
+            changed = [sample(0, dict(live, **{key: value})), sample(30), sample(30)]
+            self.assertGreater(compare_delay(changed, 200, live, 18)["estimated_minutes"], 20)
+        self.assertEqual(compare_delay(records, 200, dict(live, outdoor=None), 18)["source"], "gap")
+        for context, reason in ((None, "missing_context"), (recovery, "insufficient_matches"),
+                                (dict(live, outdoor=15), "insufficient_weather_matches")):
+            result = compare_delay(records, 200, context, 18)
+            self.assertEqual(result["estimated_minutes"], 18)
+            self.assertEqual(result["source"], "fallback")
+            self.assertEqual(result["reason"], reason)
+            self.assertIsNone(delay_errors({"delay_estimate": result}, 30))
+        self.assertEqual(compare_delay([sample(0)] * 3, 200, live, 18)["estimated_minutes"], 5)
+
+    # Verify bounded history, context isolation and last valid estimate. Related: start_learning.py.
+    def test_start_trace_threshold_fallback(self):
+        from custom_components.adaptive_floor_heating.start_learning import StartTrace
+        trace = StartTrace()
+        row = dict(at=100, preset="home", target=23, threshold=22.5, enabled=True,
+                   command="none", status="waiting", predicted_minimum=22.55)
+        self.assertTrue(trace.observe(dict(row)))
+        self.assertFalse(trace.observe(dict(row, at=110, predicted_minimum=22.53)))
+        for i in range(15):
+            trace.observe(dict(row, at=120+i, command="buffered", reason=str(i)))
+        trace.observe(dict(row, at=140, command="requested", predicted_minimum=None))
+        saved = trace.confirmed("cycle", "THRESHOLD_START", 142)
+        self.assertEqual(saved["last_forecast"]["predicted_minimum"], 22.55)
+        self.assertEqual(saved["confirmation_seconds"], 2)
+        self.assertEqual(len(saved["decisions"]), 12)
+        trace.observe(dict(row, target=24, threshold=23.5, at=145, predicted_minimum=None))
+        self.assertIsNone(trace.forecast)
+        self.assertIsNone(trace.confirmed("other", "THRESHOLD_START", 150))
 
     def test_start_timing_requires_confirmed_rebound(self):
         from custom_components.adaptive_floor_heating.start_learning import start_result
@@ -239,7 +415,10 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(below_prediction(bins, 1, 10, 5))
         result = below_prediction(bins, 0, 10, 5)
         self.assertEqual(result["outdoor_radius"], 1.5)
-        self.assertAlmostEqual(result["cooling_delta"], -.24)
+        # Two intervals, four exact matches and one 1.5 C away. Related: start_learning.py.
+        from math import exp
+        weight = exp(-.5 * (1.5 / 5) ** 2)
+        self.assertAlmostEqual(result["cooling_delta"], 2 * (-.4 - .2 * weight) / (4 + weight))
         bins[1] = [(-.2, None)] * 3
         self.assertEqual(below_prediction(bins, 0, 10, 5)["cooling_source"], "global")
         self.assertEqual(below_prediction(bins, 0, 10, None)["outdoor_correction"], 0)
@@ -333,6 +512,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.model.accepted[kind], 1)
         row, = (await self.store.read_cycles(curve_type="SOLAR_GAIN"))["cycles"]
         self.assertEqual(len(row["analysis"]["solar_samples"]), 14)
+        self.assertEqual(self.store.solar_history[0]["solar_observation"], row["analysis"]["solar_observation"])
         self.assertEqual(len(row["buckets"]), 12)
 
     # Exercise all persisted learning paths, including rebuilding samples on reopen; related: runtime.py.
@@ -464,7 +644,9 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000), 0)
             await self.store.save(replace(second, cycle_id="held-second-undershoot", target_peak_temperature=23.5))
             self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000, started_at=8500), 0)
-            self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, 4.9, 10000), 0)
+            # Cross a legacy 5 C boundary, but never exceed the radius. Related: outdoor_learning.py.
+            self.assertAlmostEqual(self.store.model.shortfall_minimum(22.7, 23.5, 4.9, 10000), 44.9)
+            self.assertEqual(self.store.model.shortfall_minimum(22.7, 23.5, .2, 10000), 0)
             self.assertAlmostEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000), 44.9)
             await self.store.open()
             self.assertAlmostEqual(self.store.model.shortfall_minimum(22.7, 23.5, 5.3, 10000), 44.9)
@@ -878,6 +1060,11 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(policy["observed_first_drop_c"], .2)
         self.assertEqual(accepted["analysis"]["learning"]["after"]["current"][0]["samples"], 1)
         self.assertEqual(accepted["analysis"]["learning"]["before"]["current"], [])
+        # Distinguish missing history from a measured zero. Related: curve_storage.py.
+        saved = accepted["analysis"]["learning"]
+        self.assertIsNone(saved["before"]["diagnostics"]["current_average_confidence"])
+        self.assertEqual(saved["after"]["diagnostics"]["current_average_confidence"], 0)
+        self.assertIsNone(saved["after"]["diagnostics"]["long_term_average_confidence"])
         saved_promotion = learning["after"]["promotion"]
         self.assertEqual(saved_promotion["first_blocker"]["reasons"], ["INSUFFICIENT_SAMPLES"])
         await self.store.cleanup(now=datetime.fromtimestamp(failed.ended_at, UTC) + timedelta(days=15))

@@ -21,7 +21,9 @@ from .curve_learning import (
 )
 from .curve_memory import CurveMemory
 from . import curve_history_query
-from .start_learning import cooling_bins, load_starts, start_result, start_summary
+from .start_feedback import feedback_result
+from .start_learning import cooling_bins, delay_errors, finite, load_starts, start_result, start_summary
+from .start_minimum import minimum_errors
 from . import operation_history_storage
 from .peak_prediction import control_hold, heating_outdoor_bucket, long_term_control_supported
 from .peak_prediction import sample as peak_sample
@@ -116,6 +118,8 @@ class CurveStore:
         self.start_summary = start_summary([])
         self.peak_bins = {}
         self.below_bins = {}
+        self.solar_history = []
+        self.morning_holds = []
 
     # Summarize committed heating history; related: sensor.py and runtime.py.
     def _read_heating_metrics(self, conn: sqlite3.Connection | None = None) -> dict:
@@ -447,13 +451,20 @@ class CurveStore:
         rows = conn.execute("""SELECT heating_duration_minutes, peak_temperature-start_temperature,
                    heating_lag_minutes, outdoor_mean, CAST(strftime('%s',ended_at) AS REAL), outcome_weight,
                    CASE WHEN target_peak_temperature IS NOT NULL AND peak_temperature IS NOT NULL
-                        THEN max(0.1, 1.0-abs(target_peak_temperature-peak_temperature)) END
+                        THEN max(0.1, 1.0-abs(target_peak_temperature-peak_temperature)) END,
+                   start_temperature, off_temperature, peak_temperature, outdoor_end
             FROM cycles WHERE accepted=1 AND preset!='away' AND control_learning_hold IS NULL
             AND heating_duration_minutes>0 AND """
             + _SUNRISE_RUNTIME_FILTER + " ORDER BY ended_at,rowid").fetchall()
         state = self._runtime_average_state(conn, sunrise=True)
         model = CurveStandards(self.max_peak_wait_minutes)
-        model.load_runtime_samples(rows)
+        # Keep qualified sunrise peaks separate for short-duration fallback only.
+        # Related: peak_prediction.py, predictive_off_control.py, curve_learning.py.
+        model.load_runtime_samples([row[:7] for row in rows])
+        for row in rows[-200:]:
+            item = peak_sample(row[7], row[8], row[9], row[0], row[10], row[4], row[5])
+            if item is not None:
+                model.peak_samples.append(item)
         model.runtime_average_samples = state["samples"]
         model.runtime_accepted_cycles = state["accepted_cycles"]
         return model
@@ -582,6 +593,36 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         with closing(self._connect()) as conn, conn:
             return load_starts(conn, backfill=backfill)
 
+    # Keep DB reads out of live start decisions. Related: departure_cooling.py, solar_observation.py.
+    def _read_solar_history(self):
+        with closing(self._connect()) as conn:
+            rows = conn.execute("""SELECT analysis_json FROM cycles
+                WHERE curve_type='SOLAR_GAIN' AND accepted=1 AND preset='home'
+                AND json_valid(analysis_json) ORDER BY ended_at DESC LIMIT 30""")
+            return [json.loads(row[0]) for row in rows]
+
+    # Pair confirmed heating with its own measured cooling. Related: departure_cooling.py.
+    def _read_morning_holds(self):
+        with closing(self._connect()) as conn:
+            rows = conn.execute("""SELECT h.payload,w.start_temperature,w.off_temperature,
+                    w.peak_temperature,w.peak_delay_minutes,w.outdoor_mean,c.id
+                FROM heating_holds h JOIN cycles c ON c.id=h.cycle_id AND c.curve_type='COOLING'
+                JOIN cycles w ON w.id=c.id AND w.curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING','SUNRISE_HEATING')
+                WHERE c.accepted=1 AND c.preset='home' AND c.end_reason='TARGET_REACHED'
+                AND w.accepted=1 AND w.control_learning_hold IS NULL AND w.preset='home'
+                AND json_valid(h.payload) AND (w.curve_type!='SUNRISE_HEATING' OR w.residual_rise IS NOT NULL)
+                ORDER BY h.sequence DESC LIMIT 60""")
+            holds = []
+            for payload, start, off, peak, lag, outdoor, cycle_id in rows:
+                hold = json.loads(payload)
+                if not isinstance(hold, dict) or not hold.get("cooling_eligible", True):
+                    continue
+                cooling = conn.execute("""SELECT bucket_index,delta_c FROM cycle_buckets
+                    WHERE cycle_id=? AND curve_type='COOLING' ORDER BY bucket_index""", (cycle_id,))
+                holds.append(dict(hold, start=start, off=off, peak=peak, lag=lag,
+                                  outdoor=outdoor, cooling=dict(cooling)))
+            return holds
+
     def _read_below_bins(self):
         with closing(self._connect()) as conn:
             rows = conn.execute("""SELECT payload FROM heating_holds WHERE json_valid(payload)
@@ -599,6 +640,8 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         self.heating_metrics = await asyncio.to_thread(self._read_heating_metrics)
         await self._refresh_starts(backfill=True)
         self.below_bins = await asyncio.to_thread(self._read_below_bins)
+        self.solar_history = await asyncio.to_thread(self._read_solar_history)
+        self.morning_holds = await asyncio.to_thread(self._read_morning_holds)
         self.peak_bins = {}
         self.model = CurveStandards(self.max_peak_wait_minutes)
         self.model.load(rows)
@@ -799,6 +842,11 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             # Persist with the owning curve transaction; related: curve_learning.py, curve_api.py.
             if result.heating_hold is not None:
                 hold = dict(result.heating_hold)
+                # Keep the original heating exclusions when restoring cooling bins.
+                # Related: start_learning.py, curve_tracker.py.
+                if result.sunrise_saving:
+                    hold["cooling_eligible"] = (result.invalid_reason is None and
+                        all(check["passed"] for check in result.heating_learning_checks))
                 for field in ("started_at", "off_at", "ended_at", "peak_at"):
                     if hold[field] is not None:
                         hold[field] = _stamp(hold[field])
@@ -823,6 +871,14 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 outcome, outcome_weight, _safe_evidence(result.outdoor_mean), _safe_evidence(result.outdoor_end),
                 result.cycle_id, result.curve_type,
             ))
+            # Publish measured minima atomically with the matching heating analysis.
+            # Related: start_learning.py, operation_history_storage.py, frontend/panel.js.
+            if "start_trace" in evidence:
+                on_result = {"cycle_id": result.cycle_id, "trace_id": evidence["start_trace"].get("trace_id"),
+                             "confirmed_at": result.started_at, "accepted": accepted,
+                             "quality_reason": reason, "start_result": evidence.get("start_result")}
+                conn.execute("INSERT OR IGNORE INTO operation_history VALUES (?,?,?)",
+                             ("on_result", result.ended_at, json.dumps(_safe_evidence(on_result), allow_nan=False)))
             # Accumulate absolute error once in the same cycle transaction; related: panel.js, curve_api.py.
             comparison = evidence.get("prediction_comparison") or {}
             predicted = comparison.get("predictions", {}).get("curve")
@@ -992,6 +1048,20 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                                      result.start_request, result.started_at)
                 if start:
                     evidence["start_result"] = start
+                # Preserve the decision independently of training. Related: start_learning.py, runtime.py.
+                if result.start_trace and result.start_trace.get("cycle_id") == result.cycle_id:
+                    evidence["start_trace"] = result.start_trace
+                    # Measure threshold misses without inventing a predictive request. Related: start_learning.py.
+                    request = result.start_trace.get("request")
+                    # Evaluate frozen candidates only after the measured rebound. Related: start_learning.py.
+                    if errors := delay_errors(request, start.get("delay_minutes")):
+                        start["delay_comparison"] = errors
+                    # Score a confirmed start only, independent of feedback. Related: start_minimum.py.
+                    if errors := minimum_errors(request, start.get("actual_minimum")):
+                        start["minimum_comparison"] = errors
+                    if (isinstance(request, dict) and finite(request.get("threshold"))
+                            and finite(start.get("actual_minimum"))):
+                        start["lower_shortfall"] = max(0, round(request["threshold"] - start["actual_minimum"], 4))
             # Solar-rise windows end before a physical Peak; do not label them as Peak-confirmed.
             # Related: curve_learning.py SolarGainObservation and frontend/panel.js.
             if result.curve_type == "SOLAR_GAIN":
@@ -1019,9 +1089,19 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             if (result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING") and isinstance(comparison, dict)
                     and result.off_at is not None and isinstance(comparison.get("off_at"), (int, float))
                     and abs(comparison["off_at"] - result.off_at) <= 30):
-                evidence["prediction_comparison"] = deepcopy(comparison)
-                if accepted and not result.sunrise_saving and comparison.get("off_model") in ("hybrid", "runtime"):
+                # Keep unmatched OFF forecasts out of comparison and feedback queries.
+                # Related: runtime.py, curve_history_query.py, frontend/panel.js.
+                if "off_snapshot" in comparison:
+                    evidence["off_snapshot"] = deepcopy(comparison["off_snapshot"])
+                else:
+                    evidence["prediction_comparison"] = deepcopy(comparison)
+                if (accepted and "off_snapshot" not in comparison and not result.sunrise_saving
+                        and comparison.get("off_model") in ("hybrid", "runtime")):
                     evidence["control_feedback"] = 1
+            # Score the original ON snapshot only after matching OFF and saving evidence.
+            # Related: start_feedback.py, start_learning.py, operation_history_storage.py.
+            if "start_trace" in evidence and "start_result" in evidence:
+                evidence["start_result"]["start_feedback"] = feedback_result(result, evidence, accepted)
             outdoor_cooling = [
                 (group, index, *candidate.outdoor_cooling[group, index])
                 for index, group in result.cooling_outdoor_groups.items()
@@ -1035,6 +1115,10 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             if inserted:
                 if peak_bins is not None:
                     self.peak_bins = peak_bins
+                if accepted and result.curve_type == "SOLAR_GAIN":
+                    self.solar_history = await asyncio.to_thread(self._read_solar_history)
+                if accepted and result.curve_type == "COOLING":
+                    self.morning_holds = await asyncio.to_thread(self._read_morning_holds)
                 if accepted and result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING"):
                     self.common_on_curve = await asyncio.to_thread(self._common_on_snapshot_sync)
                     await self._refresh_starts()
@@ -1103,6 +1187,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         async with self.lock:
             await asyncio.to_thread(self._save_below_target_cooling_sync, cycle_id, observation)
             self.below_bins = await asyncio.to_thread(self._read_below_bins)
+            self.morning_holds = await asyncio.to_thread(self._read_morning_holds)
 
     # Preserve the storage API while querying a read-only snapshot; related: curve_history_query.py.
     def _read_cycles_sync(self, limit: int, curve_type: str | None, accepted: bool | None,
@@ -1193,6 +1278,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         async with self.lock:
             persisted, profiles, self.control_feedback = await asyncio.to_thread(self._cleanup_sync, cutoff, cycle_cutoff)
             self.model.expire_cycle_samples(datetime.fromisoformat(persisted).timestamp())
+            self.morning_holds = await asyncio.to_thread(self._read_morning_holds)
             self.sunrise_runtime_model.expire_cycle_samples(datetime.fromisoformat(persisted).timestamp())
             self._load_profiles(profiles)
             self.heating_metrics = await asyncio.to_thread(self._read_heating_metrics)
@@ -1277,6 +1363,8 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             self.start_summary = start_summary([])
             self.below_bins = {}
             self.peak_bins = {}
+            self.solar_history = []
+            self.morning_holds = []
 
     async def remove(self) -> None:
         """Delete this entry's private database only after config entry removal."""

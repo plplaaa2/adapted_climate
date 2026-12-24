@@ -21,6 +21,8 @@ from homeassistant.helpers import entity_registry, selector
 from .const import (
     CONF_AWAY_TEMPERATURE,
     CONF_COLD_TOLERANCE,
+    CONF_PEAK_OBSERVATION_HOURS,
+    MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS,
     CONF_DEVICE_NAME,
     CONF_CLIMATE_HIGH,
     CONF_CLIMATE_COMMAND_WAIT,
@@ -37,6 +39,7 @@ from .const import (
     CONF_MIN_ON,
     CONF_OUTDOOR_TEMPERATURE_SENSOR,
     CONF_SUNRISE_WEATHER_ENTITY,
+    CONF_WORKDAY, CONF_TOMORROW,
     CONF_SENSOR_TIMEOUT,
     CONF_HEATER_UNAVAILABLE_GRACE, MAX_HEATER_UNAVAILABLE_GRACE,
     CONF_INITIAL_MAX_ON_MINUTES, MIN_INITIAL_MAX_ON_MINUTES, MAX_INITIAL_MAX_ON_MINUTES,
@@ -642,6 +645,8 @@ _PRESET_FIELDS = (
 _OPTIONAL_SENSOR_FIELDS = {
     CONF_OUTDOOR_TEMPERATURE_SENSOR: {"domain": "sensor", "device_class": "temperature"},
     CONF_SUNRISE_WEATHER_ENTITY: {"domain": "weather"},
+    CONF_WORKDAY: {"domain": "binary_sensor"},
+    CONF_TOMORROW: {"domain": "binary_sensor"},
 }
 
 
@@ -649,7 +654,12 @@ _OPTIONAL_SENSOR_FIELDS = {
 # Related: curve_api.py, controller.py, frontend/panel.js.
 def panel_options(hass, entry, changes=None, previous=None):
     heater = entry.data.get(CONF_HEATER, "")
-    numbers = [*_HEATING_SETTING_FIELDS, *_OPERATING_TIME_FIELDS, *_PRESET_FIELDS]
+    # Active bands only. Related: controller.py, frontend/panel.js.
+    numbers = [*_HEATING_SETTING_FIELDS, *_OPERATING_TIME_FIELDS,
+               ("sunrise_delay_minutes", 0, 180, 1, "min"),
+               ("sunset_advance_minutes", 0, 180, 1, "min"),
+               (CONF_PEAK_OBSERVATION_HOURS, MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS, 1, "h"),
+               *_PRESET_FIELDS]
     sensors = {CONF_TEMPERATURE_SENSOR: {"domain": "sensor", "device_class": "temperature"},
                **_OPTIONAL_SENSOR_FIELDS}
     options = {**vars(Settings()), CONF_TEMPERATURE_SENSOR: entry.data.get(CONF_TEMPERATURE_SENSOR),
@@ -692,7 +702,7 @@ def panel_options(hass, entry, changes=None, previous=None):
         errors.update(_validate_climate(hass, heater, candidate))
     if errors:
         return {"error": next(iter(errors))}
-    for key in ("supply_temperature_sensor", "return_temperature_sensor"):
+    for key in ("supply_temperature_sensor", "return_temperature_sensor", "hold_cold_tolerance", "hold_hot_tolerance"):
         candidate.pop(key, None)
     hass.config_entries.async_update_entry(entry, options={**candidate, **vars(settings)})
     return panel_options(hass, entry)
@@ -775,6 +785,15 @@ def _validate_optional_sensors(hass, data):
         not isinstance(weather, str) or not weather.startswith("weather.") or hass.states.get(weather) is None
     ):
         errors[CONF_SUNRISE_WEATHER_ENTITY] = "invalid_entity"
+    # Never reuse today's flag for a different local date. Related: runtime.py.
+    for key in (CONF_WORKDAY, CONF_TOMORROW):
+        entity = data.get(key)
+        if entity and (not isinstance(entity, str) or not entity.startswith("binary_sensor.")
+                       or hass.states.get(entity) is None):
+            errors[key] = "invalid_entity"
+    if data.get(CONF_TOMORROW) and (not data.get(CONF_WORKDAY)
+                                   or data[CONF_TOMORROW] == data[CONF_WORKDAY]):
+        errors[CONF_TOMORROW] = "invalid_entity"
     return errors
 
 

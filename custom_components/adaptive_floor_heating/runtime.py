@@ -15,6 +15,7 @@ from .actuator import SwitchActuator
 from .const import (
     CONF_CLIMATE_HIGH, CONF_CLIMATE_LOW, CONF_HEATER, CONF_MODE, CONF_OUTDOOR_TEMPERATURE_SENSOR,
     CONF_SUNRISE_WEATHER_ENTITY, CONF_TEMPERATURE_SENSOR, CONF_ZONES,
+    CONF_WORKDAY, CONF_TOMORROW,
     MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS,
     MODE_MULTI_ZONE_INTEGRATED, DEFAULT_PREDICTION_MODE, DOMAIN,
     HEATER_RECOVERY_OVERRIDE_GRACE, HEATER_UNAVAILABLE_DELAY, PREDICTION_MODES, OFF_MODELS,
@@ -30,7 +31,10 @@ from .curve_storage import CYCLE_RETENTION_DAYS, FORECAST_HISTORY_BACKFILL, HEAT
 from .history import ThermalObservation
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
-from .start_learning import below_prediction, start_delay
+from .start_feedback import shadow_feedback
+from .start_learning import StartTrace, below_prediction, compare_delay, delay_context, start_delay
+from .start_minimum import minimum_forecast
+from .departure_cooling import DepartureObserver, morning_runtime, regular_coverage, safe_until, solar_deadline
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
 from .thermal_model import ThermalLearningModel
@@ -53,6 +57,15 @@ class PredictiveStop:
 
 class HeatingRuntime(PredictiveOffControl):
     """Run one standalone thermostat on HA's event loop with one actuator owner."""
+
+    # Keep preset and effective tolerances in one place. Related: controller.py, switch.py.
+    @property
+    def preset(self):
+        return self.controller.preset
+
+    @preset.setter
+    def preset(self, value):
+        self.controller.preset = value
 
     def __init__(self, hass, entry, settings: Settings) -> None:
         self.hass, self.entry = hass, entry
@@ -88,6 +101,13 @@ class HeatingRuntime(PredictiveOffControl):
         options = entry.options
         self.outdoor_sensor = options.get(CONF_OUTDOOR_TEMPERATURE_SENSOR)
         self.sunrise_weather_entity = options.get(CONF_SUNRISE_WEATHER_ENTITY)
+        self.workday_sensor = options.get(CONF_WORKDAY)
+        self.tomorrow_workday_sensor = options.get(CONF_TOMORROW)
+        self.morning_plan = {}
+        # Track observed deferral separately from the control plan. Related: storage.py, curve_storage.py.
+        self._saving_wait = None
+        self._saving_start = None
+        self._saving_review_reason = None
         self._solar_observation: SolarGainObservation | None = None
         self._solar_sunrise: float | None = None
         self._solar_finished: float | None = None
@@ -110,16 +130,22 @@ class HeatingRuntime(PredictiveOffControl):
         self.learning_store = ThermalLearningStore(hass, entry.entry_id)
         self.thermal_model = ThermalLearningModel()
         self.preset = "home"
+        self.prediction_on = False
         self.prediction_mode = DEFAULT_PREDICTION_MODE
+        self.controller.prediction_on = self.prediction_on
+        self.controller.prediction_mode = self.prediction_mode
         self.sunrise_enabled = False
-        self.sunrise_start = self.sunrise_end = ClockTime()
-        self._sunrise_active = False
+        self.departure_time = ClockTime()
+        self.departure = DepartureObserver()
+        self.automatic_saving = False
         self._sunrise_daylight = False
         self._sunrise_diagnostic = None
         self._predictive_stop: PredictiveStop | None = None
         self._sunrise_coast = False
         self.start_prediction = {"status": "insufficient_data", "predicted_minimum": None}
         self._start_request = None
+        # Diagnostic history never enters the predictive request. Related: start_learning.py.
+        self._start_trace = StartTrace()
         self.heating_prediction_info = {"model": None}
         # Curve observation is separate from the existing thermal model and actuator.
         # Related: curve_learning.py, curve_storage.py, select.py.
@@ -307,10 +333,14 @@ class HeatingRuntime(PredictiveOffControl):
             _LOGGER.warning("Thermal model could not be restored (%s); restarting learning", type(err).__name__)
         self.controller.target, self.controller.mode = data["target"], data["mode"]
         self.preset = data["preset"]
+        self.prediction_on = data["prediction_on"]
         self.prediction_mode = data["prediction_mode"]
+        self.controller.prediction_on = self.prediction_on
+        self.controller.prediction_mode = self.prediction_mode
         self.sunrise_enabled = data["sunrise_enabled"]
-        self.sunrise_start = ClockTime.fromisoformat(data["sunrise_start"])
-        self.sunrise_end = ClockTime.fromisoformat(data["sunrise_end"])
+        self.departure_time = ClockTime.fromisoformat(data.get("departure_time", "00:00:00"))
+        self.departure = DepartureObserver(data.get("departure_history"))
+        self.automatic_saving = data.get("automatic_saving") is True
         self._predictive_stop = None
         self._sunrise_coast = False
         self.curve_tracker = CurveTracker(
@@ -391,15 +421,21 @@ class HeatingRuntime(PredictiveOffControl):
         self._next_learning_sample = now + BUCKET_SECONDS
         self._read_current_temperature(now, learn=False)
 
+        # Re-evaluate a held start when the schedule or weather changes. Related: config_flow.py.
+        schedule_entities = {"sun.sun"}
+        if self.workday_sensor:
+            schedule_entities.update(x for x in (self.workday_sensor, self.tomorrow_workday_sensor,
+                                                   self.sunrise_weather_entity) if x)
+
         @callback
         def event_filter(data):
-            if data.get("entity_id") == "sun.sun":
+            if data.get("entity_id") in schedule_entities:
                 return getattr(data.get("new_state"), "state", None) != getattr(data.get("old_state"), "state", None)
             return data.get("entity_id") in self.heaters
 
         @callback
         def event_received(event):
-            if event.data.get("entity_id") == "sun.sun":
+            if event.data.get("entity_id") in schedule_entities:
                 self.evaluate()
             else:
                 self._state_event(event.data)
@@ -941,6 +977,15 @@ class HeatingRuntime(PredictiveOffControl):
                                     "forecast_available": forecast is not None,
                                 }
                             self.last_off_prediction["off_control"] = dict(control)
+                            # Carry the command snapshot across delayed confirmations. Related: storage.py, panel.js.
+                            saving = (live_forecast.get("automatic_saving") if predictive_stop
+                                      else self._saving_evidence(False))
+                            if saving is not None:
+                                saving = dict(saving)
+                                deadline = live_forecast.get("saving_planned_off_at") if predictive_stop else None
+                                if saving["saving_off"] and deadline is not None:
+                                    saving["advance_minutes"] = max(0, deadline - wall_now) / 60
+                                self.last_off_prediction["off_control"]["automatic_saving"] = saving
                             if "residual_preview" in live_forecast:
                                 self.last_off_prediction["residual_preview"] = dict(live_forecast["residual_preview"])
                         if sunrise_stop is not None:
@@ -998,6 +1043,9 @@ class HeatingRuntime(PredictiveOffControl):
                         ) else "UNKNOWN"
                     )
                     if aggregate is True:
+                        # Bind the pending delay only to this confirmed ON. Related: curve_learning.py.
+                        self._saving_start = self._saving_wait if start_reason != "UNKNOWN" else None
+                        self._saving_wait = None
                         self.actuator.predictive_start_requested = False
                     off_reason = (
                         "EXTERNAL_STOP" if external else
@@ -1043,6 +1091,12 @@ class HeatingRuntime(PredictiveOffControl):
                     if aggregate is True:
                         if tracked is not None and start_reason == "PREDICTIVE_START" and tracked.started_at == wall_now:
                             tracked.start_request = self._start_request
+                        # Bind only an acknowledged local start. Related: curve_tracker.py, curve_storage.py.
+                        if tracked is not None and tracked.started_at == wall_now and start_reason != "UNKNOWN":
+                            tracked.start_trace = self._start_trace.confirmed(tracked.id, start_reason, wall_now)
+                            if tracked.start_trace:
+                                self._queue_operation("on_prediction", wall_now, tracked.start_trace)
+                        self._start_trace = StartTrace()
                         self._start_request = None
                     self._sunrise_diagnostic = (
                         (tracked.id, tracked.curve_type, tracked.sunrise_peak_excess)
@@ -1124,9 +1178,161 @@ class HeatingRuntime(PredictiveOffControl):
         self.observation.invalidate_cycle(None)
         return False
 
+    # Keep observation independent of actuator decisions. Related: departure_cooling.py, time.py.
+    def set_departure_time(self, value):
+        self.departure_time = value.replace(microsecond=0, tzinfo=None)
+        self.departure.cancel()
+        if self.workday_sensor and self.started:
+            self.evaluate()
+            return
+        self.store.schedule(self.snapshot())
+        self._notify()
+
+    # Select the morning policy independently of daylight. Related: departure_cooling.py.
+    # Related: departure_cooling.py, predictive_off_control.py, frontend/panel.js.
+    def _morning_supported(self, now, wall_now):
+        room = self.controller.temperature
+        outdoor = self._optional_temperature(self.outdoor_sensor, now)
+        if (room is None or self.controller.faults or self.controller.sensor_fault
+                or self._sensor_misses.get(self.sensor) or self._learning_outage_deadline is not None
+                or self.actuator.observed is None or self._recovery_overrides
+                or (self.outdoor_sensor and (outdoor is None or self._sensor_misses.get(self.outdoor_sensor)))):
+            return False
+        remaining = (self.morning_plan["deadline"] - wall_now) / 60
+        cycle = self.curve_tracker.cycle
+        if self.actuator.observed:
+            if (not cycle or cycle.off_at is not None or cycle.baseline is None or cycle.invalid_reason
+                    or cycle.preset != "home" or cycle.hold_exclusion):
+                return False
+            start = cycle.baseline
+            elapsed = (now - self.actuator.changed_at) / 60
+        else:
+            start, elapsed = room, 0
+            below = self.curve_tracker._below_target_cooling
+            threshold = self.controller.target - self.controller.start_tolerance()
+            if (below and cycle is None and threshold < room < self.controller.target
+                    and abs(below.lower_temperature - threshold) < 1e-5):
+                delay, _ = start_delay(self.curve_store, wall_now)
+                # A supported forecast may call for ON as well as deferral. Related: start_learning.py.
+                if (delay and 0 < remaining < delay and below.samples
+                        and 0 <= wall_now - below.started_at - below.samples[-1]["seconds"] <= 330
+                        and below_prediction(getattr(self.curve_store, "below_bins", {}),
+                                             (wall_now - below.started_at) / 60, remaining, outdoor)):
+                    return True
+        # Reserve a live review, never a blind OFF. Related: predictive_off_control.py, panel.js.
+        holds = getattr(self.curve_store, "morning_holds", ())
+        if not holds:
+            return False
+        model = self.curve_store.model
+        target = self.controller.stop_target("auto")
+        limits = model.runtime_shutdown_limits(outdoor, start, target)
+        if limits["minimum"] is not None:
+            minimum = max(limits["minimum"], self.controller.settings.minimum_on_time / 60)
+            if self.actuator.observed:
+                failure = model.shortfall_minimum(start, target, self.curve_tracker.heating_weather(wall_now),
+                                                  wall_now, started_at=cycle.started_at)
+                minimum = max(minimum, failure or 0)
+            # Size each candidate against the active comfort band. Related: departure_cooling.py.
+            floor = self.controller.target - self.controller.start_tolerance()
+            review = morning_runtime(holds, model, start, target, outdoor, remaining, elapsed, floor, minimum,
+                                     setpoint=self.controller.target)
+            if review:
+                if self.actuator.observed:
+                    self.morning_plan.update(review=review, floor=floor, minimum=review["minimum"],
+                                             decision_target=review["required_peak"])
+                return True
+        return regular_coverage(holds, model, start, target, outdoor, remaining, elapsed)
+
+    # Resolve the local date before choosing a workday clock or a learned sunny rise.
+    # Related: departure_cooling.py, solar_observation.py, climate.py.
+    def _morning_plan(self, wall_now):
+        if not self.automatic_saving:
+            return {"status": "disabled"}
+        if not self.workday_sensor or self.departure_time == ClockTime():
+            return {}
+        zone = getattr(getattr(self.hass, "config", None), "time_zone", None)
+        zone = ZoneInfo(zone) if zone else UTC
+        local = datetime.fromtimestamp(wall_now, zone)
+        # Never borrow tomorrow's schedule before local midnight. Related: time.py, switch.py.
+        day = local.date()
+        sensor = self.workday_sensor
+        state = getattr(self.hass.states.get(sensor), "state", None)
+        if state not in ("on", "off"):
+            return {"status": "unknown_day"}
+        if state == "on":
+            deadline = datetime.combine(day, self.departure_time, zone).timestamp()
+            kind = "workday"
+        else:
+            kind = "holiday"
+            sunrise = self._solar_sunrise
+            weather = self.hass.states.get(self.sunrise_weather_entity) if self.sunrise_weather_entity else None
+            if (not sunrise or datetime.fromtimestamp(sunrise, zone).date() != day
+                    or self._sensor_misses.get(self.outdoor_sensor, 0)
+                    or getattr(weather, "state", None) != "sunny"
+                    or self._solar_finished == sunrise
+                    or getattr(self._solar_observation, "rise_started_at", None) is not None):
+                return {"kind": kind, "status": "solar_unavailable"}
+            deadline = solar_deadline(getattr(self.curve_store, "solar_history", ()), sunrise,
+                                      self._optional_temperature(self.outdoor_sensor, self.hass.loop.time()))
+            if deadline is None or datetime.fromtimestamp(deadline, zone).date() != day:
+                return {"kind": kind, "status": "solar_unavailable"}
+        if deadline > wall_now:
+            return {"kind": kind, "status": "ready", "deadline": deadline,
+                    "local_time": datetime.fromtimestamp(deadline, zone).strftime("%H:%M")}
+        return {"status": "ended"}
+
+    # Diagnostic only: measure a continuous deferred request, excluding actuator latency.
+    # Related: predictive_off_control.py, storage.py, curve_storage.py, frontend/panel.js.
+    def _track_saving_wait(self, wall_now, heating):
+        if self.actuator.observed is not False:
+            return
+        plan = self.morning_plan
+        if plan.get("status") == "deferred" and not heating:
+            if not self._saving_wait or self._saving_wait["deadline"] != plan["deadline"]:
+                self._saving_wait = {"since": wall_now, "deadline": plan["deadline"], "kind": plan.get("kind")}
+        elif not heating:
+            self._saving_wait = None
+        elif self._saving_wait:
+            wait = self._saving_wait
+            wait.setdefault("minutes", max(0, min(wall_now, wait["deadline"]) - wait["since"]) / 60)
+
+    def _saving_evidence(self, predictive):
+        plan = self.morning_plan
+        configured = bool(self.workday_sensor and self.departure_time != ClockTime())
+        enabled = getattr(self, "automatic_saving", configured)
+        status = plan.get("status") or ("not_configured" if not configured else "unavailable")
+        stop = predictive and status == "saving_off"
+        start = self._saving_start or {}
+        delayed = "minutes" in start
+        reason = status
+        if status == "ready":
+            reason = self._saving_review_reason or ("normal_stop" if predictive else "base_control")
+        if not enabled and status != "not_configured":
+            reason = "disabled"
+        if delayed or stop:
+            reason = "saving_off" if stop else "deferred_start"
+        return {
+            "enabled": enabled, "applied": delayed or stop, "reason": reason,
+            "status": status, "kind": plan.get("kind"), "deadline": plan.get("deadline"),
+            "start_deferred": delayed, "start_delay_minutes": start.get("minutes"),
+            "start_kind": start.get("kind"), "start_deadline": start.get("deadline"),
+            "normal_target": self.controller.stop_target("auto"),
+            "saving_target": plan.get("decision_target") if stop else None,
+            "saving_off": stop, "advance_minutes": None,
+        }
+
+    def _departure_allowed(self):
+        return (self.departure_time != ClockTime() and self.controller.mode == "auto"
+                and self.preset == "home" and self.actuator.observed is False
+                and not self.actuator.busy and not self._learning_reset_pending
+                and not self._curve_storage_failed
+                and getattr(self._solar_observation, "rise_started_at", None) is None
+                and not self.controller.faults and not self.controller.sensor_fault)
+
     def _report_learning_temperature(self, temperature: float | None, now: float,
                                      wall_now: float, outdoor: float | None) -> None:
         curve_cycle = self.curve_tracker.cycle
+        before = self.curve_tracker._below_target_cooling
         # Capture outdoor temperature at the same actual report; related: curve_learning.py.
         self.curve_tracker.report_temperature(
             temperature, wall_now, outdoor_temperature=outdoor
@@ -1136,6 +1342,33 @@ class HeatingRuntime(PredictiveOffControl):
             self.observation.invalidate_cycle(self.curve_tracker.heater)
         self._queue_curve_results()
         self._update_sunrise_diagnostic(temperature, wall_now)
+        # Include the real report ending a hold, but never open a plan on that edge.
+        # Related: curve_tracker.py, departure_cooling.py.
+        # Never score a rebound as a valid deadline sample. Related: curve_tracker.py.
+        if (before is not None and temperature is not None
+                and (before.sunrise_saving or self.sunrise_saving_active)
+                and temperature > before.minimum_temperature + 1e-6):
+            self.departure.cancel()
+        elif self._departure_allowed():
+            try:
+                zone = getattr(getattr(self.hass, "config", None), "time_zone", None)
+                # Track the same deadline as the plan, including the last sample after expiry.
+                # Related: departure_cooling.py, climate.py.
+                plan = self._morning_plan(wall_now)
+                pending = self.departure.pending
+                due = pending and 0 <= wall_now - pending["deadline"] <= 150
+                if self.workday_sensor and not due and (
+                        not plan.get("deadline") or (pending and pending["deadline"] != plan["deadline"])):
+                    self.departure.cancel()
+                else:
+                    self.departure.report(
+                        wall_now, temperature, before if pending else self.curve_tracker._below_target_cooling,
+                        getattr(self.curve_store, "below_bins", {}), self.departure_time,
+                        ZoneInfo(zone) if zone else UTC, self.controller.target, planned_at=plan.get("deadline"),
+                    )
+            except Exception:
+                self.departure.cancel()
+                _LOGGER.exception("Cooling observation failed")
         if temperature is None:
             self._off_predictions = {}
             self._off_peak_deadlines = {}
@@ -1242,8 +1475,7 @@ class HeatingRuntime(PredictiveOffControl):
 
             today = get_astral_event_date(self.hass, "sunrise", datetime.fromtimestamp(off_at, UTC))
             cycle = self.curve_tracker.cycle
-            if today is not None and (self._sunrise_active or
-                    (cycle is not None and cycle.started_at <= today.timestamp())):
+            if today is not None and cycle is not None and cycle.started_at <= today.timestamp():
                 sunrise = today
         return {"predicted_peak": peak, "sunrise_at": sunrise.timestamp(), "threshold": 0.5,
                 "ends_observation": True, "mean_absolute_error": mae}
@@ -1343,11 +1575,18 @@ class HeatingRuntime(PredictiveOffControl):
                          else self.curve_tracker.last_off_at)
         heater_peak_at = heat_cycle.peak_at if heat_cycle is not None else None
         heater_peak_temperature = heat_cycle.peak_temperature if heat_cycle is not None else None
-        if observation.sample(
+        finished = observation.sample(
             wall_now, temperature, elevation, sunny, outdoor_temperature=outdoor_temperature,
             heater_off_at=heater_off_at, heater_peak_at=heater_peak_at,
             heater_peak_temperature=heater_peak_temperature,
-        ):
+        )
+        # Cut cooling at the first rising sample, not the end of solar observation.
+        # Related: curve_tracker.py, solar_observation.py.
+        if observation.rise_started_at is not None:
+            self.curve_tracker.stop_saving_cooling_at_rise(observation.rise_started_at)
+            self.departure.cancel()
+            self._queue_curve_results()
+        if finished:
             self._solar_finished = sunrise
             self._solar_observation = None
             result = observation.result(wall_now, self.controller.mode, self.preset)
@@ -1357,22 +1596,6 @@ class HeatingRuntime(PredictiveOffControl):
             return None
         return now + expected + BUCKET_SECONDS - wall_now
 
-    def _sunrise_window(self, timestamp: float) -> tuple[bool, float | None]:
-        start, end = self.sunrise_start, self.sunrise_end
-        if not self.sunrise_enabled or start == end:
-            return False, None
-        zone_name = getattr(getattr(self.hass, "config", None), "time_zone", None)
-        zone = UTC if zone_name in (None, "UTC") else ZoneInfo(zone_name)
-        local = datetime.fromtimestamp(timestamp, zone)
-        clock = local.time()
-        active = start <= clock < end if start < end else clock >= start or clock < end
-        # Check both folds so a repeated local time can trigger a fresh evaluation.
-        boundaries = (
-            datetime.combine(local.date() + timedelta(days=day), boundary, zone)
-            .replace(fold=fold).timestamp()
-            for day in (0, 1) for boundary in (start, end) for fold in (0, 1)
-        )
-        return active, min(value - timestamp for value in boundaries if value > timestamp)
 
     # Use the same learning gate for control and diagnostics. Related: curve_learning.py, binary_sensor.py.
     @property
@@ -1382,6 +1605,24 @@ class HeatingRuntime(PredictiveOffControl):
             return 0
         model = getattr(self.curve_store, "model", None)
         return len(model.runtime_samples) if model is not None else 0
+
+    # Offset only the daylight cap, never solar learning or departure forecasts. Related: controller.py.
+    def _saving_daylight(self, now: float) -> bool:
+        sun = self.hass.states.get("sun.sun")
+        if not self.sunrise_enabled or getattr(sun, "state", None) != "above_horizon":
+            return False
+        settings = self.controller.settings
+        if not (settings.sunrise_delay_minutes or settings.sunset_advance_minutes):
+            return True
+        from homeassistant.helpers.sun import get_astral_event_date
+
+        zone = getattr(getattr(self.hass, "config", None), "time_zone", None)
+        today = datetime.fromtimestamp(now, ZoneInfo(zone) if zone else UTC).date()
+        rise = get_astral_event_date(self.hass, "sunrise", today)
+        sunset = get_astral_event_date(self.hass, "sunset", today)
+        return (rise is not None and sunset is not None
+                and rise.timestamp() + 60 * settings.sunrise_delay_minutes <= now
+                < sunset.timestamp() - 60 * settings.sunset_advance_minutes)
 
     def _sunrise_ready(self, now: float) -> bool:
         if self._learning_reset_pending or self._curve_storage_failed or self.curve_store is None:
@@ -1398,26 +1639,29 @@ class HeatingRuntime(PredictiveOffControl):
                   if row[2] is not None and isfinite(row[2]) and row[2] > 0]
         return sorted(delays[-10:])[7] if len(delays) >= 10 else None
 
-    # Apply the reduced OFF target during daylight and the scheduled window; related: controller.py.
+    # Daylight caps the peak even when the departure model supports a higher target.
+    # Related: predictive_off_control.py, departure_cooling.py.
     def _predictive_off_target(self) -> float:
-        return self.controller.stop_target("auto", sunrise=self._sunrise_active or self._sunrise_daylight)
+        if self.sunrise_saving_active:
+            return self.controller.target
+        return self.morning_plan.get("decision_target", self.controller.stop_target("auto"))
 
     @property
     def sunrise_saving_active(self) -> bool:
         """Expose the active AUTO saving target; related: climate.py, frontend/panel.js."""
-        return self.controller.mode == "auto" and (self._sunrise_active or self._sunrise_daylight)
+        return self.controller.mode == "auto" and self._sunrise_daylight
 
-    def set_sunrise_schedule(self, *, enabled: bool | None = None,
-                             start: ClockTime | None = None, end: ClockTime | None = None) -> None:
-        """Update the schedule and re-evaluate AUTO; related: switch.py, time.py."""
+    # Keep independent saving preferences. Related: switch.py, storage.py.
+    def set_sunrise_schedule(self, *, enabled: bool) -> None:
         if self.controller.stopping:
             raise ValueError("The integration is stopping; retry after reload")
-        if enabled is not None:
-            self.sunrise_enabled = enabled
-        if start is not None:
-            self.sunrise_start = start.replace(tzinfo=None)
-        if end is not None:
-            self.sunrise_end = end.replace(tzinfo=None)
+        self.sunrise_enabled = enabled
+        self.evaluate()
+
+    def set_automatic_saving(self, enabled: bool) -> None:
+        if self.controller.stopping:
+            raise ValueError("The integration is stopping; retry after reload")
+        self.automatic_saving = enabled
         self.evaluate()
 
     def _aggregate_heater_state(self) -> bool | None:
@@ -1597,16 +1841,9 @@ class HeatingRuntime(PredictiveOffControl):
                 del self._heater_recovery_deadlines[heater]
                 if heater in self._recovery_overrides:
                     self._latch_external_override()
-        sunrise_active, sunrise_delay = self._sunrise_window(time.time())
-        sun = self.hass.states.get("sun.sun")
-        sunrise_daylight = self.sunrise_enabled and getattr(sun, "state", None) == "above_horizon"
-        sunrise_ready = (sunrise_active or sunrise_daylight) and self._sunrise_ready(time.time())
-        sunrise_active = sunrise_active and sunrise_ready
-        sunrise_daylight = sunrise_daylight and sunrise_ready
-        if sunrise_active != self._sunrise_active or sunrise_daylight != self._sunrise_daylight:
-            self._sunrise_active = sunrise_active
-            # Keep the same ON reservation across sunrise changes; related: predictive_off_control.py.
-            self._sunrise_daylight = sunrise_daylight
+        # Check both boundaries at the same instant. Related: controller.py.
+        wall_now = time.time()
+        self._sunrise_daylight = self._saving_daylight(wall_now) and self._sunrise_ready(wall_now)
         waiting_for_climate_off = (
             self.climate_targets is not None and not self.actuator.desired
             and self.actuator.observed is True
@@ -1638,12 +1875,24 @@ class HeatingRuntime(PredictiveOffControl):
         self._queue_curve_results()
         wall_now = time.time()
         solar_deadline = self._observe_solar_gain(now, wall_now)
+        try:
+            self._saving_review_reason = None
+            self.morning_plan = self._morning_plan(wall_now)
+            if (self.morning_plan.get("status") == "ready" and self.curve_store is not None
+                    and not self._curve_storage_failed and not self._learning_reset_pending
+                    and self.controller.mode == "auto" and self.preset == "home"):
+                if self.sunrise_saving_active:
+                    self.morning_plan.update(status="daylight", priority="sunrise")
+                elif self._morning_supported(now, wall_now):
+                    self.morning_plan["priority"] = "automatic"
+        except (ValueError, KeyError, TypeError, OverflowError, OSError, AttributeError):
+            self.morning_plan = {"status": "unknown_day"}
         startup_hold = self._can_startup_hold(now, wall_now)
         decision = self.controller.decide(
             now, self.actuator.observed, self.actuator.changed_at,
             minimum_off_deadline=self._minimum_off_deadline(),
-            heating_stop_target=self.controller.stop_target("auto", sunrise=True) if self.controller.mode == "auto"
-            and self._sunrise_daylight else None,
+            heating_stop_target=self._predictive_off_target() if self.controller.mode == "auto"
+            and (self.sunrise_saving_active or "decision_target" in self.morning_plan) else None,
             startup_settle=self._startup_heater_waiting(now),
             startup_hold=startup_hold,
         )
@@ -1652,7 +1901,7 @@ class HeatingRuntime(PredictiveOffControl):
         # Clear stale start diagnostics when safety, heating or residual waiting takes priority.
         # Related: climate.py, frontend/panel.js.
         self.start_prediction = {"predicted_minimum": None, "status":
-            "disabled" if self.prediction_mode == "eco" else
+            "disabled" if not self.prediction_on else
             "inactive" if self.controller.mode != "auto" else
             "heating" if self.actuator.observed is True else "blocked"}
         # The thermostat and safety decisions take priority over the runtime schedule.
@@ -1675,6 +1924,14 @@ class HeatingRuntime(PredictiveOffControl):
                 and restored_cycle.baseline is not None
                 and restored_cycle.invalid_reason in (None, "AWAY_CYCLE")):
             self._restored_runtime_off_plan = False
+        # Reprice only unissued reservations affected by morning policy changes.
+        # Related: predictive_off_control.py, storage.py, actuator.py.
+        limits = (self.runtime_off_plan or {}).get("runtime_shutdown_limits") or {}
+        if (decision.state == "HEATING" and not self._restored_runtime_off_plan
+                and not self._predictive_stop and self.actuator.pending is None and not waiting_for_climate_off
+                and self.runtime_off_plan and not self.runtime_off_plan.get("extension_minutes")
+                and limits.get("mode") and (limits["mode"] == "sunrise_saving") != self.sunrise_saving_active):
+            self._clear_runtime_off_schedule()
         if (self._restored_runtime_off_plan and self._runtime_off_planned_at is not None
                 and self.actuator.observed is True and decision.state in ("HEATING", "STARTUP_HOLD")):
             # Preserve the committed cutoff after restart without rerunning forecast aggregation.
@@ -1729,6 +1986,11 @@ class HeatingRuntime(PredictiveOffControl):
         if decision.state != self.decision.state:
             _LOGGER.info("%s control state: %s", self.heater, decision.state)
         self.decision = decision
+        # Observe the final decision without changing actuation. Related: predictive_off_control.py.
+        self._track_saving_wait(wall_now, decision.heating)
+        # Discard stale decisions outside AUTO. Related: start_learning.py, actuator.py.
+        if self.controller.mode != "auto" and self._start_trace.context is not None:
+            self._start_trace = StartTrace()
         target_buffered = self.climate_targets is not None and self._climate_target_timer is not None
         if self.controller.mode != "off" and not (
             self.actuator.observed is None and self._startup_heater_waiting(now)
@@ -1739,11 +2001,18 @@ class HeatingRuntime(PredictiveOffControl):
                     and cycle is not None and self._predictive_stop is None
                     and self.actuator.pending is not False and not self.actuator.off_exhausted):
                 # Classify saving for learning using the cycle's ON edge; related: curve_learning.py, curve_storage.py.
-                sunrise_learning_exclusion = self._sunrise_active and self._sunrise_window(cycle.started_at)[0]
+                sunrise_learning_exclusion = self.sunrise_saving_active
                 self._predictive_stop = PredictiveStop(
-                    cycle.id, self._predictive_off_target(), deepcopy(self.off_prediction), sunrise_learning_exclusion,
+                    cycle.id, self.off_prediction.get("decision_target", self._predictive_off_target()),
+                    deepcopy(self.off_prediction), sunrise_learning_exclusion,
                     self._sunrise_response_minutes() if self.sunrise_saving_active else None,
                 )
+                # Freeze only the diagnostic copy. Related: storage.py, curve_storage.py.
+                saving = self._saving_evidence(True)
+                if saving["saving_off"] and self._runtime_off_planned_at is not None:
+                    self._predictive_stop.forecast["saving_planned_off_at"] = (
+                        wall_now + self._runtime_off_planned_at - now)
+                self._predictive_stop.forecast["automatic_saving"] = saving
             startup_forced_off = (
                 not decision.heating
                 and self.actuator.observed is True
@@ -1783,6 +2052,9 @@ class HeatingRuntime(PredictiveOffControl):
                     self.start_prediction["command"] = "buffered"
                 else:
                     self.start_prediction["command"] = "pending" if self.actuator.busy else "requested"
+            # Observe the final gate before dispatch. Related: start_learning.py, curve_storage.py.
+            if self.controller.mode == "auto" and self.actuator.observed is False and not self._learning_reset_pending:
+                self._record_start_decision(decision, now, target_buffered, response_buffered)
             if (not target_buffered and not response_buffered) or protective_stop:
                 # Freeze before dispatch and preserve through coalesced calls. Related: actuator.py.
                 if not decision.heating:
@@ -1796,6 +2068,13 @@ class HeatingRuntime(PredictiveOffControl):
             self._timer.cancel()
             self._timer = None
         deadlines = [self._next_sensor_check]
+        # Recheck the live residual forecast at the calculated runtime. Related: departure_cooling.py.
+        if self.actuator.observed and (review := self.morning_plan.get("review")):
+            review_at = self.actuator.changed_at + review["minutes"] * 60
+            if review_at > now + .01:
+                deadlines.append(review_at)
+        if self.morning_plan.get("status") == "deferred" or self.morning_plan.get("priority") == "automatic":
+            deadlines.append(now + max(.01, self.morning_plan["deadline"] - time.time()))
         if self._startup_settle_until is not None and now < self._startup_settle_until:
             deadlines.append(self._startup_settle_until)
             if self._startup_heater_waiting(now):
@@ -1809,8 +2088,11 @@ class HeatingRuntime(PredictiveOffControl):
                     deadlines.append(freshness_deadline)
         if solar_deadline is not None:
             deadlines.append(solar_deadline)
-        if sunrise_delay is not None:
-            deadlines.append(now + sunrise_delay)
+        if self.automatic_saving and self.workday_sensor:
+            zone = getattr(getattr(self.hass, "config", None), "time_zone", None)
+            local = datetime.fromtimestamp(wall_now, ZoneInfo(zone) if zone else UTC)
+            midnight = datetime.combine(local.date() + timedelta(days=1), ClockTime(), local.tzinfo)
+            deadlines.append(now + midnight.timestamp() - wall_now)
         # Refresh held-state predictive slopes at five-minute boundaries without synthetic reports.
         # Related: history.py advance_time and TemperatureHistory.slope.
         if self.controller.mode == "auto" and self.controller.temperature is not None:
@@ -1854,6 +2136,10 @@ class HeatingRuntime(PredictiveOffControl):
                 deadlines.append(minimum_off_deadline)
         if deadlines:
             self._timer = self.hass.loop.call_later(max(0.001, min(deadlines) - now), self.evaluate)
+        if self.departure.pending and (not self._departure_allowed()
+                or self.curve_tracker._below_target_cooling is None
+                or self.departure.pending["target"] != self.controller.target):
+            self.departure.cancel()
         if not self._learning_reset_in_progress:
             self.store.schedule(self.snapshot())
         self._notify()
@@ -1866,6 +2152,15 @@ class HeatingRuntime(PredictiveOffControl):
             return
         comparisons = {}
         for result in results:
+            # Freeze OFF evidence before a restart replaces it, even without a confirmed peak.
+            # Related: curve_storage.py, frontend/panel.js.
+            saved_off = self.last_off_prediction or {}
+            if (result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING")
+                    and result.off_at is not None and isinstance(saved_off.get("off_at"), (int, float))
+                    and abs(saved_off["off_at"] - result.off_at) <= 30):
+                comparisons[result.cycle_id, result.curve_type] = {
+                    "off_at": saved_off["off_at"], "off_snapshot": deepcopy(saved_off),
+                }
             if (result.curve_type in ("WARM_HEATING", "PREDICTIVE_WARM_HEATING") and result.off_at is not None
                     and result.peak_at is not None and result.peak_temperature is not None
                     and all(check["passed"] for check in result.heating_learning_checks)
@@ -2187,13 +2482,97 @@ class HeatingRuntime(PredictiveOffControl):
                 return Decision(False, "PREDICTIVE_WAIT", off_at + peak_delay * 60)
         return decision
 
+    # Snapshot forecast inputs and command gates without overriding the thermostat.
+    # Related: start_learning.py, actuator.py, departure_cooling.py, frontend/panel.js.
+    def _record_start_decision(self, decision, now, target_buffered, response_buffered):
+        row = deepcopy(self.start_prediction)
+        target = self.controller.target
+        threshold = target - self.controller.start_tolerance()
+        command = row.get("command", "none")
+        if decision.heating:
+            if self.actuator.busy and self.actuator.desired:
+                command = "pending"
+            elif target_buffered or response_buffered or self.actuator.busy:
+                command = "buffered"
+            else:
+                command = "requested"
+        reason = row.get("reason")
+        if command == "buffered":
+            reason = "target_buffer" if target_buffered else "actuator_busy"
+        elif command == "overridden":
+            reason = "controller_override"
+        elif decision.heating and decision.state != "PREDICTIVE_ON" and command != "pending":
+            temperature = self.controller.temperature
+            reason = "threshold" if temperature is not None and temperature <= threshold else "controller_start"
+        elif reason is None and row.get("status") == "blocked":
+            reason = "minimum_off" if now < self._minimum_off_deadline() else decision.state
+        elif reason is None and row.get("status") == "waiting":
+            reason = "minimum_above_threshold"
+        elif reason is None and row.get("status") in ("disabled", "no_cooling"):
+            reason = row["status"]
+        row.update(at=time.time(), target=target, threshold=threshold, preset=self.preset,
+                   enabled=self.prediction_on, temperature=self.controller.temperature,
+                   decision=decision.state, command=command, reason=reason,
+                   saving_status=self.morning_plan.get("status"),
+                   saving_deadline=self.morning_plan.get("deadline"))
+        # Compare ON timing on the diagnostic copy only. Related: start_learning.py, curve_storage.py.
+        if self.preset != "away" and row["enabled"] and command != "pending":
+            try:
+                self._observe_start_delay(row, now)
+            except Exception as err:
+                # Optional analysis must never prevent the scheduled actuator request. Related: actuator.py.
+                _LOGGER.warning("ON delay comparison unavailable (%s)", type(err).__name__)
+        if self._start_trace.observe(row):
+            self._queue_operation("on_decision", row["at"], row)
+
+    # Keep candidate inputs local to the recorded decision. Related: start_learning.py, curve_storage.py.
+    def _observe_start_delay(self, row, now):
+        off_at = self.curve_tracker.last_off_at
+        elapsed = (row["at"] - off_at) / 60 if off_at is not None and off_at <= row["at"] else None
+        outdoor = self._optional_temperature(self.outdoor_sensor, now)
+        slope = self.observation.temperature_slope
+        context = delay_context(row["target"], row["temperature"], row["threshold"], outdoor, slope, elapsed)
+        row.update(off_minutes=elapsed, temperature_slope=slope, outdoor_temperature=outdoor)
+        records = getattr(self.curve_store, "start_records", ())
+        baseline = row.get("response_delay_minutes")
+        if baseline is None and (len(records) >= 3 or isinstance(self.curve_store, CurveStore)):
+            baseline, _ = start_delay(self.curve_store, row["at"])
+        row["delay_estimate"] = compare_delay(records, row["at"], context, baseline)
+        # Compare only within the current OFF period. Related: start_minimum.py, curve_tracker.py.
+        if (context is None or self._curve_storage_failed or self.controller.sensor_fault
+                or self._sensor_misses.get(self.sensor, 0) or row["temperature"] >= row["target"]):
+            return
+        tracker = self.curve_tracker
+        below = tracker._below_target_cooling
+        cycle = tracker.cycle
+        peak_at = below_at = None
+        if cycle is None:
+            if (below and not self.sunrise_saving_active
+                    and abs(below.lower_temperature - row["threshold"]) < 1e-5):
+                below_at = below.started_at
+            comparison = self.last_peak_comparison or {}
+            recorded = comparison.get("off_at")
+            if off_at is not None and recorded is not None and abs(off_at - recorded) <= 2:
+                peak_at = comparison.get("peak_at")
+        elif not cycle.invalid_reason and cycle.heating_saved:
+            off_at, peak_at = cycle.off_at, cycle.peak_at
+        if off_at is None or peak_at is None or peak_at < off_at:
+            peak_at = None
+        estimate = minimum_forecast(row, self.curve_store, self.observation.history.samples,
+                                    now, self.actuator.changed_at, below_at, peak_at)
+        if estimate:
+            row["minimum_estimate"] = estimate
+        # Attach feedback only to the copied diagnostic row. Related: start_feedback.py, start_learning.py.
+        if feedback := shadow_feedback(row, records):
+            row["feedback"] = feedback
+
     # Publish the actual ON evidence without changing the decision; related: curve_learning.py, climate.py, frontend/panel.js.
     def _predictive_start(self, decision: Decision, now: float) -> Decision:
         """Use continuous cooling evidence over the full response delay; related: climate.py, switch.py."""
-        threshold = self.controller.target - self.controller.settings.cold_tolerance
+        threshold = self.controller.target - self.controller.start_tolerance()
         info = {"status": "insufficient_data", "predicted_minimum": None, "threshold": threshold}
         self.start_prediction = info
-        if self.prediction_mode == "eco":
+        if not self.prediction_on:
             info["status"] = "disabled"
             return decision
         # Basic threshold starts own their classification; predictive ON only advances an idle start.
@@ -2295,6 +2674,20 @@ class HeatingRuntime(PredictiveOffControl):
         info.update(predicted_minimum=minimum, cooling_delta=delta, cooling_source=source,
                     cooling_layers=list(layers), curve_weights=curve_weights,
                     status="no_cooling" if delta >= 0 else "start" if start else "waiting")
+        # Only shorten the predictive horizon. Never suppress a thermostat request.
+        # Related: departure_cooling.py, controller.py, frontend/panel.js.
+        if (start and self.morning_plan.get("status") == "ready" and self._departure_allowed()
+                and not self._sensor_misses.get(self.sensor, 0)
+                and self.actuator.pending is None and self._learning_outage_deadline is None):
+            plan = self.morning_plan
+            evidence = safe_until(getattr(self.curve_store, "below_bins", {}), below, wall_now,
+                                  plan["deadline"], self.controller.temperature, self.controller.target,
+                                  threshold, delay, self.observation.temperature_slope, outdoor)
+            if evidence:
+                plan.update(status="deferred", **evidence)
+                info.update(status="waiting", reason="morning_saving")
+                return decision
+            plan["status"] = "normal_start"
         return Decision(True, "PREDICTIVE_ON") if start else decision
 
     def prediction_readiness(self, key: str) -> tuple[bool, dict]:
@@ -2399,10 +2792,12 @@ class HeatingRuntime(PredictiveOffControl):
             "mode": self.controller.mode, "faults": sorted(self.controller.faults),
             "auto_external_override": self.controller.auto_external_override,
             "preset": self.preset,
+            "prediction_on": self.prediction_on,
             "prediction_mode": self.prediction_mode,
             "sunrise_enabled": self.sunrise_enabled,
-            "sunrise_start": self.sunrise_start.isoformat(),
-            "sunrise_end": self.sunrise_end.isoformat(),
+            "departure_time": self.departure_time.isoformat(),
+            "departure_history": list(self.departure.history),
+            "automatic_saving": self.automatic_saving,
             "last_peak_comparison": self.last_peak_comparison,
             "last_cooling_prediction": self.last_cooling_prediction,
             "prediction_bias": dict(self.prediction_bias),
@@ -2460,6 +2855,7 @@ class HeatingRuntime(PredictiveOffControl):
 
     async def _finish_learning_reset(self) -> None:
         """Resume idempotently after an interrupted reset; related: storage.py."""
+        self.departure = DepartureObserver()
         if self._curve_storage_failed and self.curve_store is None:
             raise OSError("Curve storage is unavailable")
         if self._curve_tasks:
@@ -2486,12 +2882,14 @@ class HeatingRuntime(PredictiveOffControl):
         self.additive_feedback = {"bias": 0.0, "errors": []}
         self.hybrid_feedback = {"bias": 0.0, "errors": []}
         self.last_peak_comparison = self.last_cooling_prediction = self.last_off_prediction = None
+        self._saving_wait = self._saving_start = None
         self._off_predictions.clear()
         self._off_peak_deadlines.clear()
         self._off_prediction_confidences.clear()
         self._off_diagnostic_at = self._off_peak_forecast = None
         self._predictive_stop = None
         self._start_request = None
+        self._start_trace = StartTrace()
         self._sunrise_coast = False
         self._pending_tracker_restore = None
         self._pending_operating_state = None
@@ -2549,9 +2947,10 @@ class HeatingRuntime(PredictiveOffControl):
             confirmed_heater = None
         self.controller.set_mode(mode, self.hass.loop.time(), confirmed_heater, self.actuator.changed_at)
         if mode != previous_mode:
+            # Preserve confirmed OFF forecasts until peak comparison. Related: test_runtime.py, issue #87.
             if self.actuator.observed is not False:
                 self.curve_tracker.invalidate("MANUAL_MODE_CHANGE")
-            self._off_predictions = {}
+                self._off_predictions = {}
             self._clear_runtime_off_schedule()
         if mode != previous_mode:
             self._recovery_overrides.clear()
@@ -2597,12 +2996,14 @@ class HeatingRuntime(PredictiveOffControl):
                 if self.curve_tracker.heater is False:
                     self.curve_tracker.invalidate("MANUAL_PRESET_CHANGE")
         previous_target = self.controller.target
+        previous_band = self.controller.start_tolerance(), self.controller.stop_tolerance()
         self.preset = preset
         self.controller.set_target(
             self.controller.settings.home_temperature if preset == "home"
             else self.controller.settings.away_temperature
         )
-        if self.controller.target != previous_target:
+        if (self.controller.target != previous_target
+                or previous_band != (self.controller.start_tolerance(), self.controller.stop_tolerance())):
             self._buffer_climate_target()
             self._clear_pending_runtime_off_schedule()
             # Recalculate the reservation for the new preset target; related: _runtime_cutoff_decision.
@@ -2611,13 +3012,28 @@ class HeatingRuntime(PredictiveOffControl):
             self._clear_runtime_off_schedule()
         self.evaluate()
 
+    def set_prediction_on(self, enabled: bool) -> None:
+        """Enable or disable predictive ON independently of prediction_mode; related: switch.py, storage.py."""
+        if self.controller.stopping:
+            raise ValueError("The integration is stopping; retry after reload")
+        previous = self.controller.start_tolerance()
+        self.prediction_on = bool(enabled)
+        self.controller.prediction_on = self.prediction_on
+        if self.controller.start_tolerance() != previous and self.actuator.observed is not False:
+            self.curve_tracker.invalidate_hold("MANUAL_TARGET_CHANGE")
+        self.evaluate()
+
     def set_prediction_mode(self, mode: str) -> None:
         """Apply a selected predictive start strength; related: select.py, storage.py."""
         if mode not in PREDICTION_MODES:
             raise ValueError("Prediction mode must be eco, balanced or comfort")
         if self.controller.stopping:
             raise ValueError("The integration is stopping; retry after reload")
+        previous = self.controller.start_tolerance()
         self.prediction_mode = mode
+        self.controller.prediction_mode = mode
+        if self.controller.start_tolerance() != previous and self.actuator.observed is not False:
+            self.curve_tracker.invalidate_hold("MANUAL_TARGET_CHANGE")
         self.evaluate()
 
     def set_peak_observation_hours(self, hours: int) -> None:

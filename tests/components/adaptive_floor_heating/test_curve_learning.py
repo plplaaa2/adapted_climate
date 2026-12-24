@@ -162,10 +162,9 @@ class CurveLearningTests(unittest.TestCase):
         tracker.switch(False, 200, response_observed=True)
         for at, temperature in ((300, 23.6), (600, 23.3), (900, 23.2), (1200, 23)):
             tracker.report_temperature(temperature, at, outdoor_temperature=4)
-        _, cooling = tracker.take_results()
-        self.assertEqual(cooling.end_reason, "TARGET_REACHED")
-        self.assertEqual(cooling.ended_at, 1200)
-        return tracker, cooling.cycle_id
+        heating, = tracker.take_results()
+        self.assertEqual(heating.end_reason, "PEAK_CONFIRMED")
+        return tracker, heating.cycle_id
 
     def test_below_target_cooling_reaches_original_threshold_after_preset_change(self):
         tracker, cycle_id = self._tracker_at_target()
@@ -174,6 +173,9 @@ class CurveLearningTests(unittest.TestCase):
         tracker.report_temperature(22.7, 1440, outdoor_temperature=3)
         self.assertEqual(tracker.take_below_target_cooling(), [])
         tracker.report_temperature(22.5, 1500, outdoor_temperature=2)
+        cooling, = tracker.take_results()
+        self.assertEqual(cooling.end_reason, "TARGET_REACHED")
+        self.assertEqual(cooling.ended_at, 1500)
         (recorded_id, record), = tracker.take_below_target_cooling()
         self.assertEqual(recorded_id, cycle_id)
         self.assertEqual(record, {
@@ -229,6 +231,27 @@ class CurveLearningTests(unittest.TestCase):
                 self.assertEqual(record["ended_at"], 1550)
                 self.assertEqual(record["minimum_temperature"], 22.7)
                 self.assertEqual(record["samples"][-1]["seconds"], 310)
+
+    # A saving hold must stop before the rising report. Related: curve_tracker.py.
+    def test_saving_hold_ends_at_detected_or_delayed_rise(self):
+        for delayed, final_temperature in ((True, 22.7), (False, 22.8)):
+            with self.subTest(delayed_solar_cutoff=delayed):
+                tracker = CurveTracker()
+                tracker.seed(False, 22, 0)
+                tracker.switch(True, 10, hold_settings={"target_temperature": 23, "cold_tolerance": .5})
+                tracker.report_temperature(23.2, 100)
+                tracker.switch(False, 200, response_observed=True, sunrise_saving=True)
+                for at, temp in [(600, 22.9), (900, 22.8), (1200, 22.7), (1500, final_temperature)]:
+                    tracker.report_temperature(temp, at)
+                if delayed:
+                    tracker.stop_saving_cooling_at_rise(1200)
+                (_, record), = tracker.take_below_target_cooling()
+                if delayed:
+                    self.assertEqual(record["minimum_temperature"], 22.8)
+                    self.assertEqual(len(record["samples"]), 2)
+                else:
+                    self.assertEqual(record["end_reason"], "COOLING_RISE")
+                    self.assertEqual(record["samples"][-1]["temperature"], 22.7)
 
     def test_below_target_cooling_replays_crossings_before_peak_confirmation(self):
         tracker = CurveTracker()
@@ -563,6 +586,31 @@ class CurveLearningTests(unittest.TestCase):
                 self.assertEqual(cooling.end_reason, "SUNRISE_COOLING_TARGET")
                 self.assertTrue(cooling.sunrise_saving)
                 self.assertEqual(cooling.target_peak_temperature, 20.0)
+                self.assertIsNone(tracker.cycle)
+
+    def test_sunrise_cooling_with_hold_settings_stops_at_cold_tolerance_or_rebound(self):
+        for rebound in (False, True):
+            with self.subTest(rebound=rebound):
+                tracker = CurveTracker()
+                tracker.seed(False, 22.0, 0)
+                tracker.switch(True, 60, hold_settings={"target_temperature": 23.0, "cold_tolerance": 0.5},
+                               target_peak_temperature=23.0, sunrise_saving=True)
+                tracker.report_temperature(23.1, 360)
+                tracker.switch(False, 660, off_reason="PREDICTIVE_STOP",
+                               target_peak_temperature=23.0, sunrise_saving=True)
+                for at, temp in ((960, 23.4), (1260, 23.1), (1560, 23.0), (1860, 22.8)):
+                    tracker.report_temperature(temp, at)
+                heating, saving = tracker.take_results()
+                self.assertEqual(heating.end_reason, "PEAK_CONFIRMED")
+                self.assertEqual(saving.curve_type, "SUNRISE_HEATING")
+                if rebound:
+                    tracker.report_temperature(22.9, 2160)
+                    cooling, = tracker.take_results()
+                    self.assertEqual(cooling.end_reason, "COOLING_RISE")
+                else:
+                    tracker.report_temperature(22.5, 2160)
+                    cooling, = tracker.take_results()
+                    self.assertEqual(cooling.end_reason, "SUNRISE_COOLING_TARGET")
                 self.assertIsNone(tracker.cycle)
 
     def test_unavailable_sensor_marks_segment_invalid(self):

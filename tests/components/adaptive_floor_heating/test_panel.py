@@ -12,11 +12,11 @@ from custom_components.adaptive_floor_heating.const import DOMAIN
 
 
 class PanelTests(unittest.IsolatedAsyncioTestCase):
-    async def test_registration_is_shared_and_static_file_exists(self):
-        await self.check_registration(fail_first=False)
-
-    async def test_failed_panel_registration_reuses_registered_static_path(self):
-        await self.check_registration(fail_first=True)
+    # Check shared registration both directly and after a retry. Related: panel.py.
+    async def test_shared_panel_registration(self):
+        for fail_first in (False, True):
+            with self.subTest(fail_first=fail_first):
+                await self.check_registration(fail_first=fail_first)
 
     async def check_registration(self, fail_first):
         register = AsyncMock(side_effect=[ValueError("temporary failure"), None] if fail_first else None)

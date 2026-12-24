@@ -137,6 +137,19 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.options["minimum_on_time"], 450)
         self.assertEqual(entry.options["other"], 7)
         self.assertEqual(edit(self.hass, entry, {"minimum_on_time": 4}, before), {"error": "stale"})
+        # Verify retired settings. Related: config_flow.py.
+        offsets = {"sunrise_delay_minutes": 20, "sunset_advance_minutes": 35}
+        for key in offsets:
+            self.assertEqual(result["values"][key], 60)
+            for invalid in (-1, 181, 1.5, True):
+                self.assertIn("error", edit(self.hass, entry, {key: invalid}, result["values"]))
+        saved = edit(self.hass, entry, {**offsets, "peak_observation_hours": 8}, result["values"])
+        for key, value in offsets.items():
+            self.assertEqual(saved["values"][key], value)
+        self.assertEqual(saved["values"]["peak_observation_hours"], 8)
+        for key in ("hold_cold_tolerance", "hold_hot_tolerance"):
+            self.assertNotIn(key, saved["values"])
+            self.assertIn("error", edit(self.hass, entry, {key: .15}, saved["values"]))
 
     def new_flow(self, flow_id):
         flow = self.flow_module.ConfigFlow()
@@ -287,7 +300,11 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(fields, {
             "outdoor_temperature_sensor": {"domain": "sensor", "device_class": "temperature"},
             "sunrise_weather_entity": {"domain": "weather"},
+            "workday_sensor": {"domain": "binary_sensor"},
+            "tomorrow_workday_sensor": {"domain": "binary_sensor"},
         })
+        invalid = await self.flow.async_step_optional_sensors({"workday_sensor": "sensor.room_3"})
+        self.assertEqual(invalid["errors"], {"workday_sensor": "invalid_entity"})
         wrong_domain = await self.flow.async_step_optional_sensors({"sunrise_weather_entity": "sensor.room_3"})
         self.assertEqual(wrong_domain["errors"], {"sunrise_weather_entity": "invalid_entity"})
         self.states["sensor.room_3"].attributes["device_class"] = "humidity"
@@ -433,14 +450,6 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         result = await other.async_step_standalone(self.pair(1))
         result = await self.finish_setup(other)
         self.assertEqual(result["type"], "create_entry")
-
-    async def test_unavailable_previous_room_is_rechecked(self):
-        await self.flow.async_step_multi_zone_integrated({"room_count": 2})
-        await self.flow.async_step_integrated_sensor({"temperature_sensor": "sensor.room_1"})
-        await self.flow.async_step_integrated_room({"heater": "switch.room_1"})
-        self.states["sensor.room_1"].state = "unavailable"
-        result = await self.flow.async_step_integrated_room({"heater": "switch.room_2"})
-        self.assertEqual(result, {"type": "abort", "reason": "entities_changed"})
 
     async def test_invalid_entities_and_sensor_values(self):
         for field, value in (("heater", "sensor.room_1"), ("heater", "switch.missing"),

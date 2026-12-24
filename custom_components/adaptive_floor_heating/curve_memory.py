@@ -379,6 +379,8 @@ class CurveMemory:
 
     def diagnostics(self, now: float | None = None) -> dict:
         now = time.time() if now is None else now
+        # Keep diagnostic minima and freeze contiguous means for cycle history.
+        # Related: curve_storage.py, frontend/panel.js.
         def confidence(rows, long_term=False):
             prefix = []
             for index in range(max(rows, default=-1) + 1):
@@ -386,7 +388,8 @@ class CurveMemory:
                 if bucket is None:
                     break
                 prefix.append(bucket.confidence(now, long_term=long_term))
-            return min(prefix) if len(prefix) >= 2 else 0.0
+            minimum = min(prefix) if len(prefix) >= 2 else 0.0
+            return minimum, sum(prefix) / len(prefix) if prefix else None
         def off_confidence(layer):
             values = []
             for group in self.responses.values():
@@ -400,8 +403,12 @@ class CurveMemory:
             return max(values, default=0.0)
         long_stats = [*self.long_term.values(), *(bucket for group in self.responses.values()
                                                  for bucket in group["long_term"].values())]
-        return {"current_confidence": confidence(self.current),
-                "long_term_confidence": confidence(self.long_term, True),
+        current_min, current_avg = confidence(self.current)
+        long_min, long_avg = confidence(self.long_term, True)
+        return {"current_confidence": current_min,
+                "long_term_confidence": long_min,
+                "current_average_confidence": current_avg,
+                "long_term_average_confidence": long_avg,
                 "off_current_confidence": off_confidence("current"),
                 "off_long_term_confidence": off_confidence("long_term"),
                 "current_bucket_count": len(self.current), "long_term_bucket_count": len(self.long_term),

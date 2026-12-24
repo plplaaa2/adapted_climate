@@ -282,6 +282,26 @@ const path = require("node:path");
       const [plan]=panel.stopPlans({last_off_prediction:record},false);
       return plan.final===(decision+120)*1000 && plan.final-plan.initial===180000;
     }),true);
+    // Confirm actual OFF timing and localized labels. Related: panel.js stopPlans and drawStopPlans.
+    assert.equal(await graph.locator('[data-series="early-stop"]').count(),0);
+    for (const english of [false,true]) {
+      const result=await page.evaluate(english=>{
+        const panel=window.panel, decision=panel.historyEnd/1000-1200;
+        const record={decision_forecast:{generated_at:decision},off_at:decision+20,advance_minutes:366/60,
+          off_control:{action:"early_off",planned_minutes:91,extension_minutes:10}};
+        const plans=panel.stopPlans({last_off_prediction:record},false);
+        const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");
+        const add=(tag,attrs,value="")=>{
+          const node=document.createElementNS(svg.namespaceURI,tag);
+          for(const [key,val] of Object.entries(attrs))node.setAttribute(key,val);
+          node.textContent=value;svg.append(node);return node;
+        };
+        panel.drawStopPlans(plans,{add,x:t=>160+(t-record.off_at*1000)/60000,left:42,right:320,top:64,bottom:195,timeLabel:()=>"20:41",english});
+        const line=svg.querySelector('[data-series="early-stop"]');
+        return [Number(line.dataset.time)===record.off_at*1000,svg.querySelector('text[y="52"]').textContent];
+      },english);
+      assert.deepEqual(result,[true,english?"Early stop 20:41 (-5m 46s)":"조기 종료 20:41 (-5분 46초)"]);
+    }
     await page.evaluate(()=>{window.hass.connection.connected=false;window.panel.hass={...window.hass};});
     assert.equal(await graph.locator(".history-chart svg").count(),0);
     await page.evaluate(()=>window.panel.remove());

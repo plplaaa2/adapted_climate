@@ -21,6 +21,21 @@ def _valid_wall_time(value: Any) -> bool:
             and isfinite(value) and 0 <= value <= 253402300799)
 
 
+# Keep optional per-cycle saving diagnostics bounded. Related: runtime.py, curve_storage.py.
+def _valid_saving_evidence(data) -> bool:
+    flags = {"enabled", "applied", "start_deferred", "saving_off"}
+    times = {"deadline", "start_deadline"}
+    numbers = {"normal_target", "saving_target", "start_delay_minutes", "advance_minutes"}
+    labels = {"status", "reason", "kind", "start_kind"}
+    return (isinstance(data, dict) and set(data) == flags | times | numbers | labels
+            and all(type(data[key]) is bool for key in flags)
+            and all(data[key] is None or _valid_wall_time(data[key]) for key in times)
+            and all(data[key] is None or (type(data[key]) in (int, float) and isfinite(data[key]))
+                    for key in numbers)
+            and all(data[key] is None or (isinstance(data[key], str) and len(data[key]) <= 64)
+                    for key in labels))
+
+
 # Validate optional OFF decision evidence without changing storage schema; related: runtime.py.
 def _valid_runtime_limits(value) -> bool:
     labels = {
@@ -49,9 +64,10 @@ def _valid_off_control(value) -> bool:
     optional = {"runtime_shutdown_limits", "reserved_runtime_shutdown_limits"}
     # Optional for older stop records. Related: predictive_off_control.py.
     extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining",
-                 "peak_deficit", "early_minimum_minutes"}
+                 "peak_deficit", "early_minimum_minutes", "common_gap", "common_extension"}
     return (isinstance(value, dict)
-            and required <= set(value) <= required | optional | extension
+            and required <= set(value) <= required | optional | extension | {"automatic_saving"}
+            and ("automatic_saving" not in value or _valid_saving_evidence(value["automatic_saving"]))
             and all(type(value[key]) in (int, float) and isfinite(value[key]) and value[key] >= 0
                     for key in extension & value.keys())
             and all(_valid_runtime_limits(value[key]) for key in optional & value.keys())
@@ -211,7 +227,10 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     allowed = {"model", "planned_minutes", "planned_off_at", "off_learning_source",
                "outdoor_temperature", "runtime_shutdown_limits", "original_planned_minutes",
                "extension_minutes", "extension_check"}
-    if not set(data).issubset(allowed):
+    # Validate renewed ON-curve grants separately from the original hybrid cap.
+    # Related: predictive_off_control.py, runtime.py.
+    common = {"common_report", "common_bucket", "common_gap", "common_extension"}
+    if not set(data).issubset(allowed | common):
         return None
     if data.get("model") != "runtime":
         return None
@@ -230,13 +249,23 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
                                          or not isfinite(outdoor) or not -80 <= outdoor <= 80))
             or (limits is not None and not _valid_runtime_limits(limits))):
         return None
+    renewed = 0
+    if common & data.keys():
+        if (not common <= data.keys() or not _valid_wall_time(data["common_report"])
+                or type(data["common_bucket"]) is not int or not 2 <= data["common_bucket"] <= minutes / 5
+                or any(type(data[k]) not in (int, float) or not isfinite(data[k])
+                       for k in ("common_gap", "common_extension"))
+                or data["common_gap"] < .2 or type(extension) not in (int, float)
+                or not 0 < data["common_extension"] <= min(extension, (data["common_bucket"] - 1) * 5)):
+            return None
+        renewed = data["common_extension"]
     if original is not None or extension is not None or check is not None:
         count = (limits or {}).get("accepted_cycles") or 0
         # Accept prior plans and the maximum deficit allowance; related: predictive_off_control.py.
         cap = .2 if count < 10 else .15
         if (type(original) not in (int, float) or not isfinite(original) or not 0 < original <= minutes
                 or type(extension) not in (int, float) or not isfinite(extension) or extension < 0
-                or extension > original * cap + 1e-6 or abs(original + extension - minutes) > 1e-6
+                or extension - renewed > original * cap + 1e-6 or abs(original + extension - minutes) > 1e-6
                 or (check is not None and not _valid_wall_time(check))):
             return None
     restored = {
@@ -251,6 +280,8 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     if original is not None:
         restored.update(original_planned_minutes=float(original), extension_minutes=float(extension),
                         extension_check=check)
+        if renewed:
+            restored.update({k: data[k] for k in common})
     return restored
 
 
@@ -320,6 +351,9 @@ def decode_state(
         mode = "auto"
     preset = data.get("preset", "home")
     prediction_mode = data.get("prediction_mode", DEFAULT_PREDICTION_MODE)
+    prediction_on = data.get("prediction_on")
+    if prediction_on is None:
+        prediction_on = prediction_mode != "eco"
     comparison = data.get("last_peak_comparison")
     if comparison is not None:
         if (not isinstance(comparison, dict)
@@ -370,6 +404,7 @@ def decode_state(
             or not isinstance(faults, list)
             or preset not in ("home", "away")
             or prediction_mode not in PREDICTION_MODES
+            or not isinstance(prediction_on, bool)
             or (preset_temperature is not None and (
                 isinstance(preset_temperature, bool)
                 or not isinstance(preset_temperature, (int, float))
@@ -381,8 +416,6 @@ def decode_state(
     configured_preset_temperature = home_temperature if preset == "home" else away_temperature
     if preset_temperature is not None and target == preset_temperature:
         target = configured_preset_temperature
-    sunrise_start = _decode_sunrise_time(data.get("sunrise_start"))
-    sunrise_end = _decode_sunrise_time(data.get("sunrise_end"))
     prediction_errors = _decode_prediction_errors(data.get("prediction_errors"))
     if data.get("prediction_errors") is None and comparison is not None and comparison.get("sunrise_saving") is not True:
         # Use the one durable legacy outcome immediately; older stores retained no error history.
@@ -394,10 +427,12 @@ def decode_state(
         "additive_feedback": _decode_residual_feedback(data.get("additive_feedback")),
         "hybrid_feedback": {**_decode_residual_feedback(data.get("hybrid_feedback")), "bias": 0.0},
         "preset": preset, "preset_temperature": configured_preset_temperature,
+        "prediction_on": prediction_on,
         "prediction_mode": prediction_mode,
-        "sunrise_enabled": data.get("sunrise_enabled") is True and sunrise_start is not None and sunrise_end is not None,
-        "sunrise_start": sunrise_start or "00:00:00",
-        "sunrise_end": sunrise_end or "00:00:00",
+        # Older snapshots default to the regular band. Related: runtime.py.
+        # Ignore retired clock fields but retain the daylight preference. Related: runtime.py.
+        "sunrise_enabled": data.get("sunrise_enabled") is True,
+        "automatic_saving": data.get("automatic_saving") is True,
         "last_peak_comparison": comparison,
         "last_cooling_prediction": _decode_cooling_prediction(data.get("last_cooling_prediction")),
         "prediction_bias": _decode_prediction_bias(data.get("prediction_bias")),
@@ -407,6 +442,9 @@ def decode_state(
         "last_temperature_at": last_temperature_at,
         "operating_state": _decode_operating_state(data.get("operating_state")),
         "learning_reset_pending": data.get("learning_reset_pending") is True,
+        # Only completed comparisons survive reload. Related: departure_cooling.py.
+        "departure_time": _decode_sunrise_time(data.get("departure_time")) or "00:00:00",
+        "departure_history": data.get("departure_history"),
         # Older snapshots have no recorded AUTO origin; related: runtime.py, controller.py.
         "auto_external_override": (mode == "off" and "external_override" in faults
                                    and data.get("auto_external_override") is True),
@@ -447,8 +485,9 @@ class RuntimeStore:
             "schema_version": 1, "target": default_target, "mode": "off",
             "preset": "home", "preset_temperature": home_temperature, "faults": [],
             # New switches start OFF until enough learning is available. Related: switch.py.
-            "prediction_mode": "eco",
-            "sunrise_enabled": False, "sunrise_start": "00:00:00", "sunrise_end": "00:00:00",
+            "prediction_on": False,
+            "prediction_mode": DEFAULT_PREDICTION_MODE,
+            "sunrise_enabled": False, "automatic_saving": False,
             "prediction_bias": {model: 0.0 for model in PERSISTED_LEARNING_MODELS},
             "prediction_errors": {model: [] for model in PERSISTED_LEARNING_MODELS},
         }

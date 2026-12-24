@@ -38,14 +38,13 @@ const fs = require("node:fs");
         {platform:"adaptive_floor_heating", entity_id:"climate.custom_living", unique_id:"living_climate",config_entry_id:"living"},
         {platform:"adaptive_floor_heating", entity_id:"climate.custom_bedroom", unique_id:"bedroom_climate",config_entry_id:"bedroom"},
         {platform:"adaptive_floor_heating",entity_id:"switch.bedroom_policy",unique_id:"bedroom_prediction_on",config_entry_id:"bedroom"},
+        {platform:"adaptive_floor_heating",entity_id:"select.bedroom_prediction_mode",unique_id:"bedroom_prediction_mode",config_entry_id:"bedroom"},
         {platform:"adaptive_floor_heating",entity_id:"select.renamed_off_model",unique_id:"bedroom_off_model",config_entry_id:"bedroom"},
         {platform:"other", entity_id:"climate.other", unique_id:"other"},
         {platform:"adaptive_floor_heating", entity_id:"climate.hidden", unique_id:"hidden",hidden_by:"user"},
         {platform:"adaptive_floor_heating",entity_id:"switch.bedroom_saving",unique_id:"bedroom_sunrise_saving",config_entry_id:"bedroom"},
-        {platform:"adaptive_floor_heating",entity_id:"time.bedroom_start",unique_id:"bedroom_sunrise_start",config_entry_id:"bedroom"},
-        {platform:"adaptive_floor_heating",entity_id:"time.bedroom_end",unique_id:"bedroom_sunrise_end",config_entry_id:"bedroom"},
-        {platform:"adaptive_floor_heating",entity_id:"number.bedroom_limit",unique_id:"bedroom_peak_observation_hours",config_entry_id:"bedroom"},
-        {platform:"adaptive_floor_heating",entity_id:"time.living_start",unique_id:"living_sunrise_start",config_entry_id:"living"},
+        {platform:"adaptive_floor_heating",entity_id:"time.departure",unique_id:"bedroom_departure_time",config_entry_id:"bedroom"},
+        {platform:"adaptive_floor_heating",entity_id:"switch.bedroom_morning",unique_id:"bedroom_automatic_saving",config_entry_id:"bedroom"},
       ];
       const state = (name, temperature) => ({state:"auto",attributes:{friendly_name:name,current_temperature:temperature,temperature:23,min_temp:18,max_temp:30,target_temp_step:0.1,supported_features:17,hvac_modes:["off","heat","auto"],preset_modes:["home","away"],preset_mode:"home",heater_confirmed_on:true,heater_command_pending:false,control_state:"HEATING",faults:[]}});
       window.unsubscribed = 0;
@@ -56,10 +55,14 @@ const fs = require("node:fs");
         callService:() => {throw Error("Read-only panel issued a command");}};
       window.panel.hass=window.hass;
       window.hass.states["switch.bedroom_policy"]={state:"on",attributes:{}};
+      window.hass.states["select.bedroom_prediction_mode"]={state:"balanced",attributes:{options:["eco","balanced","comfort"]}};
       window.hass.states["switch.bedroom_saving"]={state:"off",attributes:{}};
-      window.hass.states["time.bedroom_start"]={state:"23:30:00",attributes:{}};
-      window.hass.states["time.bedroom_end"]={state:"06:10:00",attributes:{}};
-      window.hass.states["time.living_start"]={state:"04:15:00",attributes:{}};
+      window.hass.states["time.departure"]={state:"08:00:00",attributes:{}};
+      window.hass.states["climate.custom_bedroom"].attributes.morning_saving={
+        kind:"holiday",status:"deferred",local_time:"09:20",minimum:22.56};
+      window.hass.states["climate.custom_bedroom"].attributes.departure_observation={
+        status:"observing",forecast:{minimum:22.5,predicted:22.6}};
+      window.hass.states["switch.bedroom_morning"]={state:"off",attributes:{}};
       Object.assign(window.hass.states["climate.custom_bedroom"].attributes,
         {sunrise_saving_enabled:false,sunrise_saving_active:false});
       window.hass.states["select.renamed_off_model"]={state:"runtime",attributes:{options:["runtime","additive","hybrid"]}};
@@ -157,21 +160,34 @@ const fs = require("node:fs");
     assert.equal(await controls.locator(".dial-target").textContent(),"23.0");
     assert.equal(await arc.evaluate(element => getComputedStyle(element).touchAction), "auto");
     // Verify the replacement switch dispatches only to the owned entry.
+    // Check display names against the unchanged control bindings. Related: frontend/panel.js.
+    assert.equal(await controls.locator(".dial-settings-title").textContent(),"운전설정");
     const policy = controls.getByRole("switch",{name:"예측 ON",exact:true});
+    assert.equal(await policy.getAttribute("data-selector"),"prediction_on");
+    assert.equal(await controls.locator('[data-selector="temperature_hold"]').count(),0);
+    const modeSelect = controls.getByRole("combobox",{name:"예측 모드",exact:true});
+    assert.equal(await modeSelect.inputValue(),"balanced");
+    assert.equal(await modeSelect.isDisabled(),false);
+    await modeSelect.selectOption("comfort");
+    await page.waitForFunction(() => !window.panel.commandBusy);
+    assert.deepEqual(await page.evaluate(() => window.serviceCalls.at(-1)),
+      {domain:"select",service:"select_option",data:{entity_id:"select.bedroom_prediction_mode",option:"comfort"}});
     const saving = controls.getByRole("switch",{name:"일출 절약",exact:true});
-    const start = controls.getByLabel("시작 시각",{exact:true});
-    const end = controls.getByLabel("종료 시각",{exact:true});
+    const morning = controls.getByRole("switch",{name:"아침 절약",exact:true});
     const savingStatus = controls.locator(".sunrise-status");
-    assert.equal(await savingStatus.textContent(),"꺼짐");
-    assert.equal(await start.isVisible(),false);
-    assert.equal(await end.isVisible(),false);
+    assert.match(await controls.locator(".departure-status").textContent(), /22\.60/);
+    assert.match(await controls.locator(".departure-status").textContent(), /휴일 · 예측 ON 보류 · 09:20/);
+    assert.equal(await controls.locator('[data-sunrise-time="departure_time"]').inputValue(), "08:00:00");
+    assert.equal(await savingStatus.textContent(),"");
     await page.evaluate(() => {
       window.hass.states["climate.renamed"].attributes.start_prediction = {status:"disabled"};
+      window.hass.states["climate.renamed"].attributes.morning_saving = {
+        status:"saving_off",kind:"workday",local_time:"08:00",
+        candidates:[{minutes:30,minimum:22.65,samples:4}]};
       window.panel.hass={...window.hass};
     });
+    assert.match(await controls.locator(".departure-status").textContent(), /마지막 난방 단축.*30.0분 22.65°C \(4회\)/);
     assert.equal(await controls.locator(".start-prediction-info").isVisible(),false);
-    assert.match(await start.inputValue(),/^23:30/);
-    assert.match(await end.inputValue(),/^06:10/);
     await saving.click();
     await page.waitForFunction(() => !window.panel.commandBusy);
     assert.deepEqual(await page.evaluate(() => window.serviceCalls.at(-1)),
@@ -180,39 +196,16 @@ const fs = require("node:fs");
       window.hass.states["switch.bedroom_saving"].state="on";
       window.panel.hass={...window.hass};
     });
-    assert.equal(await savingStatus.textContent(),"예약 대기");
-    assert.equal(await start.isVisible(),true);
-    assert.equal(await end.isVisible(),true);
+    assert.equal(await savingStatus.textContent(),"일출 절약 대기 중");
     await page.evaluate(() => {
       window.hass.states["climate.renamed"].attributes.sunrise_saving_active=true;
       window.panel.hass={...window.hass};
     });
-    assert.equal(await savingStatus.textContent(),"적용 중");
-    await start.fill("22:45:10");
-    await page.evaluate(() => {
-      window.hass.states["number.bedroom_limit"] = {state:"6",attributes:{min:1,max:12,step:1}};
-      window.panel.hass={...window.hass};
-    });
-    assert.equal(await start.inputValue(),"22:45:10");
-    await controls.getByRole("button",{name:"시작 시각 저장"}).click();
+    assert.equal(await savingStatus.textContent(),"일출 절약 적용 중");
+    await morning.click();
     await page.waitForFunction(() => !window.panel.commandBusy);
     assert.deepEqual(await page.evaluate(() => window.serviceCalls.at(-1)),
-      {domain:"time",service:"set_value",data:{entity_id:"time.bedroom_start",time:"22:45:10"}});
-    await end.fill("07:15:00");
-    await controls.getByRole("button",{name:"종료 시각 저장"}).click();
-    await page.waitForFunction(() => !window.panel.commandBusy);
-    assert.deepEqual(await page.evaluate(() => window.serviceCalls.at(-1)),
-      {domain:"time",service:"set_value",data:{entity_id:"time.bedroom_end",time:"07:15:00"}});
-    const beforeInvalidTime = await page.evaluate(() => window.serviceCalls.length);
-    await page.evaluate(() => window.panel.sendCommand({command:"sunrise_time",kind:"sunrise_start",value:"25:00"}));
-    assert.equal(await page.evaluate(() => window.serviceCalls.length),beforeInvalidTime);
-    const peakLimit = controls.getByRole("spinbutton",{name:"최고점 관측 시간 한도 (시간)"});
-    assert.equal(await peakLimit.inputValue(),"6");
-    await peakLimit.fill("8");
-    await peakLimit.press("Tab");
-    await page.waitForFunction(() => !window.panel.commandBusy);
-    assert.deepEqual(await page.evaluate(() => window.serviceCalls.at(-1)),
-      {domain:"number",service:"set_value",data:{entity_id:"number.bedroom_limit",value:8}});
+      {domain:"switch",service:"turn_on",data:{entity_id:"switch.bedroom_morning"}});
     assert.equal(await controls.getByRole("combobox",{name:"OFF 모델 선택",exact:true}).count(),0);
     assert.equal(await controls.getByRole("combobox",{name:"AUTO 학습 모델",exact:true}).count(),0);
     assert.equal(await policy.isChecked(), true);
@@ -221,6 +214,7 @@ const fs = require("node:fs");
       await page.waitForFunction(() => !window.panel.commandBusy);
       assert.deepEqual(await page.evaluate(() => window.serviceCalls.at(-1)), {domain:"switch",service:option==="on"?"turn_on":"turn_off",data:{entity_id:"switch.bedroom_policy"}});
       await page.evaluate(option=>{window.hass.states["switch.bedroom_policy"].state=option;window.panel.hass={...window.hass};},option);
+      assert.equal(await modeSelect.isDisabled(), option !== "on");
     }
     await page.evaluate(() => {window.holdService=true;});
     await policy.click();
@@ -241,28 +235,23 @@ const fs = require("node:fs");
     await page.evaluate(() => {window.hass.states["switch.bedroom_policy"].state="on";window.panel.hass={...window.hass};});
     await panel.locator("#room").selectOption("living_climate");
     assert.equal(await panel.locator("#dashboard .controls").getByRole("switch",{name:"예측 ON",exact:true}).isDisabled(), true);
+    assert.equal(await panel.locator("#dashboard .controls").getByRole("combobox",{name:"예측 모드",exact:true}).isDisabled(), true);
     assert.equal(await controls.locator(".sunrise-settings").isVisible(),false);
     await page.evaluate(() => {
       window.hass.states["climate.custom_living"].attributes.sunrise_saving_enabled=false;
       window.panel.hass={...window.hass};
     });
-    assert.match(await start.inputValue(),/^04:15/);
-    assert.equal(await end.isDisabled(),true);
-    assert.equal(await start.isVisible(),false);
-    await page.evaluate(() => {
-      window.hass.states["climate.custom_living"].attributes.sunrise_saving_enabled=true;
-      window.panel.hass={...window.hass};
-    });
-    await start.fill("04:30:00");
-    await controls.getByRole("button",{name:"시작 시각 저장"}).click();
-    await page.waitForFunction(() => !window.panel.commandBusy);
-    assert.deepEqual(await page.evaluate(() => window.serviceCalls.at(-1)),
-      {domain:"time",service:"set_value",data:{entity_id:"time.living_start",time:"04:30:00"}});
+    assert.equal(await saving.isDisabled(),true);
     await panel.locator("#room").selectOption("bedroom_climate");
     await policy.click();
     await page.waitForFunction(() => !window.panel.commandBusy);
     assert.equal(await page.evaluate(() => window.serviceCalls.at(-1).data.entity_id), "switch.bedroom_policy");
-    assert.equal(await controls.locator("input[type='time']").count(),2);
+    assert.equal(await controls.locator("input[type='time']").count(),1);
+    await controls.locator('[data-sunrise-time="departure_time"]').fill("08:25:00");
+    await controls.locator('[data-save-sunrise="departure_time"]').click();
+    await page.waitForFunction(() => !window.panel.commandBusy);
+    assert.deepEqual(await page.evaluate(() => window.serviceCalls.at(-1)),
+      {domain:"time",service:"set_value",data:{entity_id:"time.departure",time:"08:25:00"}});
     assert.equal(await controls.getByRole("button",{name:"적용",exact:true}).count(),0);
     await controls.getByRole("button",{name:"목표온도 높이기",exact:true}).click();
     await page.waitForFunction(() => !window.panel.commandBusy);
@@ -355,12 +344,13 @@ const fs = require("node:fs");
           window.optionSave = query;
           if (!window.retrySave) return {error:"minimum_on_time"};
         }
-        // Exercise all six option cards with a single palette. Related: frontend/panel.js.
+        // Cover daylight offsets separately. Related: frontend/panel.js.
         const values={cold_tolerance:0.3,hot_tolerance:0.2,heat_hot_tolerance:0.4,
+          peak_observation_hours:6,sunrise_delay_minutes:60,sunset_advance_minutes:60,
           minimum_on_time:query.changes?.minimum_on_time ?? 5,minimum_off_time:10,
           initial_maximum_on_minutes:90,minimum_off_multiplier:1.5,home_temperature:23,away_temperature:18,
           sensor_timeout:30,heater_unavailable_grace:5,climate_low:15,climate_high:28,climate_command_wait:5};
-        const numbers=Object.keys(values).map(key=>[key,0,120,0.1,
+        const numbers=Object.keys(values).map(key=>[key,0,180,key.endsWith("_minutes")?1:.1,
           /time|minutes|grace/.test(key)?"min":key==="minimum_off_multiplier"?"×":key==="climate_command_wait"?"s":"°C"]);
         return {numbers,sensors:{temperature_sensor:{domain:"sensor"},outdoor_temperature_sensor:{domain:"sensor"}},
           values:{...values,temperature_sensor:"sensor.living_temperature",outdoor_temperature_sensor:null}};
@@ -368,6 +358,10 @@ const fs = require("node:fs");
     });
     await page.setViewportSize({width:320,height:800});
     const timer = settings.locator('[name="minimum_on_time"]');
+    assert.equal(await settings.locator('[name^="hold_"]').count(),0);
+    assert.equal(await settings.locator('[name="peak_observation_hours"]').inputValue(),"6");
+    for(const key of ["sunrise_delay_minutes","sunset_advance_minutes"])
+      assert.equal(await settings.locator('[name="'+key+'"]').inputValue(),"60");
     await settings.locator("label").filter({has:page.locator('[name="minimum_on_time"]')}).getByText("+",{exact:true}).click();
     assert.equal(await timer.inputValue(),"6");
     assert.ok(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
@@ -385,7 +379,7 @@ const fs = require("node:fs");
     assert.equal(await page.evaluate(()=>window.optionSave.entry_id),"bedroom");
     for(const width of [320,360,768,1280]){
       await page.setViewportSize({width,height:1100});
-      assert.equal(await settings.locator("article").count(),6);
+      assert.equal(await settings.locator("article").count(),7);
       assert.ok(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     }
     if(process.argv[3]){
@@ -410,7 +404,9 @@ const fs = require("node:fs");
     for (const width of [1024,700,360,320]) {
       await page.setViewportSize({width,height:1100});
       assert.equal(await panel.evaluate(element => [...element.shadowRoot.querySelectorAll("header,main,.box")].filter(item => item.getClientRects().length).every(item => item.getBoundingClientRect().right <= innerWidth+1)), true);
-      assert.equal(await controls.locator(".sunrise-settings").evaluate(element => element.scrollWidth <= element.clientWidth + 1),true);
+    const [left,right,next] = await Promise.all([policy,saving,morning].map(item=>item.boundingBox()));
+    assert.ok(Math.abs(left.y-right.y)<1 && left.x+left.width<right.x && next.y>left.y);
+    assert.ok(await controls.locator(".prediction-setting-row").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     }
     await page.evaluate(async () => {window.registry=[];await window.registryUpdated();});
     assert.equal(await value("current"), "—");

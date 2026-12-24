@@ -15,7 +15,8 @@ from .const import (
     DEFAULT_INITIAL_MAX_ON_MINUTES,
     CONF_PEAK_OBSERVATION_HOURS, DEFAULT_PEAK_OBSERVATION_HOURS,
     MIN_PEAK_OBSERVATION_HOURS, MAX_PEAK_OBSERVATION_HOURS,
-    DEFAULT_AWAY_TEMPERATURE, DEFAULT_HOME_TEMPERATURE, DEFAULT_TARGET, DEFAULT_TOLERANCE, MAX_TARGET, MIN_TARGET,
+    DEFAULT_AWAY_TEMPERATURE, DEFAULT_HOME_TEMPERATURE, DEFAULT_PREDICTION_MODE, DEFAULT_TARGET, DEFAULT_TOLERANCE,
+    MAX_TARGET, MIN_TARGET,
     CONF_HOME_TEMPERATURE, CONF_AWAY_TEMPERATURE,
     OVERHEAT_RESET, OVERHEAT_TEMPERATURE,
 )
@@ -40,12 +41,17 @@ class Settings:
     climate_command_wait: int = DEFAULT_CLIMATE_COMMAND_WAIT
     # Preserve the legacy double wait for existing entries. Related: runtime.py, config_flow.py.
     minimum_off_multiplier: float = DEFAULT_MIN_OFF_MULTIPLIER
+    # Minutes inside daylight. Related: runtime.py, config_flow.py.
+    sunrise_delay_minutes: int = 60
+    sunset_advance_minutes: int = 60
 
     @classmethod
     def from_options(cls, options: dict[str, Any]) -> "Settings":
         """Reject invalid settings before starting any actuator."""
         values = {}
         for key, lower, upper, integer in (
+            ("sunrise_delay_minutes", 0, 180, True),
+            ("sunset_advance_minutes", 0, 180, True),
             (CONF_COLD_TOLERANCE, 0.1, 2.0, False),
             (CONF_HOT_TOLERANCE, 0.1, 2.0, False),
             (CONF_HEAT_HOT_TOLERANCE, 0.0, 2.0, False),
@@ -102,6 +108,7 @@ class ThermostatController:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.mode = "off"
+        self.preset = "home"
         self.target = DEFAULT_TARGET
         self.faults: set[str] = set()
         self.auto_external_override = False
@@ -110,6 +117,8 @@ class ThermostatController:
         self.sensor_fault = False
         self.startup_off_seen = False
         self.stopping = False
+        self.prediction_on = False
+        self.prediction_mode = DEFAULT_PREDICTION_MODE
 
     # Accept the shared checked sensor snapshot; related: runtime.py and test_controller.py.
     def report_temperature(self, temperature: float | None, now: float) -> None:
@@ -146,10 +155,20 @@ class ThermostatController:
             self.auto_external_override = False
         self.mode = mode
 
-    # Share mode-specific stop thresholds with learning and prediction; related: runtime.py.
+    # Apply the same band to thermostat, forecasts and learning. Related: runtime.py, predictive_off_control.py.
+    def start_tolerance(self, mode: str | None = None) -> float:
+        mode = self.mode if mode is None else mode
+        tolerance = self.settings.cold_tolerance
+        if mode == "auto" and self.prediction_on:
+            reduction = {"eco": 0.0, "balanced": 0.1, "comfort": 0.2}.get(self.prediction_mode, 0.0)
+            tolerance = max(0.0, round(tolerance - reduction, 4))
+        return tolerance
+
     def stop_tolerance(self, mode: str | None = None) -> float:
         mode = self.mode if mode is None else mode
-        return self.settings.heat_hot_tolerance if mode == "heat" else self.settings.hot_tolerance
+        if mode == "heat":
+            return self.settings.heat_hot_tolerance
+        return self.settings.hot_tolerance
 
     def stop_target(self, mode: str | None = None, *, sunrise: bool = False) -> float:
         return self.target if sunrise else self.target + self.stop_tolerance(mode)
@@ -187,7 +206,7 @@ class ThermostatController:
                 end = changed_at + self.settings.minimum_on_time
                 return Decision(True, "WAIT_MIN_ON", end) if now < end else Decision(False, "IDLE")
             return Decision(True, "HEATING")
-        if self.temperature <= self.target - self.settings.cold_tolerance:
+        if self.temperature <= self.target - self.start_tolerance():
             end = changed_at + self.settings.minimum_off_time
             if minimum_off_deadline is not None and isfinite(minimum_off_deadline):
                 end = max(end, minimum_off_deadline)
