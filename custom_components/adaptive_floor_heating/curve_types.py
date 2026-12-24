@@ -62,6 +62,7 @@ class CurveCycle:
     sunrise_prediction: dict | None = None
     hold_settings: dict | None = None
     hold_crossing: tuple[float, float | None, float] | None = None
+    below_target_started: bool = False
     hold_maximum: tuple[float, float] | None = None
     hold_exclusion: str | None = None
     # Preserve the OFF threshold inputs from runtime.py for curve_storage.py.

@@ -84,12 +84,14 @@ class PredictiveOffControl:
         elapsed = (now - self.actuator.changed_at) / 60
         standalone = (not plan and review and elapsed >= review["minutes"]
                       and not self.sunrise_saving_active and self._runtime_off_planned_at is None)
-        if (morning.get("status") != "ready" or not (plan or standalone) or not forecast
+        # Never bypass the daylight cap or apply a disabled policy. Related: runtime.py.
+        if (not self.automatic_saving or self.sunrise_saving_active
+                or morning.get("status") != "ready" or not (plan or standalone) or not forecast
                 or self.controller.mode != "auto" or self.controller.faults or self.controller.sensor_fault
                 or self.actuator.observed is not True or cycle.off_at is not None
                 or (self.observation.temperature_slope or 0) < 0
                 or self._climate_target_timer is not None or self._recovery_overrides
-                or self.prediction_mode == "eco" or self.preset != "home"
+                or self.preset != "home"
                 or cycle.invalid_reason or cycle.preset != "home" or cycle.hold_exclusion
                 or self.actuator.busy or self.actuator.pending is not None or self._predictive_stop
                 or self._sensor_misses.get(self.sensor) or self._learning_outage_deadline is not None
@@ -118,7 +120,7 @@ class PredictiveOffControl:
                 return model.predicted_peak(cycle.baseline, minutes, outdoor, points=points)
             return None
 
-        floor = self.controller.target - min(.5, self.controller.start_tolerance())
+        floor = self.controller.target - self.controller.start_tolerance()
         self._saving_review_reason = "no_supported_hold"
         result = last_run(getattr(self.curve_store, "morning_holds", ()),
                           elapsed=elapsed, planned=elapsed if standalone else plan["planned_minutes"],
@@ -129,7 +131,10 @@ class PredictiveOffControl:
             morning.update(candidates=result["candidates"], floor=floor)
             self._saving_review_reason = "cutoff_not_confirmed"
             if result["stop_now"]:
-                return result["candidates"][0]["required_peak"]
+                required = max(self.controller.target, result["candidates"][0]["required_peak"])
+                if required <= self.controller.stop_target("auto") and min(forecast["predicted_peak"],
+                        result["candidates"][0]["predicted_peak"]) >= required:
+                    return required
         return None
 
     def _apply_curve_prediction(self, decision: Decision, now: float) -> Decision | None:
@@ -188,14 +193,19 @@ class PredictiveOffControl:
         # Keep ordinary control intact when the additional forecast is unsupported.
         # Related: departure_cooling.py, runtime.py.
         morning_target = None
-        if (deficit or (not plan and self.morning_plan.get("review"))) and not minimum_on:
+        if (deficit or self.morning_plan.get("review")) and not minimum_on:
             try:
                 morning_target = self._morning_cutoff(now, cycle, plan, forecast, temperature)
             except Exception as err:
                 self._saving_review_reason = "review_error"
                 _LOGGER.warning("Morning OFF unavailable (%s)", type(err).__name__)
+        # Use the ordinary reservation as a backstop. A reduced peak needs live confirmation.
+        # Related: runtime.py, departure_cooling.py.
         if morning_target is not None:
             deficit = 0.0
+        elif self.morning_plan.get("review"):
+            target = self.controller.stop_target("auto")
+            deficit = max(0.0, target - forecast["predicted_peak"]) if forecast else None
         extra = 0.0
         # Renew only at cutoff, once per new report and completed bucket. Never stack grants.
         # Related: storage.py, runtime.py, frontend/panel.js.

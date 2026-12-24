@@ -351,6 +351,9 @@ def decode_state(
         mode = "auto"
     preset = data.get("preset", "home")
     prediction_mode = data.get("prediction_mode", DEFAULT_PREDICTION_MODE)
+    prediction_on = data.get("prediction_on")
+    if prediction_on is None:
+        prediction_on = prediction_mode != "eco"
     comparison = data.get("last_peak_comparison")
     if comparison is not None:
         if (not isinstance(comparison, dict)
@@ -401,6 +404,7 @@ def decode_state(
             or not isinstance(faults, list)
             or preset not in ("home", "away")
             or prediction_mode not in PREDICTION_MODES
+            or not isinstance(prediction_on, bool)
             or (preset_temperature is not None and (
                 isinstance(preset_temperature, bool)
                 or not isinstance(preset_temperature, (int, float))
@@ -412,8 +416,6 @@ def decode_state(
     configured_preset_temperature = home_temperature if preset == "home" else away_temperature
     if preset_temperature is not None and target == preset_temperature:
         target = configured_preset_temperature
-    sunrise_start = _decode_sunrise_time(data.get("sunrise_start"))
-    sunrise_end = _decode_sunrise_time(data.get("sunrise_end"))
     prediction_errors = _decode_prediction_errors(data.get("prediction_errors"))
     if data.get("prediction_errors") is None and comparison is not None and comparison.get("sunrise_saving") is not True:
         # Use the one durable legacy outcome immediately; older stores retained no error history.
@@ -425,12 +427,12 @@ def decode_state(
         "additive_feedback": _decode_residual_feedback(data.get("additive_feedback")),
         "hybrid_feedback": {**_decode_residual_feedback(data.get("hybrid_feedback")), "bias": 0.0},
         "preset": preset, "preset_temperature": configured_preset_temperature,
+        "prediction_on": prediction_on,
         "prediction_mode": prediction_mode,
         # Older snapshots default to the regular band. Related: runtime.py.
-        "temperature_hold": data.get("temperature_hold") is True,
-        "sunrise_enabled": data.get("sunrise_enabled") is True and sunrise_start is not None and sunrise_end is not None,
-        "sunrise_start": sunrise_start or "00:00:00",
-        "sunrise_end": sunrise_end or "00:00:00",
+        # Ignore retired clock fields but retain the daylight preference. Related: runtime.py.
+        "sunrise_enabled": data.get("sunrise_enabled") is True,
+        "automatic_saving": data.get("automatic_saving") is True,
         "last_peak_comparison": comparison,
         "last_cooling_prediction": _decode_cooling_prediction(data.get("last_cooling_prediction")),
         "prediction_bias": _decode_prediction_bias(data.get("prediction_bias")),
@@ -483,9 +485,9 @@ class RuntimeStore:
             "schema_version": 1, "target": default_target, "mode": "off",
             "preset": "home", "preset_temperature": home_temperature, "faults": [],
             # New switches start OFF until enough learning is available. Related: switch.py.
-            "prediction_mode": "eco",
-            "temperature_hold": False,
-            "sunrise_enabled": False, "sunrise_start": "00:00:00", "sunrise_end": "00:00:00",
+            "prediction_on": False,
+            "prediction_mode": DEFAULT_PREDICTION_MODE,
+            "sunrise_enabled": False, "automatic_saving": False,
             "prediction_bias": {model: 0.0 for model in PERSISTED_LEARNING_MODELS},
             "prediction_errors": {model: [] for model in PERSISTED_LEARNING_MODELS},
         }

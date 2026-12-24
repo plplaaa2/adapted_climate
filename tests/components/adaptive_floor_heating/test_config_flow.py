@@ -137,14 +137,19 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(entry.options["minimum_on_time"], 450)
         self.assertEqual(entry.options["other"], 7)
         self.assertEqual(edit(self.hass, entry, {"minimum_on_time": 4}, before), {"error": "stale"})
-        # Preserve independent automatic offsets. Related: config_flow.py, controller.py.
-        saved = edit(self.hass, entry, {"hold_cold_tolerance": .15, "peak_observation_hours": 8}, result["values"])
+        # Verify retired settings. Related: config_flow.py.
+        offsets = {"sunrise_delay_minutes": 20, "sunset_advance_minutes": 35}
+        for key in offsets:
+            self.assertEqual(result["values"][key], 60)
+            for invalid in (-1, 181, 1.5, True):
+                self.assertIn("error", edit(self.hass, entry, {key: invalid}, result["values"]))
+        saved = edit(self.hass, entry, {**offsets, "peak_observation_hours": 8}, result["values"])
+        for key, value in offsets.items():
+            self.assertEqual(saved["values"][key], value)
         self.assertEqual(saved["values"]["peak_observation_hours"], 8)
-        self.assertIsNone(saved["values"]["hold_hot_tolerance"])
-        for invalid in (0, .11, True, 3):
-            self.assertIn("error", edit(self.hass, entry, {"hold_hot_tolerance": invalid}, saved["values"]))
-        reset = edit(self.hass, entry, {"hold_cold_tolerance": None}, saved["values"])
-        self.assertIsNone(reset["values"]["hold_cold_tolerance"])
+        for key in ("hold_cold_tolerance", "hold_hot_tolerance"):
+            self.assertNotIn(key, saved["values"])
+            self.assertIn("error", edit(self.hass, entry, {key: .15}, saved["values"]))
 
     def new_flow(self, flow_id):
         flow = self.flow_module.ConfigFlow()

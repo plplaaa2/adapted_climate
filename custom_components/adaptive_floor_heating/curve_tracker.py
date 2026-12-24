@@ -138,8 +138,10 @@ class CurveTracker:
                     and previous_value > target + 1e-6 and self.temperature <= target + 1e-6
                     and cycle.hold_crossing is None):
                 cycle.hold_crossing = (now, outdoor_temperature, self.temperature)
-            if cycle.peak_at is not None and self._finish_target_cooling(cycle, now, outdoor_temperature):
-                return
+            if cycle.peak_at is not None:
+                self._start_below_target_cooling(cycle, now, outdoor_temperature)
+                if self._finish_target_cooling(cycle, now):
+                    return
         if cycle.off_at is not None and cycle.peak_at is None:
             previous = cycle.off_reports[-1] if cycle.off_reports else None
             # Measure excess independently of peak confirmation; related: runtime.py, curve_storage.py.
@@ -193,7 +195,14 @@ class CurveTracker:
                 # Retroactive cooling ticks retain the old held value, not the later decline.
                 # Related: curve_storage.py; actual report timestamps must not be backdated.
                 # Rebuild cooling bins from held actual reports during confirmation, never backdate a drop.
-                end = cycle.hold_crossing[0] if cycle.hold_crossing else now
+                stop_target = self._cooling_stop_target(cycle)
+                stop_crossing_at = None
+                if stop_target is not None:
+                    for at, value in cycle.off_reports:
+                        if at >= cycle.peak_at and value <= stop_target + 1e-6:
+                            stop_crossing_at = at
+                            break
+                end = stop_crossing_at if stop_crossing_at is not None else now
                 early_rise = end_of_cooling is not None and end_of_cooling <= end
                 if early_rise:
                     end = end_of_cooling
@@ -211,11 +220,18 @@ class CurveTracker:
                     cycle.cooling_last_temperature = held
                     cycle.cooling_last_tick = cycle.cooling_next_tick
                     cycle.cooling_next_tick += BUCKET_SECONDS
+                if cycle.hold_settings is not None:
+                    self._start_below_target_cooling(cycle, now, outdoor_temperature)
                 if early_rise:
                     self._finish_cooling(end, "COOLING_RISE")
                     self.cycle = None
                     return
-                if self._finish_target_cooling(cycle, now, outdoor_temperature):
+                if stop_crossing_at is not None:
+                    self._finish_cooling(
+                        stop_crossing_at,
+                        "SUNRISE_COOLING_TARGET" if cycle.sunrise_saving else "TARGET_REACHED",
+                    )
+                    self.cycle = None
                     return
             if cycle.peak_tracker is not None:
                 cycle.candidate_peak_at = cycle.peak_tracker.peak_at
@@ -560,22 +576,32 @@ class CurveTracker:
                 below.minimum_temperature = min(s["temperature"] for s in below.samples)
             self._finish_below_target_cooling(onset, "COOLING_RISE")
 
+    def _cooling_stop_target(self, cycle: CurveCycle) -> float | None:
+        if cycle.hold_settings is not None:
+            target = cycle.hold_settings["target_temperature"]
+            tolerance = cycle.hold_settings.get("cold_tolerance")
+            return target - tolerance if tolerance is not None else target
+        if cycle.sunrise_saving and cycle.target_peak_temperature is not None:
+            return cycle.target_peak_temperature - 0.5
+        return None
+
     def _finish_sunrise_cooling(self, now: float, cycle: CurveCycle) -> bool:
+        stop_target = self._cooling_stop_target(cycle)
         if (cycle.sunrise_saving and cycle.peak_at is not None and self.temperature is not None
-                and cycle.target_peak_temperature is not None
-                and self.temperature <= cycle.target_peak_temperature - 0.5 + 1e-9):
+                and stop_target is not None
+                and self.temperature <= stop_target + 1e-9):
             self._finish_cooling(now, "SUNRISE_COOLING_TARGET")
             self.cycle = None
             return True
         return False
 
-    # Close the target hold and observe the remaining OFF interval; related: runtime.py, curve_storage.py.
-    def _finish_target_cooling(self, cycle: CurveCycle, now: float, outdoor_temperature: float | None) -> bool:
-        if cycle.hold_crossing is None or cycle.peak_at is None or cycle.hold_crossing[0] < cycle.peak_at:
-            return False
+    def _start_below_target_cooling(self, cycle: CurveCycle, now: float, outdoor_temperature: float | None) -> None:
+        if (cycle.below_target_started or cycle.hold_settings is None
+                or cycle.hold_crossing is None or cycle.peak_at is None
+                or cycle.hold_crossing[0] < cycle.peak_at):
+            return
+        cycle.below_target_started = True
         crossing_at, crossing_outdoor, crossing_temperature = cycle.hold_crossing
-        self._finish_cooling(crossing_at, "TARGET_REACHED")
-        self.cycle = None
         tolerance = cycle.hold_settings.get("cold_tolerance")
         if (self.heater is False and cycle.invalid_reason is None and tolerance is not None
                 and not (cycle.sunrise_saving and (cycle.sunrise_peak_excess or {}).get("first_at") is not None)):
@@ -592,7 +618,20 @@ class CurveTracker:
                 if at > crossing_at:
                     outdoor = outdoor_temperature if at == now else None
                     self._report_below_target_cooling(at, temperature, outdoor)
-        return True
+
+    # Close cooling at target minus cold_tolerance; related: runtime.py, curve_storage.py.
+    def _finish_target_cooling(self, cycle: CurveCycle, now: float) -> bool:
+        stop_target = self._cooling_stop_target(cycle)
+        if stop_target is None or cycle.peak_at is None or self.temperature is None:
+            return False
+        if self.temperature <= stop_target + 1e-6:
+            self._finish_cooling(
+                now,
+                "SUNRISE_COOLING_TARGET" if cycle.sunrise_saving else "TARGET_REACHED",
+            )
+            self.cycle = None
+            return True
+        return False
 
     def _report_below_target_cooling(self, now: float, temperature: float | None,
                                      outdoor_temperature: float | None) -> None:
@@ -764,6 +803,7 @@ class CurveTracker:
             # Retain the ON history across restarts. Related: curve_types.py, runtime.py.
             "start_trace": cycle.start_trace,
             "hold_crossing": list(cycle.hold_crossing) if cycle.hold_crossing is not None else None,
+            "below_target_started": cycle.below_target_started,
             "hold_maximum": list(cycle.hold_maximum) if cycle.hold_maximum is not None else None,
             "hold_exclusion": cycle.hold_exclusion,
             "off_setpoint": cycle.off_setpoint, "off_stop_tolerance": cycle.off_stop_tolerance,
@@ -883,7 +923,9 @@ class CurveTracker:
             hold_settings=data.get("hold_settings") if isinstance(data.get("hold_settings"), dict) else None,
             start_request=data.get("start_request") if isinstance(data.get("start_request"), dict) else None,
             start_trace=data.get("start_trace") if isinstance(data.get("start_trace"), dict) else None,
-            hold_crossing=hold_crossing, hold_maximum=hold_maximum,
+            hold_crossing=hold_crossing,
+            below_target_started=bool(data.get("below_target_started", False)),
+            hold_maximum=hold_maximum,
             hold_exclusion=data.get("hold_exclusion") if isinstance(data.get("hold_exclusion"), str) else None,
             off_setpoint=opt_num("off_setpoint"), off_stop_tolerance=opt_num("off_stop_tolerance"),
             minimum_heating_seconds=opt_num("minimum_heating_seconds"),

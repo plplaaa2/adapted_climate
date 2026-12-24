@@ -97,7 +97,7 @@ Confirmation time differs from Peak time: Peak time is the last real report of t
 
 | Evidence at actual OFF | Observation policy |
 | --- | --- |
-| MAE over up to ten recent comparisons is greater than 0.5°C, or required evidence is missing | Apply the observation limit: six hours by default, adjustable from 1–12 hours in predictive operation settings. |
+| MAE over up to ten recent comparisons is greater than 0.5°C, or required evidence is missing | Apply the observation limit: six hours by default, adjustable from 1–12 hours in Settings → Run times. |
 | MAE is at most 0.5°C and the original forecast and sunrise information exist | Do not apply that time limit. After sunrise, more than 0.5°C above the frozen predicted Peak ends observation and excludes learning. |
 
 The policy is selected from evidence at OFF. Manual interruptions, invalid sensors and other termination rules also remain active.
@@ -115,9 +115,9 @@ Find the summary under **Learning Analysis → Cooling cycle → Sustained cooli
 <details>
 <summary>How sunrise saving works</summary>
 
-## Workday and holiday heating savings
+## Morning saving on workdays and holidays
 
-Save a local departure time in prediction settings. Midnight disables the feature. With no workday sensor, the integration only observes cooling. Selecting today's workday binary sensor enables start deferral. Optionally select a distinct tomorrow sensor for decisions before midnight.
+Enable Morning saving in operation settings, select a workday sensor and save a local departure time. Midnight disables Morning saving.
 
 On workdays (on), the deadline is departure. On holidays (off), sunny weather, outdoor temperature and local sunrise are required. The latest rise delay among sunny days selected by the outdoor search above from the last 30 accepted records within 90 days determines the deadline. Missing evidence or a detected rise restores normal control.
 
@@ -129,9 +129,7 @@ At heating start, the controller subtracts each candidate's remaining runtime fr
 
 The panel shows the shortest supported candidate meeting that requirement and its required peak. At that runtime the controller checks live temperature and residual heat again. Insufficient live evidence leaves ordinary control in charge. The original cutoff and protection limits remain in effect.
 
-Automatic saving takes priority even when only a shorter candidate has support. Coverage of the regular stop target and subsequent cooling can also establish priority. Near a predictive start, continuous below-setpoint observations can establish coverage. Insufficient evidence leaves sunrise saving in effect.
-
-For example, with a 03:00 window start, 08:00 departure, 23°C setpoint and ±0.5°C tolerances, automatic saving allows a 23.5°C stop target. It can stop earlier if the forecast clears the 22.5°C floor with the required margin. While automatic saving takes priority, the scheduled and daylight caps, sunrise-specific runtime floor and extra restart delay are not newly applied. Normal protection limits still apply.
+Sunrise saving takes priority during its active window. The holiday solar forecast continues to use actual sunrise.
 
 ### Final heating run
 
@@ -149,9 +147,9 @@ Heating and residual rise retain their separate models. Valid post-peak and belo
 
 Sunrise Saving becomes active after at least ten valid regular heating runtime samples and a supported predictive stop model are available. When a Sunrise Saving cycle stops predictively, ten usable regular heating response delays allow the integration to wait from the last confirmed start until their 75th percentile (the eighth value in ascending order). The configured minimum OFF time and the last confirmed runtime multiplied by the configured factor (default 2) still apply.
 
-Enable Sunrise saving in predictive operation settings and save both start and end times. During the scheduled window and from sunrise to sunset, AUTO lowers its predictive stop target from **target plus upper tolerance** to **target**. During daylight, the lower stop target also applies to basic temperature control.
+Enable Sunrise saving in operation settings to lower the AUTO stop target to the setpoint during the active window. Under **Settings → Sunrise saving**, choose how many minutes after sunrise to start and before sunset to stop (0–180 each, default 60). With sunrise at 07:00 and sunset at 18:00, saving applies from 08:00 until 17:00. Set both values to zero for full daylight.
 
-The schedule follows Home Assistant local time and can cross midnight. Equal start and end times disable the scheduled window. Sunrise-saving cycles contribute their heating intervals to the dedicated **Sunrise saving heating** curve in Learning Analysis. Confirmed peaks near the setpoint contribute separate residual samples, with an initial goal of 10.
+Fixed start and end times are retired. Sunrise-saving cycles contribute to the dedicated Sunrise saving heating curve in Learning Analysis.
 
 Sunrise saving calculates its predictive stop runtime floor from dedicated samples. While those samples are limited, it scales the regular heating average to the temperature rise needed for Sunrise saving. The configured minimum ON time applies to both modes.
 

@@ -1,7 +1,7 @@
 """HA boundary lifecycle tests with virtual switches; related: runtime.py, climate.py."""
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import IntFlag, StrEnum
 import importlib
@@ -816,22 +816,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         times, switches = [], []
         await platform.async_setup_entry(self.hass, self.entry, times.extend)
         await switch_platform.async_setup_entry(self.hass, self.entry, switches.extend)
-        # This switch works before forecast activation. Related: switch.py, storage.py.
+        # Ignore retired state. Related: storage.py, switch.py.
         from custom_components.adaptive_floor_heating.storage import decode_state
-        hold = next(entity for entity in switches if isinstance(entity, switch_platform.TemperatureHoldSwitch))
-        self.assertFalse(hold.is_on)
-        await hold.async_turn_on()
-        self.assertTrue(decode_state(self.runtime.snapshot())["temperature_hold"])
-        await hold.async_turn_off()
-        self.assertFalse(hold.is_on)
-        start, end, departure = times
+        self.assertNotIn("temperature_hold", decode_state({**self.runtime.snapshot(), "temperature_hold": True}))
+        self.assertNotIn("temperature_hold", self.runtime.snapshot())
+        departure, = times
         self.assertEqual(departure.native_value, time())
         await departure.async_set_value(time(8))
         self.assertEqual(departure.native_value, time(8))
         saving = next(entity for entity in switches if isinstance(entity, switch_platform.SunriseSavingSwitch))
         self.assertFalse(saving.is_on)
-        await start.async_set_value(time(23))
-        await end.async_set_value(time(1))
+        automatic = next(entity for entity in switches if isinstance(entity, switch_platform.AutomaticSavingSwitch))
+        self.assertFalse(automatic.is_on)
+        await automatic.async_turn_on()
         from homeassistant.exceptions import ServiceValidationError
         from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
         model = CurveStandards()
@@ -845,20 +842,29 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.runtime.async_stop())
         await self.runtime.async_start()
         self.assertTrue(saving.is_on)
-        self.assertEqual((start.native_value, end.native_value), (time(23), time(1)))
-        self.hass.config = SimpleNamespace(time_zone="Asia/Seoul")
-        seoul = timezone(timedelta(hours=9))
-        with patch("custom_components.adaptive_floor_heating.runtime.ZoneInfo", return_value=seoul) as zone:
-            for day, hour, active, seconds in ((1, 22, False, 3600), (1, 23, True, 7200),
-                                                (2, 0, True, 3600), (2, 1, False, 79200)):
-                at = datetime(2026, 1, day, hour, tzinfo=seoul).timestamp()
-                self.assertEqual(self.runtime._sunrise_window(at), (active, seconds))
-            zone.assert_called_with("Asia/Seoul")
-        self.hass.config.time_zone = "UTC"
-        await end.async_set_value(time(23))
-        self.assertEqual(self.runtime._sunrise_window(at), (False, None))
+        self.assertTrue(automatic.is_on)
+        self.assertEqual(departure.native_value, time(8))
+        await automatic.async_turn_off()
+        self.assertTrue(saving.is_on)
+        self.assertEqual(self.runtime._morning_plan(0)["status"], "disabled")
 
-    # Exercise real Sun state events outside the scheduled window; related: runtime.py, controller.py.
+    # Validate the inclusive start and exclusive end. Related: runtime.py, controller.py.
+    async def test_saving_daylight_offsets(self):
+        r = self.runtime
+        r.sunrise_enabled = True
+        self.write("sun.sun", "above_horizon")
+        rise = datetime(2026, 1, 1, 7, tzinfo=UTC)
+        events = {"sunrise": rise, "sunset": rise + timedelta(hours=10)}
+        solar = SimpleNamespace(get_astral_event_date=lambda _, event, day: events[event])
+        with patch.dict(sys.modules, {"homeassistant.helpers.sun": solar}):
+            for seconds, active in ((3599, False), (3600, True), (32399, True), (32400, False)):
+                self.assertEqual(r._saving_daylight(rise.timestamp() + seconds), active)
+            r.controller.settings = replace(r.controller.settings, sunrise_delay_minutes=10, sunset_advance_minutes=20)
+            self.assertTrue(r._saving_daylight(rise.timestamp() + 600))
+            self.assertFalse(r._saving_daylight(rise.timestamp() + 34800))
+            events["sunset"] = None
+            self.assertFalse(r._saving_daylight(rise.timestamp() + 7200))
+
     async def test_sunrise_saving_applies_daylight_stop_targets(self):
         from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
 
@@ -867,8 +873,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         model.load_runtime_samples([(20, .5), (40, 1.0)] * 5)
         self.runtime.curve_store = SimpleNamespace(model=model)
         self.runtime.controller.mode = "auto"
+        self.runtime.controller.settings = replace(self.runtime.controller.settings, sunrise_delay_minutes=0, sunset_advance_minutes=0)
         self.runtime.set_sunrise_schedule(enabled=True)
-        self.assertEqual(self.runtime.sunrise_start, self.runtime.sunrise_end)
         controller = self.runtime.controller
         with patch.object(controller, "decide", wraps=controller.decide) as decide:
             self.write("sun.sun", "above_horizon")
@@ -884,15 +890,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.runtime.sunrise_saving_active)
             self.assertIsNone(decide.call_args.kwargs["heating_stop_target"])
 
-    # Drive confirmed OFF through the real actuator callback after the window closes; related: runtime.py.
-    async def test_sunrise_off_confirmation_by_start_time(self):
-        await self._run_cases(self._check_sunrise_off_confirmation, {
-            "inside_window": dict(start_minute=0, excluded=True),
-            "before_window": dict(start_minute=30, excluded=False),
-        })
-
-    # Exercise both ON times with the same saving OFF decision; related: runtime.py, curve_learning.py.
-    async def _check_sunrise_off_confirmation(self, start_minute, *, excluded):
+    # Freeze the daylight decision across delayed OFF confirmation. Related: runtime.py.
+    async def test_sunrise_off_confirmation_across_sunset(self):
+        excluded = True
         from datetime import time
         from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
         from custom_components.adaptive_floor_heating.peak_prediction import sample
@@ -915,8 +915,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                    "WARM_HEATING", 19, 19.8, wall, wall+300)
         self.confirm_commands = False
         self.write("sensor.room", "19.8")
+        self.runtime.controller.settings = replace(self.runtime.controller.settings, sunrise_delay_minutes=0, sunset_advance_minutes=0)
         with patch("custom_components.adaptive_floor_heating.runtime.time.time", return_value=wall) as clock:
-            self.runtime.set_sunrise_schedule(enabled=True, start=time(5, start_minute), end=time(6))
+            self.write("sun.sun", "above_horizon")
+            self.runtime.set_sunrise_schedule(enabled=True)
             await self.settle()
             self.assertEqual(self.runtime.decision.state, "PREDICTIVE_OFF")
             entity = self.climate.AdaptiveFloorHeatingClimate(self.entry, self.runtime)
@@ -924,7 +926,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(entity.extra_state_attributes["sunrise_saving_active"])
             self.assertIs(self.runtime.actuator.pending, False)
             clock.return_value = wall + 2
-            self.runtime.evaluate()
+            self.write("sun.sun", "below_horizon")
             self.assertFalse(entity.extra_state_attributes["sunrise_saving_active"])
             self.write("switch.heater", "off")
             await self.settle()
@@ -970,17 +972,18 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "runtime-sunrise", wall-1200, "THRESHOLD_START", "BALANCED",
             "WARM_HEATING", 19, 19.2, wall, wall+300,
         )
+        self.runtime.controller.settings = replace(self.runtime.controller.settings, sunrise_delay_minutes=0, sunset_advance_minutes=0)
         with patch("custom_components.adaptive_floor_heating.runtime.time.time", return_value=wall) as clock:
             self.write("sensor.room", "19.2")
-            self.runtime.set_sunrise_schedule(enabled=True, start=time(5), end=time(6))
+            self.runtime.set_sunrise_schedule(enabled=True)
             initial = self.runtime._runtime_off_planned_at
             self.assertEqual(self.runtime.active_off_model, "runtime")
             self.assertIsNotNone(initial)
             clock.return_value = wall + 2
-            self.runtime.evaluate()
+            self.write("sun.sun", "above_horizon")
             self.assertEqual(self.runtime._predictive_off_target(), 20)
             self.assertEqual(self.runtime.active_off_model, "runtime")
-            self.assertEqual(self.runtime._runtime_off_planned_at, initial)
+            self.assertLessEqual(self.runtime._runtime_off_planned_at, initial)
         self.runtime.curve_store = None
 
     # Verify legacy weather-free rows still reserve a cutoff without old error bias.
@@ -2338,10 +2341,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         tracker.switch(False, 910, response_observed=True, target_peak_temperature=21)
         for at, temperature in ((1210, 20.5), (1510, 20.3), (1810, 20.2)):
             tracker.report_temperature(temperature, at)
-        result, = tracker.take_results()
+        # Keep heating and target-terminated OFF response as separate records.
+        # Related: curve_tracker.py, curve_memory.py.
+        results = tracker.take_results()
+        result, = [item for item in results if item.curve_type == "WARM_HEATING"]
+        cooling, = [item for item in results if item.curve_type == "COOLING"]
         self.assertEqual(CurveStandards().assess(result), (True, "ACCEPTED"))
         self.assertEqual(result.target_peak_temperature, 21)
         self.assertEqual(result.off_at - result.started_at, 900)
+        self.assertEqual(cooling.end_reason, "TARGET_REACHED")
+        self.assertEqual(cooling.ended_at, 1210)
 
     # Preserve prior faults and reject a run with unknown heater state; related: runtime.py.
     async def test_target_edit_does_not_clear_invalid_or_unknown_observation(self):
@@ -2680,24 +2689,27 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             SimpleNamespace(domain="select", unique_id="one_off_model", entity_id="select.renamed"),
             SimpleNamespace(domain="select", unique_id="other_off_model", entity_id="select.other"),
         ]
+        self.entry.runtime_data = self.runtime
         with patch.object(self.select.er, "async_get", return_value=registry), \
              patch.object(self.select.er, "async_entries_for_config_entry", return_value=registered):
             await self.select.async_setup_entry(self.hass, self.entry, added.extend)
         self.assertEqual(removed, ["select.renamed"])
-        self.assertEqual(added, [])
+        self.assertEqual(len(added), 1)
+        self.assertIsInstance(added[0], self.select.PredictionModeSelect)
 
     async def test_prediction_switch_preserves_legacy_state_and_toggles(self):
         """Exercise the replacement entity and persisted intent; related: switch.py, storage.py."""
+        from custom_components.adaptive_floor_heating.storage import decode_state
+        for mode, expected in (("eco", False), ("balanced", True), ("comfort", True)):
+            legacy = {k: v for k, v in self.runtime.snapshot().items() if k != "prediction_on"}
+            legacy["prediction_mode"] = mode
+            self.assertEqual(decode_state(legacy)["prediction_on"], expected)
         self.hass.saved.pop("adaptive_floor_heating.one.runtime")
         await self.runtime.async_start()
         module = importlib.import_module("custom_components.adaptive_floor_heating.switch")
         switch = module.PredictionOnSwitch(self.entry, self.runtime)
         self.assertFalse(switch.is_on)
-        for mode, expected in (("eco", False), ("balanced", True), ("comfort", True)):
-            self.runtime.prediction_mode = mode
-            self.assertEqual(switch.is_on, expected)
-        await switch.async_turn_off()
-        self.assertEqual(self.runtime.snapshot()["prediction_mode"], "eco")
+        self.assertEqual(self.runtime.prediction_mode, "balanced")
         from homeassistant.exceptions import ServiceValidationError
         from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
         model = CurveStandards()
@@ -2709,9 +2721,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(switch.is_on)
             model.load_runtime_samples([(30, .4)] * 10)
             await switch.async_turn_on()
-        self.assertEqual(self.runtime.snapshot()["prediction_mode"], "comfort")
+        self.assertTrue(self.runtime.snapshot()["prediction_on"])
+        self.assertEqual(self.runtime.snapshot()["prediction_mode"], "balanced")
         await switch.async_turn_off()
         self.assertFalse(switch.is_on)
+        self.assertFalse(self.runtime.snapshot()["prediction_on"])
 
     # Exercise renewed cutoff grants with a simulated sensor. Related: predictive_off_control.py, storage.py.
     async def test_common_lag_renews_only_with_fresh_measurements(self):
@@ -2966,7 +2980,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.workday_sensor, r.departure_time = "binary_sensor.today", clock(8)
         r.prediction_mode = "balanced"
         r.sunrise_enabled = True
-        r.sunrise_start, r.sunrise_end = clock(3), clock(7)
+        r.automatic_saving = True
         model = CurveStandards()
         model.load_runtime_samples([(15, .3), (30, .7), (35, .8)] * 4)
         holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.2,
@@ -2980,14 +2994,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             with patch("time.time", return_value=wall) as current:
                 r.departure_time = clock(10)
                 r.evaluate()
-                self.assertEqual(r.morning_plan["status"], "sunrise_fallback")
+                self.assertEqual(r.morning_plan["status"], "ready")
                 self.assertNotIn("review", r.morning_plan)
                 r.departure_time = clock(8)
                 r.evaluate()
                 self.assertEqual(r.morning_plan["priority"], "automatic")
-                self.assertEqual(r.morning_plan["review"]["minutes"], 29)
-                self.assertEqual(r.morning_plan["review"]["required_peak"], 22.8)
-                self.assertIsNone(r.runtime_off_plan)
+                self.assertAlmostEqual(r.morning_plan["review"]["minutes"], 30)
+                self.assertEqual(r.morning_plan["review"]["required_peak"], 23.2)
+                self.assertEqual(r._predictive_off_target(), 23.2)
                 current.return_value += 1800
                 cycle.last_tick, cycle.next_tick = wall + 1800, wall + 2100
                 r.actuator.changed_at = self.hass.loop.time() - 1800
@@ -3023,7 +3037,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.workday_sensor, r.departure_time = "binary_sensor.today", clock(8)
         r.prediction_mode = "balanced"
         r.sunrise_enabled = True
-        r.sunrise_start, r.sunrise_end = clock(3), clock(7)
+        r.automatic_saving = True
         model = CurveStandards()
         model.load_runtime_samples([(20, .5), (40, 1)] * 5)
         holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.5,
@@ -3034,17 +3048,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             with patch("time.time", return_value=wall):
                 holds[-1]["hold_seconds"] = 180*60
                 r.evaluate()
-                self.assertEqual(r.morning_plan["status"], "sunrise_fallback")
-                self.assertEqual(r._predictive_off_target(), 23)
+                self.assertEqual(r.morning_plan["status"], "ready")
+                self.assertEqual(r._predictive_off_target(), 23.5)
                 holds[-1]["hold_seconds"] = 341*60
                 r.evaluate()
                 self.assertEqual(r.morning_plan["priority"], "automatic")
                 self.assertEqual(r._predictive_off_target(), 23.5)
                 self.assertEqual(r.runtime_off_plan["planned_minutes"], 40)
+                self.runtime.controller.settings = replace(self.runtime.controller.settings, sunrise_delay_minutes=0, sunset_advance_minutes=0)
                 self.write("sun.sun", "above_horizon")
-                r.sunrise_start = clock(4)
                 r.evaluate()
-                self.assertFalse(r.sunrise_saving_active)
+                self.assertTrue(r.sunrise_saving_active)
                 holds[-1]["possible_solar_gain"] = True
                 r.evaluate()
                 self.assertTrue(r.sunrise_saving_active)
@@ -3071,6 +3085,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertTrue(r.actuator.observed)
         self.assertEqual(self.calls[-1][1], "turn_on")
+        r.automatic_saving = True
         r.departure_time = clock(8)
         r.prediction_mode = "balanced"
         r.sunrise_weather_entity = "weather.test"
@@ -3098,7 +3113,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             with patch("time.time", return_value=wall):
                 if overlap:
                     r.sunrise_enabled = True
-                    r.sunrise_start, r.sunrise_end = clock(3), clock(8)
                 self.write("sensor.room", "22.8")
                 await self.settle()
                 r.evaluate()
@@ -3120,7 +3134,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 off_at = r.last_off_prediction["off_at"]
                 r._record_peak_comparison(23, off_at, off_at+600, completed_at=off_at+900)
                 self.assertEqual(r.last_peak_comparison["off_control"]["automatic_saving"], saving)
-                self.assertEqual(r.last_off_prediction["decision_target"], 22.9)
+                self.assertEqual(r.last_off_prediction["decision_target"], 23.0)
                 self.assertEqual(r.controller.target, 23)
                 self.assertEqual(r.preset, "home")
             else:
@@ -3165,6 +3179,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         heating = Decision(True, "HEATING")
         forecast = {"predicted_peak": 23.2}
         morning = {"kind": "workday", "status": "ready", "deadline": wall+2700}
+        r.automatic_saving = True
         r.departure_time = clock(8)
         with patch.object(r, "_hybrid_peak", return_value=(forecast, 4)), \
                 patch.object(r, "_morning_plan", return_value=morning), \
@@ -3183,7 +3198,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(r.decision.state, "PREDICTIVE_OFF")
             self.assertFalse(request.call_args.args[0])
             self.assertEqual(r.morning_plan["status"], "saving_off")
-            self.assertEqual(r._predictive_stop.target, 22.9)
+            self.assertEqual(r._predictive_stop.target, 23.0)
             self.assertNotIn("extension_minutes", r.runtime_off_plan)
         r.curve_store = None
 
@@ -3483,7 +3498,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         if predictive:
             model.load_runtime_samples([(30, .4, 10)] * 10)
         self.runtime.curve_store = SimpleNamespace(model=model, save=AsyncMock())
-        self.runtime.prediction_mode = "balanced"
+        self.runtime.prediction_on = True
+        self.runtime.prediction_mode = "eco"
+        self.runtime.controller.prediction_on = True
+        self.runtime.controller.prediction_mode = "eco"
         self.runtime.actuator.changed_at = now - 1800
         self.runtime.curve_tracker.cycle = CurveCycle(
             "previous-home-cooling", wall - 2000, "THRESHOLD_START", "BALANCED", "WARM_HEATING",
@@ -3538,6 +3556,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.write(r.workday_sensor, "on")
         self.write("sensor.room", "22.68")
         await r.async_start()
+        r.automatic_saving = True
         r.set_target(23)
         r.set_mode("auto")
         await self.settle()
@@ -3547,7 +3566,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.curve_store = SimpleNamespace(model=model, save=AsyncMock(), save_below_target_cooling=AsyncMock(),
             start_records=[(wall-i, {"delay_minutes": 10}) for i in range(3)],
             below_bins={i: [(-.1, None)]*3 for i in range(4)})
-        r.prediction_mode = "balanced"
+        r.prediction_on = True
+        r.prediction_mode = "eco"
+        r.controller.prediction_on = True
+        r.controller.prediction_mode = "eco"
         r.actuator.changed_at = self.hass.loop.time() - 3600
         r.curve_tracker._below_target_cooling = BelowTargetCooling(
             "current", wall, 22.5, 22.68, [{"seconds": 0, "temperature": 22.68}])
@@ -3558,7 +3580,6 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r.morning_plan["status"], "deferred")
                 # Cover below-target evidence independently of heating holds. Related: runtime.py.
                 r.sunrise_enabled = True
-                r.sunrise_start, r.sunrise_end = clock(3), clock(8)
                 r.evaluate()
                 self.assertEqual(r.morning_plan["priority"], "automatic")
                 self.assertEqual(r.morning_plan["status"], "deferred")
@@ -3598,7 +3619,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.curve_store = SimpleNamespace(model=model, save=AsyncMock(),
             start_records=[(wall-i, {"delay_minutes": 10}) for i in range(3)],
             below_bins={i: [(-.1, None)]*3 for i in range(3)})
-        r.prediction_mode = "balanced"
+        r.automatic_saving = True
+        r.prediction_on = True
+        r.prediction_mode = "eco"
+        r.controller.prediction_on = True
+        r.controller.prediction_mode = "eco"
         r.actuator.changed_at = self.hass.loop.time() - 3600
         r.curve_tracker._below_target_cooling = BelowTargetCooling(
             "cool", wall, 22.5, 22.68, [{"seconds": 0, "temperature": 22.68}])
@@ -3622,11 +3647,12 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r = self.runtime
         r.workday_sensor = "binary_sensor.today"
         r.tomorrow_workday_sensor = "binary_sensor.tomorrow"
+        r.automatic_saving = True
         r.departure_time = clock(8)
         self.states[r.workday_sensor] = SimpleNamespace(state="on")
         self.states[r.tomorrow_workday_sensor] = SimpleNamespace(state="off")
         sunrise = datetime(2026, 12, 18, 6, tzinfo=UTC).timestamp()
-        self.assertEqual(r._morning_plan(sunrise-7*3600)["status"], "solar_unavailable")
+        self.assertEqual(r._morning_plan(sunrise-7*3600)["status"], "ended")
         self.states[r.workday_sensor].state = "off"
         r._solar_sunrise = sunrise
         r.sunrise_weather_entity = "weather.test"
@@ -3744,13 +3770,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             peak_at=wall - 300, peak_temperature=23.4,
         )
         base = Decision(False, "IDLE")
-        self.runtime.prediction_mode = "balanced"
+        self.runtime.prediction_on = True
+        self.runtime.prediction_mode = "eco"
+        self.runtime.controller.prediction_on = True
+        self.runtime.controller.prediction_mode = "eco"
         model.load_runtime_samples([(30, .4, 10)] * 9)
         self.assertEqual(self.runtime._apply_curve_prediction(base, now).state, "IDLE")
         self.assertEqual(self.runtime.start_prediction["reason"], "insufficient_regular_samples")
         model.load_runtime_samples([(30, .4, 10)] * 10)
-        for mode, expected in (("eco", "IDLE"), ("balanced", "PREDICTIVE_ON"), ("comfort", "PREDICTIVE_ON")):
-            self.runtime.prediction_mode = mode
+        for on, expected in ((False, "IDLE"), (True, "PREDICTIVE_ON")):
+            self.runtime.prediction_on = on
             result = self.runtime._apply_curve_prediction(base, now)
             self.assertEqual(result.state, expected)
         # Full ten-minute loss is 0.2 C: 22.7 C reaches the 22.5 C start threshold.
@@ -3984,7 +4013,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.controller.settings = replace(
             self.runtime.controller.settings, hot_tolerance=.5, minimum_on_time=25 * 60,
         )
-        self.runtime._sunrise_active = True
+        self.runtime._sunrise_daylight = True
         self.runtime.actuator.changed_at = now - 10 * 60
         cycle = CurveCycle("saving-floor", wall - 600, "THRESHOLD_START", "BALANCED",
                            "WARM_HEATING", 20, 20.1, wall, wall + 300)

@@ -11,14 +11,15 @@ from .entity_naming import device_name, entity_id
 
 
 async def async_setup_entry(hass, entry, async_add_entities) -> None:
-    """Remove superseded selector entities; related: runtime.py, switch.py."""
+    """Expose prediction mode selector and remove superseded selector entities; related: runtime.py, switch.py."""
     registry = er.async_get(hass)
     for registered in er.async_entries_for_config_entry(registry, entry.entry_id):
         if registered.domain == "select" and registered.unique_id in (
-            f"{entry.entry_id}_learning_model", f"{entry.entry_id}_prediction_mode",
+            f"{entry.entry_id}_learning_model",
             f"{entry.entry_id}_off_model",
         ):
             registry.async_remove(registered.entity_id)
+    async_add_entities([PredictionModeSelect(entry, entry.runtime_data)])
 
 
 class PredictionModeSelect(SelectEntity):

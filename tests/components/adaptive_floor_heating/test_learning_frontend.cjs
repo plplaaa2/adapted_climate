@@ -14,7 +14,7 @@ const assert=require("node:assert/strict");const path=require("node:path");
       window.panel=document.querySelector("adaptive-floor-heating-panel");window.requests=[];window.pending=[];
       const point=(index,delta,samples=8,promotions=0)=>({index,minutes:(index+1)*5,delta,samples,promotions,confidence:.8,updated_at:1791000000});
       window.data={status:"ready",unit:"°C",bucket_minutes:5,common_on:[{index:0,minutes:5,rise:.3,seed_rise:.4,samples:1,observed_mean:.2,minimum:.2,maximum:.2}],curves:{
-        WARM_HEATING:{current:[point(0,0),point(1,.1),point(2,.16,2),point(3,.13)],long_term:[point(0,.02,8,4),point(1,.08,8,4),point(2,.12,8,4)],current_confidence:0,long_term_confidence:.8,accepted:18,rejected:2,promotion:{threshold:.7,aggregate:{covered_buckets:4,weakest_index:2,reasons:["INSUFFICIENT_SAMPLES"]}}},
+        WARM_HEATING:{current:[point(0,0),point(1,.1),{...point(2,.16,2),confidence:0},point(3,.13)],long_term:[point(0,.02,8,4),point(1,.08,8,4),{...point(2,.12,8,4),confidence:.95}],current_confidence:0,long_term_confidence:.8,accepted:18,rejected:2,promotion:{threshold:.7,aggregate:{covered_buckets:4,weakest_index:2,reasons:["INSUFFICIENT_SAMPLES"]}}},
         PREDICTIVE_WARM_HEATING:{current:[],long_term:[],current_confidence:0,long_term_confidence:0,accepted:0,rejected:0},
         COOLING:{selection:{outdoor_temperature:0,outdoor_radius:1.5,minimum_samples:5},current:[],long_term:[point(0,-.05,8,3),point(1,-.1,8,3)],outdoor:[{group:"COLD",index:1,delta:-.2,samples:3,layer:"blended",current_samples:3,long_term_samples:8}],current_confidence:0,long_term_confidence:.9,accepted:8,rejected:0},
       }};
@@ -74,9 +74,14 @@ const assert=require("node:assert/strict");const path=require("node:path");
     assert.deepEqual(await page.evaluate(()=>window.requests[0]),{type:"adaptive_floor_heating/curve_memory",entity_id:"climate.living"});
     assert.equal(await card.locator("[data-learning=counts]").count(),0);
     assert.match(await panel.locator(".analysis-summary").textContent(),/학습 반영 18회제외 2회/);
-    assert.equal(await card.locator("[data-learning=current-confidence]").textContent(),"0% · 10–15분 · 표본 2개 · 표본 부족");
+    // Verify both means and keep weakest-bin evidence separate. Related: frontend/panel.js.
+    const recentScore=card.locator("[data-learning=current-confidence]");
+    assert.equal(await recentScore.textContent(),"60%");
+    assert.equal(await recentScore.getAttribute("title"),"최저 0% · 10–15분 · 표본 2개 · 표본 부족");
+    assert.ok(Math.abs(await recentScore.locator("progress").evaluate(el=>el.value)-.6)<1e-9);
     assert.equal(await card.locator("[data-learning=current-coverage]").textContent(),"3 / 4");
-    assert.equal(await card.locator("[data-learning=long-confidence]").textContent(),"80%");
+    assert.equal(await card.locator("[data-learning=long-confidence]").textContent(),"85%");
+    assert.ok(Math.abs(await card.locator("[data-learning=long-confidence] progress").evaluate(el=>el.value)-.85)<1e-9);
     assert.match(await card.locator(".learning-weighting").textContent(), /최근 반영률 35% \/ 장기 반영률 65%/);
     await card.locator("[data-learning-point='current:1']").hover();
     assert.match(await card.locator(".learning-weighting").textContent(), /최근 반영률 100% \/ 장기 반영률 0%/);
