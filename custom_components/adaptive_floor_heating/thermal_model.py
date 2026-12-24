@@ -14,6 +14,9 @@ CONFIDENCE_SAMPLE_GOAL = 10
 OUTLIER_SIGMAS = 3.0
 MAX_RESPONSE_CURVES = 24
 MAX_CURVE_POINTS = 145
+# Curve timestamps are serialized rounded to this precision; related: from_snapshot.
+CURVE_TIME_ROUNDING = 4
+CURVE_TIME_TOLERANCE = 10 ** -CURVE_TIME_ROUNDING
 
 # (minimum, maximum, minimum outlier distance, confidence scale)
 METRIC_LIMITS = {
@@ -127,8 +130,15 @@ class ThermalLearningModel:
         peak_rise = pairs[-1][1] + residual
         if not 0.3 <= peak_rise <= 10:
             return None
-        normalized = [[round(t, 4), round(rise / peak_rise, 5)] for t, rise in pairs]
-        if any(abs(fraction) > 4 for _, fraction in normalized):
+        normalized = [[round(t, CURVE_TIME_ROUNDING), round(rise / peak_rise, 5)]
+                      for t, rise in pairs]
+        # Rounding can push a timestamp just past the recorded duration; clamp it so the
+        # snapshot stays restorable. Related: from_snapshot.
+        for point in normalized:
+            if point[0] > duration:
+                point[0] = float(duration)
+        if (any(abs(fraction) > 4 for _, fraction in normalized)
+                or any(right[0] <= left[0] for left, right in zip(normalized, normalized[1:]))):
             return None
         coast = getattr(cycle, "coast_curve", None)
         coast_points = []
@@ -368,6 +378,7 @@ class ThermalLearningModel:
             curves = data["response_curves"]
             if not isinstance(curves, list) or len(curves) > MAX_RESPONSE_CURVES:
                 raise ValueError("Invalid response curve collection")
+            restored_curves = []
             for curve in curves:
                 if (not isinstance(curve, dict)
                         or set(curve) != {"duration", "points", "peak_rise", "residual", "slope", "curvature", "coast_points"}
@@ -391,12 +402,22 @@ class ThermalLearningModel:
                             or abs(value) > 20):
                         raise ValueError("Invalid response curve derivative")
                 previous = -1.0
+                validated_points = []
                 for minute, fraction in points:
                     if (isinstance(minute, bool) or not isinstance(minute, (int, float))
-                            or not isfinite(minute) or not previous < minute <= curve["duration"]
+                            or not isfinite(minute)
                             or isinstance(fraction, bool) or not isinstance(fraction, (int, float))
                             or not isfinite(fraction) or abs(fraction) > 4):
                         raise ValueError("Invalid response curve point")
+                    if minute > curve["duration"]:
+                        # Persisted points are rounded to four decimals, so a timestamp that
+                        # rounds up can exceed the unrounded duration by a tiny epsilon.
+                        if minute - curve["duration"] > CURVE_TIME_TOLERANCE:
+                            raise ValueError("Invalid response curve point")
+                        minute = curve["duration"]
+                    if not previous < minute:
+                        raise ValueError("Invalid response curve point")
+                    validated_points.append([minute, fraction])
                     previous = minute
                 if (points[0] != [0, 0]
                         or abs(points[-1][0] - curve["duration"]) > 0.01):
@@ -417,11 +438,11 @@ class ThermalLearningModel:
                             or not isfinite(fraction) or not -4 <= fraction <= 1.1):
                         raise ValueError("Invalid coast curve point")
                     previous = minute
-            restored.response_curves = [
-                {**curve, "points": [point.copy() for point in curve["points"]],
-                 "coast_points": [point.copy() for point in curve["coast_points"]]}
-                for curve in curves
-            ]
+                restored_curves.append({
+                    **curve, "points": validated_points,
+                    "coast_points": [point.copy() for point in curve["coast_points"]],
+                })
+            restored.response_curves = restored_curves
         if "off_response_profiles" in data:
             profiles = data["off_response_profiles"]
             if (not isinstance(profiles, list) or len(profiles) > MAX_OFF_PROFILES
