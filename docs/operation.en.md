@@ -143,11 +143,13 @@ The first reading within 150 seconds of departure is compared with the forecast.
 
 ## Sunrise saving
 
+> **Important:** Starting with 1.4.0, Sunrise Saving no longer schedules heating between fixed clock times. It adjusts the AUTO stop target during a daylight window based on sunrise and sunset. Previous start and end clock settings no longer apply. Check the new window under **Settings → Sunrise saving**.
+
 Heating and residual rise retain their separate models. Valid post-peak and below-target intervals contribute to shared cooling until the first rebound. A later solar confirmation trims active observations to the original rise onset. Holds already flagged for possible solar gain remain excluded.
 
 Sunrise Saving becomes active after at least ten valid regular heating runtime samples and a supported predictive stop model are available. When a Sunrise Saving cycle stops predictively, ten usable regular heating response delays allow the integration to wait from the last confirmed start until their 75th percentile (the eighth value in ascending order). The configured minimum OFF time and the last confirmed runtime multiplied by the configured factor (default 2) still apply.
 
-Enable Sunrise saving in operation settings to lower the AUTO stop target to the setpoint during the active window. Under **Settings → Sunrise saving**, choose how many minutes after sunrise to start and before sunset to stop (0–180 each, default 60). With sunrise at 07:00 and sunset at 18:00, saving applies from 08:00 until 17:00. Set both values to zero for full daylight.
+Enable Sunrise saving in operation settings to lower the AUTO stop target to the setpoint during the active window. Under **Settings → Sunrise saving**, choose how many minutes after sunrise to start and before sunset to stop (0–180 each, default 60). With sunrise at 07:00 and sunset at 18:00, saving applies from 08:00 until 17:00. Set both values to zero for full daylight. This feature does not schedule heating to start or stop at a fixed clock time.
 
 Fixed start and end times are retired. Sunrise-saving cycles contribute to the dedicated Sunrise saving heating curve in Learning Analysis.
 
