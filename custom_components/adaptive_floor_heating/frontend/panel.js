@@ -118,7 +118,7 @@ function afhStartPredictionText(start, unit, learning, english) {
   if (Number.isFinite(last?.request?.predicted_minimum) && Number.isFinite(last.actual_minimum)) {
     const pair = `${temperature(last.request.predicted_minimum)} → ${temperature(last.actual_minimum)}`;
     parts.push(english ? `Last predicted → observed minimum ${pair}` : `직전 예상 → 실제 최저 ${pair}`);
-    if (Number.isFinite(learning.mae)) {
+    if (Number.isFinite(learning.mae) && learning.comparisons>0) {
       const error = (learning.mae * factor).toFixed(2);
       parts.push(english ? `MAE ${error} ${unit} over ${learning.comparisons} starts` : `평균 절대오차 ${error} ${unit} (${learning.comparisons}회)`);
     }
@@ -146,7 +146,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.commandBusy = false;
     this.commandMessage = "";
     this.targetDirty = false;
-    this.historyHours = 6;
+    // Recorder history belongs to the dashboard. Related: test_history_frontend.cjs.
+    this.historyHours = 12;
     this.historyRows = [];
     this.historyStatus = "idle";
     this.historyRequest = 0;
@@ -157,15 +158,11 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.cyclesRequest = 0;
     this.cyclesStatus = "idle";
     this.cyclesData = null;
-    this.cyclesKind = "";
     this.cyclesAccepted = "";
     this.cyclesLimit = 30;
     this.selectedCycle = null;
     this.learningExportBusy = false;
     this.predictionExportBusy = false;
-    this.sensorRequest = 0;
-    this.sensorRows = [];
-    this.sensorHours = 6;
     this.predictionHistory = null;
     this.predictionHistoryRequest = 0;
   }
@@ -183,7 +180,89 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         * { box-sizing: border-box; }
         header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 16px; flex-wrap: wrap; padding: 12px max(24px, calc((100vw - 1280px) / 2)); background: var(--card-background-color, #fff); border-bottom: 1px solid var(--divider-color, #e1e6ec); box-shadow: 0 2px 10px rgb(0 0 0 / 4%); }
         .brand { font-weight: 600; letter-spacing: .01em; margin-right: 12px; }
-        nav { display: flex; flex-wrap: wrap; gap: 4px; }
+        /* Room options and mobile editing. Related: config_flow.py, panel.en.js. */
+        .option-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,365px),1fr)); gap:16px; }
+        .option-grid label { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; padding:9px 0; font-size:14px; }
+        .option-grid label+label { border-top:1px solid var(--divider-color,#eee); }
+        .option-grid label.changed { color:var(--primary-color,#0288d1); font-weight:600; }
+        .option-grid select { width:100%; }
+        .option-grid input { width:72px; font:inherit; color:inherit; text-align:center; background:transparent; border:1px solid var(--divider-color,#ddd); border-radius:8px; padding:9px 0; appearance:textfield; }
+        .option-grid input::-webkit-inner-spin-button { appearance:none; }
+        .option-grid small { display:block; color:var(--secondary-text-color,#657588); line-height:1.5; }
+        .option-actions { position:sticky; bottom:0; display:flex; flex-wrap:wrap; align-items:center; gap:8px; margin-top:16px; padding:12px; }
+        .option-actions span { flex:1 1 140px; }
+        .option-actions button:last-child { background:var(--primary-color,#0288d1); color:var(--text-primary-color,white); }
+        #settings button:disabled { opacity:.5; cursor:default; }
+        /* A single blue accent for option groups, even when some fields are omitted. Related: curve_api.py, test_panel_frontend.cjs. */
+        #settings { --accent:#348be5; }
+        #settings.dark { --accent:#84bdff; }
+        #settings .option-grid article {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M10 14V5a3 3 0 0 1 6 0v9a5 5 0 1 1-6 0ZM13 10v8M4 6h2M4 10h2'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid article:has([name=minimum_on_time]) {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0ZM12 7v5l4 2'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid article:has([name=home_temperature]) {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 11l9-8 9 8M5 10v11h5v-7h4v7h5V10'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid article:has([name=sensor_timeout]) {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M12 2l8 3v6q0 7-8 11-8-4-8-11V5ZM8 12l3 3 5-6'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid article:has([name=climate_low]) {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M5 3h14q2 0 2 2v14q0 2-2 2H5q-2 0-2-2V5q0-2 2-2ZM7 8h10M7 15h3M14 15h4M16 13v4'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid article:has([name=temperature_sensor]) {
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 9Q12-1 22 9M5 13q7-7 14 0M8 17q4-4 8 0M12 20v.1'/%3E%3C/svg%3E");
+        }
+        #settings .option-grid { gap:var(--panel-space); }
+        #settings h2 { margin-bottom:8px; }
+        #settings small { margin-bottom:10px; min-height:3em; word-break:keep-all; overflow-wrap:anywhere; }
+        #settings label > span:has(input) > span { min-width:26px; font-size:13px; color:var(--secondary-text-color,#657588); }
+        #settings label > span:has(input) { display:flex; gap:4px; align-items:center; font-variant-numeric:tabular-nums; }
+        #settings label button { width:38px; padding:0; font-size:19px; color:color-mix(in srgb,var(--accent) 65%,var(--ink)); }
+        #settings label button:hover:not(:disabled), #settings label.changed input { background:var(--tint); }
+        #settings label.changed :is(input,select), #settings label :focus-visible { border-color:var(--accent); }
+        #settings label :is(input,select) { min-width:0; max-width:100%; border-radius:10px; }
+        #settings .option-actions { z-index:2; border-radius:16px; box-shadow:0 -4px 18px #0001; }
+        #settings.dark .option-actions { background:#1c2532; border-color:#374557; }
+        #settings.dark .option-actions button:last-child { background:var(--accent); color:#10223b; }
+        @media(max-width:440px) { #settings article.box { padding:15px; } }
+        /* Segmented navigation and compact device actions. Related: panel.en.js, test_panel_frontend.cjs. */
+        header,.room-row { --bar-blue:#2169c9; --bar-tint:#eaf2fe; --bar-bg:var(--card-background-color,#fff); }
+        header.dark,.room-row.dark { --bar-blue:#96c5ff; --bar-tint:#273a54; --bar-bg:#1d2735; color-scheme:dark; }
+        header { background:var(--bar-bg); }
+        header nav { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:4px; padding:4px; border-radius:16px; background:var(--secondary-background-color,#eef2f8); }
+        header nav button { display:flex; align-items:center; justify-content:center; gap:7px; padding:6px 14px; font-size:14px; min-width:0; border-radius:12px; }
+        header nav button[aria-selected=true],header nav button[aria-selected=true]:hover { background:#2169c9; color:white; font-weight:600; box-shadow:0 2px 6px #135aa32b; }
+        header.dark nav button[aria-selected=true] { background:#305f99; color:white; }
+        header nav button::before { content:""; width:18px; height:18px; flex:none; background:currentColor; mask:var(--tab-icon) center/contain no-repeat; }
+        #tab-dashboard { --tab-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z'/%3E%3C/svg%3E"); }
+        #tab-prediction { --tab-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 18l7-7 4 4 7-9M14 6h7v7'/%3E%3C/svg%3E"); }
+        #tab-learning { --tab-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 6l10-4 10 4-10 4zM2 12l10 4 10-4M2 18l10 4 10-4'/%3E%3C/svg%3E"); }
+        #tab-settings { --tab-icon:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.9' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 7h5m4 0h9M3 17h9m4 0h5M12 7a2 2 0 1 1-4 0 2 2 0 1 1 4 0M16 17a2 2 0 1 1-4 0 2 2 0 1 1 4 0'/%3E%3C/svg%3E"); }
+        .room-row { display:flex; align-items:center; gap:6px; margin-bottom:var(--panel-space); padding:9px 14px; border:1px solid var(--divider-color,#dae4ef); border-radius:18px; background:var(--bar-bg); box-shadow:0 4px 14px #162d4b0a; }
+        .room-row label,.room-actions > button { display:grid; place-items:center; width:44px; height:44px; padding:0; border-radius:14px; color:var(--bar-blue); background:var(--bar-tint); flex:none; }
+        .room-row label { cursor:pointer; }
+        #room { min-width:0; padding:6px; border:0; background:var(--bar-bg); font-size:17px; font-weight:600; text-overflow:ellipsis; }
+        .room-actions { position:relative; margin-left:auto; display:flex; gap:6px; }
+        .room-actions > button { border-radius:50%; }
+        .room-actions > button:hover:not(:disabled),.room-actions > button[aria-expanded=true] { background:var(--bar-blue); color:var(--bar-bg); }
+        #dashboard .history-refresh { display:grid; place-items:center; width:44px; padding:0; border-radius:50%; color:color-mix(in srgb,var(--accent) 70%,var(--ink)); background:var(--tint); }
+        #dashboard .history-refresh svg { width:21px; height:21px; }
+        #dashboard .history-refresh:hover:not(:disabled) { background:#2169c9; color:white; }
+        .room-actions svg { width:21px; height:21px; }
+        .room-actions .learning-reset { position:absolute; top:calc(100% + 6px); right:0; z-index:2; white-space:nowrap; width:auto; padding:0 18px; border-radius:12px; background:var(--bar-bg); border:1px solid var(--divider-color,#dae4ef); box-shadow:0 6px 20px #142a4933; }
+        .room-actions .learning-reset:hover:not(:disabled) { background:var(--error-color,#b3261e); color:white; }
+        .room-row.dark .learning-reset { color:#ffaba8; }
+        @media(max-width:820px) { header nav { width:100%; } }
+        @media(max-width:540px) {
+          header nav { gap:2px; }
+          header nav button { flex-direction:column; gap:4px; padding:6px 1px; font-size:12px; overflow-wrap:anywhere; }
+          .room-row { padding:7px; gap:2px; }
+          .room-actions { gap:2px; }
+          .room-row label,.room-actions > button { width:38px; height:38px; min-height:38px; }
+          #room { font-size:15px; padding-inline:2px; }
+        }
         button { font: inherit; color: var(--secondary-text-color, #657588); border: 0; border-radius: 10px; padding: 10px 14px; background: transparent; cursor: pointer; min-height: 44px; transition: background-color .16s ease, color .16s ease, border-color .16s ease; }
         button:hover:not(:disabled) { color: var(--primary-text-color, #253549); background: var(--secondary-background-color, #edf3f8); }
         button[aria-selected="true"] { color: var(--primary-color, #03a9f4); background: var(--secondary-background-color, #edf3f8); font-weight: 600; }
@@ -192,14 +271,48 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         h1 { font-size: 26px; font-weight: 600; letter-spacing: -.02em; margin: 0 0 6px; }
         h2 { font-size: 16px; font-weight: 600; margin: 0 0 14px; }
         p { margin: 0; color: var(--secondary-text-color, #657588); font-size: 14px; line-height: 1.6; }
-        /* Make forecast outcomes scannable on narrow screens; related: renderPrediction. */
-        .prediction-highlights { display: grid; grid-template-columns: repeat(auto-fit,minmax(160px,1fr)); gap: 12px; margin: 16px 0; }
-        .prediction-highlight { padding: 16px; background: var(--secondary-background-color, #edf3f8); border-radius: 12px; }
-        .prediction-highlight strong { display: block; margin-top: 8px; font-size: 26px; font-variant-numeric: tabular-nums; }
-        #prediction summary { cursor: pointer; min-height: 44px; padding: 12px 0; }
-        .prediction-history-rows details { border-top: 1px solid var(--divider-color, #e1e6ec); margin-top: 12px; padding: 8px 0; }
-        .prediction-history-rows summary { line-height: 1.7; overflow-wrap: anywhere; }
-        .room-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; padding: 12px 14px; border: 1px solid var(--divider-color, #e1e6ec); border-radius: 12px; background: var(--card-background-color, #fff); }
+        /* Show the decision before its evidence. Related: panel.en.js, test_sensor_frontend.cjs. */
+        #prediction { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--panel-space); }
+        #prediction summary { cursor:pointer; padding:12px 0; line-height:1.5; color:var(--primary-color,#0288d1); font-size:14px; }
+        #prediction dl { gap:10px 16px; font-size:14px; font-variant-numeric:tabular-nums; }
+        #prediction :is(dd,dt,strong,p,summary) { overflow-wrap:anywhere; }
+        #prediction details { border-top:1px solid var(--divider-color,#e1e6ec); }
+        #prediction details[open] { padding-bottom:12px; }
+        #prediction details p { margin-top:10px; }
+        .prediction-summary dl,.prediction-accuracy>dl,.common-result { display:flex; flex-wrap:wrap; align-items:baseline; }
+        #prediction .prediction-summary dd,#prediction .prediction-accuracy>dl dd,.common-result dd { margin:0 auto 0 0; font-weight:600; }
+        .prediction-accuracy>dl,.common-result:not(:empty) { margin:12px 0; }
+        .decision-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:var(--panel-space); align-items:start; }
+        .decision-card .decision-result { padding:12px 14px; font-weight:600; color:var(--primary-text-color,#253549); border-left:4px solid var(--secondary-text-color,#657588); border-radius:8px; background:var(--secondary-background-color,#edf3f8); }
+        .decision-card[data-level=ready] .decision-result { border-color:var(--success-color,#43a047); }
+        .decision-card[data-level=wait] .decision-result { border-color:var(--warning-color,#ed8a3b); }
+        .decision-card[data-level=error] .decision-result { border-color:var(--error-color,#db4437); }
+        .decision-card ol { padding:0; margin:12px 0; list-style:none; counter-reset:step; }
+        .decision-card li { counter-increment:step; display:grid; grid-template-columns:24px minmax(0,1fr) minmax(0,1fr); gap:8px; align-items:center; padding:6px 0; font-size:14px; }
+        .decision-card li:before { content:counter(step); text-align:center; border-radius:50%; line-height:24px; font-size:12px; background:var(--secondary-background-color,#edf3f8); }
+        .decision-card li strong { text-align:right; font-variant-numeric:tabular-nums; }
+        .decision-card li.equation { grid-template-columns:24px minmax(0,1fr); }
+        .decision-card li.equation strong { grid-column:2; text-align:left; color:var(--primary-color,#0288d1); font-size:16px; }
+        .decision-card details+details { margin-top:0; }
+        .decision-card .prediction-highlight + p { font-size:13px; }
+        .decision-command:not(:empty),.prediction-comparison-status:not(:empty) { margin:10px 0; }
+        .prediction-highlight { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; font-size:14px; margin-top:10px; }
+        .prediction-models .box { border:0; padding:0; box-shadow:none; }
+        .prediction-models h2 { font-size:14px; margin:12px 0; }
+        .common-on svg { display:block; width:100%; margin-top:10px; }
+        .common-on text { font-size:12px; fill:var(--secondary-text-color,#657588); }
+        .common-on table { min-width:490px; }
+        .common-on .graph-legend { margin:8px 0 14px; }
+        #prediction .prediction-history-rows summary { color:inherit; display:grid; grid-template-columns:1.5fr repeat(4,1fr); gap:8px; font-variant-numeric:tabular-nums; }
+        .prediction-history-rows summary span:first-child:before { content:"▸ "; }
+        .prediction-history-rows details[open] summary span:first-child:before { content:"▾ "; }
+        .prediction-history-rows summary small { display:block; color:var(--secondary-text-color,#657588); }
+        @media(max-width:740px) {
+          .decision-grid { grid-template-columns:minmax(0,1fr); }
+          #prediction .prediction-history-rows summary { grid-template-columns:repeat(2,minmax(0,1fr)); }
+          .prediction-history-rows summary span:first-child { grid-column:1/-1; }
+          #prediction .prediction-summary dl,#prediction .prediction-accuracy>dl,#prediction .common-result:not(:empty) { display:grid; }
+        }
         select { max-width: 100%; min-height: 44px; padding: 8px 12px; font: inherit; color: var(--primary-text-color, #253549); background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #e1e6ec); border-radius: 8px; }
         .temperature { font-size: 42px; font-variant-numeric: tabular-nums; margin: 16px 0; }
         dl { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 12px; margin: 0; }
@@ -215,16 +328,157 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .command-message { margin-top: 12px; }
         .overview, .details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--panel-space); }
         .box { min-width: 0; padding: 22px; background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #e1e6ec); border-radius: var(--panel-radius); box-shadow: 0 2px 8px rgb(0 0 0 / 3%); }
-        .status-section + .status-section { border-top:1px solid var(--divider-color,#e1e6ec); margin-top:18px; padding-top:16px; }
-        .status-section h3 { margin:0 0 12px; font-size:14px; font-weight:600; }
-        .status-section dl { row-gap:18px; }
+        /* Stack live predictions above learning beside the thermostat. Related: panel.en.js, test_sensor_frontend.cjs. */
+        @media (min-width:701px) { .overview > :first-child { grid-row:span 2; } }
+        .overview .status-section { padding-block:14px 18px; }
+        .overview .status-section h2 { display:flex; align-items:center; justify-content:space-between; gap:6px; margin-bottom:6px; }
+        .status-section h2 button { color:var(--primary-color,#0288d1); font-size:13px; padding:0 4px; }
+        .status-section .phase { display:grid; grid-template-columns:auto minmax(0,1fr); align-items:center; gap:6px 12px; padding:10px 12px; background:var(--secondary-background-color,#edf3f8); border-radius:10px; }
+        .phase small { color:var(--secondary-text-color,#657588); }
+        .phase strong { text-align:right; font-size:14px; overflow-wrap:anywhere; }
+        .status-section h3 { margin:14px 0 10px; font-size:14px; }
+        .status-section dl { grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:8px 12px; font-size:14px; font-variant-numeric:tabular-nums; }
+        .status-section .accepted-counts { grid-template-columns:repeat(2,minmax(0,1fr) auto); }
+        .accepted-counts dd { font-weight:600; }
+        @media (min-width:841px), (min-width:431px) and (max-width:700px) {
+          .accepted-counts dd:nth-child(4n+2) { padding-right:16px; border-right:1px solid var(--divider-color,#e1e6ec); }
+        }
+        @media (max-width:430px), (min-width:701px) and (max-width:840px) {
+          .status-section .accepted-counts { grid-template-columns:minmax(0,1fr) auto; }
+        }
+        .status-section dt, .peak-limit-description { word-break:keep-all; overflow-wrap:anywhere; }
+        .overview .dial-settings summary { flex-wrap:wrap; }
+        .overview .peak-limit-description { font-size:12px; color:var(--secondary-text-color,#657588); }
+        .status-section dd { overflow-wrap:anywhere; }
+        .dashboard-charts > .graph { grid-column:1/-1; }
+        .graph .graph-detail { position:absolute; width:1px; height:1px; min-height:0; margin:0; overflow:hidden; clip-path:inset(50%); }
+        .history-chart .plot-tip { position:absolute; z-index:1; pointer-events:none; top:42px; max-width:90%; box-sizing:border-box; white-space:pre-line; padding:10px 14px; font-size:13px; line-height:1.6; border-radius:10px; background:var(--card-background-color,#fff); box-shadow:0 2px 12px #0003; }
+        .history-chart .plot-label { paint-order:stroke; stroke:var(--card-background-color,#fff); stroke-width:4px; stroke-linejoin:round; font-weight:600; }
         .empty { display: grid; place-items: center; min-height: 150px; text-align: center; }
+        /* Shared card palette and heading icons. Related: test_sensor_frontend.cjs, test_learning_frontend.cjs. */
+        #dashboard .overview > :first-child, #prediction [data-direction=on], #learning [data-kind=WARM_HEATING] {
+          --accent:#ef803a;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M12 2C14 7 9 8 16 13Q18 11 18 8C25 19 14 25 7 20Q1 16 7 8L8 12Q12 9 12 2ZM12 14Q6 21 12 22Q18 21 12 14Z'/%3E%3C/svg%3E");
+        }
+        #dashboard .overview > :nth-child(2), #prediction :is(.prediction-summary,[data-direction=off]), #learning [data-kind=PREDICTIVE_WARM_HEATING] {
+          --accent:#8964e9;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 19L10 12L14 16L21 9M15 9H21V15M7 2Q7 6 3 6Q7 6 7 10Q7 6 11 6Q7 6 7 2Z'/%3E%3C/svg%3E");
+        }
+        #dashboard .overview > :nth-child(3), #prediction .prediction-accuracy, #learning :is(.analysis-curves,.analysis-detail) {
+          --accent:#0da88c;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 6L12 2L22 6L12 10ZM2 12L12 16L22 12M2 18L12 22L22 18'/%3E%3C/svg%3E");
+        }
+        #dashboard .graph, #prediction .common-on, #learning [data-kind=COOLING] {
+          --accent:#348be5;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 13H6L10 4L14 20L18 11H22'/%3E%3C/svg%3E");
+        }
+        #dashboard .dashboard-charts > :nth-child(2), #prediction .prediction-comparison {
+          --accent:#e57948;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M21 13A9 9 0 1 1 3 13A9 9 0 1 1 21 13ZM12 8V13L15 15M9 1H15M19 6L21 4'/%3E%3C/svg%3E");
+        }
+        #dashboard .dashboard-charts > :nth-child(3), #learning .analysis-records {
+          --accent:#6974de;
+          --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M3 12H21M7 8V2M4 5L7 2L10 5M17 16V22M14 19L17 22L20 19'/%3E%3C/svg%3E");
+        }
+        :is(#dashboard,#prediction,#learning,#settings) :is(article.box,.analysis-stat) {
+          --surface:var(--card-background-color,#fff);
+          --ink:var(--primary-text-color,#253549);
+          --tint:color-mix(in srgb,var(--accent) 12%,var(--surface));
+          position:relative; isolation:isolate; border-radius:20px;
+          border-color:color-mix(in srgb,var(--accent) 22%,var(--surface));
+          background-image:radial-gradient(ellipse 94% 260px at 100% 0%,var(--tint),transparent),
+            linear-gradient(155deg,color-mix(in srgb,var(--accent) 5%,transparent),transparent 62%);
+          box-shadow:0 5px 18px rgb(28 44 76 / 5%);
+        }
+        /* Keep dark cards neutral and concentrate color in labels. Related: test_sensor_frontend.cjs. */
+        :is(#dashboard,#prediction,#learning,#settings).dark { color-scheme:dark; }
+        #dashboard.dark .overview > :first-child, #prediction.dark [data-direction=on], #learning.dark [data-kind=WARM_HEATING] { --accent:#ffb37a; }
+        #dashboard.dark .overview > :nth-child(2), #prediction.dark :is(.prediction-summary,[data-direction=off]), #learning.dark [data-kind=PREDICTIVE_WARM_HEATING] { --accent:#afa4ff; }
+        #dashboard.dark .overview > :nth-child(3), #prediction.dark .prediction-accuracy, #learning.dark :is(.analysis-curves,.analysis-detail) { --accent:#5cdaca; }
+        :is(#dashboard,#prediction,#learning,#settings).dark :is(article.box,.analysis-stat) {
+          --surface:color-mix(in srgb,var(--card-background-color,#202020) 58%,#1c2a40);
+          --ink:var(--primary-text-color,#edf3fa);
+          --divider-color:color-mix(in srgb,var(--surface) 85%,var(--ink));
+          --secondary-text-color:color-mix(in srgb,var(--ink) 73%,var(--surface));
+          background:linear-gradient(125deg,color-mix(in srgb,var(--accent) 5%,var(--surface)),var(--surface) 68%);
+          border-color:var(--divider-color);
+          box-shadow:0 5px 16px #0002;
+        }
+        :is(#dashboard,#prediction,#learning,#settings).dark .phase, :is(#dashboard,#prediction,#learning,#settings).dark select, :is(#dashboard,#prediction,#learning,#settings).dark input[type=number] {
+          background:color-mix(in srgb,var(--surface) 76%,#080f1b);
+          border-color:var(--divider-color);
+        }
+        #dashboard.dark h2 button { background:var(--tint); color:var(--accent); }
+        #dashboard.dark h2 button:hover { background:color-mix(in srgb,var(--accent) 22%,var(--surface)); }
+        #dashboard.dark .arc-track { stroke:var(--divider-color); }
+        #dashboard.dark .heating .arc-value, #dashboard.dark .heating .arc-handle { stroke:var(--accent); }
+        :is(#dashboard,#prediction,#learning,#settings) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2) { display:flex; align-items:center; justify-content:flex-start; gap:10px; font-size:17px; }
+        :is(#dashboard,#prediction,#learning,#settings) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2)::before {
+          content:""; flex:none; width:36px; height:36px; border-radius:12px;
+          background:var(--tint);
+        }
+        :is(#dashboard,#prediction,#learning,#settings) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2)::after {
+          content:""; position:absolute; width:36px; height:36px;
+          mask:var(--symbol) center/22px no-repeat;
+          background:color-mix(in srgb,var(--accent) 82%,var(--ink));
+        }
+        #dashboard h2 button {
+          margin-inline-start:auto; padding:0 10px; border-radius:12px;
+          background:var(--surface); color:color-mix(in srgb,var(--accent) 50%,var(--ink));
+        }
+        #dashboard .phase { background:color-mix(in srgb,var(--surface) 75%,transparent); border:1px solid var(--tint); margin-top:12px; }
+        #dashboard .phase strong, #dashboard .accepted-counts dd { color:color-mix(in srgb,var(--accent) 47%,var(--ink)); }
+        #dashboard .dial-adjust button { background:var(--tint); border:0; color:var(--ink); }
+        #dashboard .dial-target { letter-spacing:-.035em; }
+        #dashboard .dial-selectors select { border-radius:12px; }
+        #dashboard .accepted-counts dt::before { content:""; display:inline-block; width:7px; height:7px; margin-inline-end:7px; border-radius:50%; background:var(--dot,#ef803a); }
+        #dashboard .accepted-counts dt:nth-of-type(2) { --dot:#8964e9; }
+        #dashboard .accepted-counts dt:nth-of-type(3) { --dot:#348be5; }
+        #dashboard .accepted-counts dt:nth-of-type(4) { --dot:#eab32e; }
+        #dashboard .accepted-counts dt:nth-of-type(5) { --dot:#ef7769; }
+        /* Keep status and selection cues distinct from decorative accents. Related: panel.en.js. */
+        #learning [data-kind=SOLAR_GAIN] { --accent:#eab32e; }
+        #learning [data-kind=SUNRISE_HEATING] { --accent:#ef7769; }
+        :is(#prediction,#learning) :is(article.box,.analysis-stat) {
+          --label:color-mix(in srgb,var(--accent) 46%,var(--ink));
+        }
+        :is(#prediction,#learning) article.box > :is(.graph-heading,.learning-heading) > h2 { flex-wrap:wrap; }
+        #prediction .decision-card li::before, #prediction .graph-heading button, #learning .analysis-badge {
+          background:var(--tint); color:var(--label); font-weight:600;
+        }
+        #prediction :is(summary,.decision-card li.equation strong,.prediction-summary dd,.prediction-accuracy > dl dd) { color:var(--label); }
+        #prediction .decision-result { background:color-mix(in srgb,var(--surface) 80%,transparent); }
+        #prediction.dark .decision-result { background:color-mix(in srgb,var(--surface) 76%,#080f1b); }
+        #learning .analysis-stat strong { color:var(--label); font-size:16px; font-variant-numeric:tabular-nums; }
+        #learning .analysis-summary .analysis-stat:is(:hover,[aria-pressed=true]) { border-color:var(--accent); background-color:var(--tint); }
+        #learning .analysis-summary .analysis-stat[aria-pressed=true] { box-shadow:inset 0 0 0 1px var(--accent); }
+        #learning .analysis-stat[aria-pressed=true] b::before { color:var(--label); }
+        #learning .analysis-record[aria-pressed=true] { border-color:var(--accent); background:var(--tint); }
+        #learning .analysis-timeline div { border-color:var(--accent); }
+        #learning .learning-metrics progress::-webkit-progress-value { background:var(--accent); }
+        #learning .learning-metrics progress { accent-color:var(--accent); }
+        @media (max-width:440px) {
+          :is(#learning,#prediction) article.box { padding:15px; }
+        }
+        @media (hover:hover) and (prefers-reduced-motion:no-preference) {
+          :is(#dashboard,#prediction,#learning,#settings) article.box { transition:box-shadow .2s,border-color .2s; }
+          :is(#dashboard,#prediction,#learning,#settings) article.box:hover { border-color:color-mix(in srgb,var(--accent) 45%,var(--surface)); box-shadow:0 7px 22px rgb(28 44 76 / 9%); }
+          #dashboard h2 button:hover { background:var(--tint); }
+        }
+        @media(max-width:440px) {
+          #dashboard .box { padding:15px; }
+          :is(#dashboard,#prediction,#learning,#settings) :is(article.box > h2,article.box > :is(.graph-heading,.learning-heading) > h2) { font-size:15px; gap:6px; }
+          #dashboard h2 button { padding:0 6px; font-size:12px; }
+        }
         /* Dashboard chart layout. Related file: frontend/panel.js (dashboard markup). */
         .dashboard-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--panel-space); margin: var(--panel-space) 0; }
         .dashboard-charts > .box { min-width: 0; }
         .cycle-chart svg { display: block; width: 100%; }
         .cycle-chart text { fill: var(--secondary-text-color, #657588); font-size: 12px; }
         .cycle-chart .grid { stroke: var(--divider-color, #e1e6ec); }
+        /* Match runtime strokes and markers to heating. Related: test_cycle_frontend.cjs. */
+        #dashboard [data-cycle-chart="duration"] { --primary-color:#cf600d; }
+        #dashboard.dark [data-cycle-chart="duration"] { --primary-color:#ffb37a; }
         .cycle-chart .series { fill: none; stroke: var(--primary-color, #03a9f4); stroke-width: 2; }
         .cycle-chart circle { fill: var(--primary-color, #03a9f4); }
         .cycle-chart .series-setpoint { stroke: var(--warning-color, #b45f06); stroke-dasharray: 5 3; }
@@ -236,7 +490,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .cycle-chart .point-hit { fill: transparent; }
         .cycle-chart .point-value { visibility: hidden; pointer-events: none; paint-order: stroke; stroke: var(--card-background-color, #fff); stroke-width: 4px; stroke-linejoin: round; fill: var(--primary-text-color, #253549); font-weight: 700; }
         .cycle-chart .cycle-point:hover .point-value, .cycle-chart .cycle-point:focus .point-value { visibility: visible; }
-        @media (max-width: 900px) { .dashboard-charts { grid-template-columns: minmax(0, 1fr); } }
+        @media (max-width: 700px) { .dashboard-charts { grid-template-columns: minmax(0, 1fr); } }
         .graph .empty { min-height: 230px; }
         .graph-heading, .graph-legend { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
         .graph-legend { justify-content: flex-start; margin-top: 10px; font-size: 12px; color: var(--secondary-text-color, #657588); }
@@ -319,24 +573,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .controls input[data-selector]:checked::after { transform:translateX(20px); }
         .controls input[data-selector]:focus-visible { outline:2px solid var(--primary-color,#03a9f4); outline-offset:3px; }
         .dial-setting-grid select { width:100%; min-width:0; padding-inline:8px; }
-        .sensor-heading { display:grid; grid-template-columns:minmax(0,1fr) minmax(120px,auto) auto; gap:8px; align-items:center; margin-top:20px; }
-        .sensor-heading select { min-width:0; width:100%; }
-        .sensor-roles { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:8px; margin:12px 0; }
-        .sensor-roles span { display:block; padding:9px 11px; border-radius:10px; background:var(--secondary-background-color); font-size:12px; }
-        .sensor-roles b,.sensor-roles small { display:block; }
-        .sensor-roles small { margin-top:5px; color:var(--secondary-text-color); }
-        /* Mark live phases with text and theme-aware colors; related: syncSensors, test_sensor_frontend.cjs. */
-        .sensor-roles>span { border:2px solid transparent; }
-        .sensor-roles>span.is-active { border-color:var(--primary-color,#03a9f4); background:color-mix(in srgb,var(--primary-color,#03a9f4) 14%,var(--card-background-color,#fff)); }
-        .sensor-roles>span.is-error { border-color:var(--error-color,#db4437); background:color-mix(in srgb,var(--error-color,#db4437) 12%,var(--card-background-color,#fff)); }
-        .sensor-roles>span.is-complete { border-color:var(--success-color,#43a047); }
-        .sensor-roles>span.is-warning { border-color:var(--warning-color,#ed8a3b); }
-        .sensor-role-badge { display:block; font-style:normal; font-weight:600; margin-top:7px; }
-        .sensor-chart svg { display:block; width:100%; }
-        .sensor-chart text { font-size:12px; fill:var(--primary-text-color); }
-        .sensor-chart .grid { fill:none; stroke:var(--divider-color); }
-        .sensor-chart .actual { fill:none; stroke:var(--primary-color, #03a9f4); stroke-width:2; }
-        .sensor-detail,.sensor-notice { font-size:12px; }
         .learning-chart { min-width: 0; }
         .outdoor-cooling { max-width: 100%; overflow-x: auto; }
         .learning-chart svg { display: block; width: 100%; height: 260px; touch-action: pan-y; }
@@ -359,12 +595,18 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .learning-reset-dialog::backdrop { background:rgb(0 0 0 / 40%); }
         .learning-reset-dialog h2 { margin-top:0; overflow-wrap:anywhere; }
         .learning-reset-dialog form { display:flex; justify-content:flex-end; flex-wrap:wrap; gap:8px; }
-        .analysis-summary { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:var(--panel-space); margin:18px 0; }
-        .analysis-stat { padding:18px; border:1px solid var(--divider-color,#e1e6ec); border-radius:var(--panel-radius); background:var(--card-background-color,#fff); box-shadow:0 2px 8px rgb(0 0 0 / 3%); }
-        .analysis-stat h3 { margin:0 0 12px; font-size:14px; }
-        .analysis-stat strong { display:block; font-size:24px; margin:6px 0; }
-        .analysis-stat p { font-size:12px; }
-        .analysis-latest { margin:0 0 20px; padding:12px 16px; border-left:3px solid var(--warning-color,#ed8a3b); background:var(--card-background-color,#fff); overflow-wrap:anywhere; }
+        /* Link model selection and evidence across panel widths. Related: curve_api.py. */
+        .analysis-summary { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:10px; }
+        .analysis-stat { min-width:0; white-space:normal; text-align:left; color:var(--primary-text-color); padding:14px; border:1px solid var(--divider-color,#e1e6ec); border-radius:var(--panel-radius); background:var(--card-background-color,#fff); }
+        .analysis-stat[aria-pressed=true] { border-color:var(--primary-color,#03a9f4); box-shadow:inset 0 0 0 1px var(--primary-color,#03a9f4); }
+        .analysis-stat[aria-pressed=true] b::before { content:"✓ "; color:var(--primary-color,#03a9f4); }
+        .analysis-stat strong,.analysis-stat span { display:block; margin-top:6px; }
+        .analysis-stat span { font-size:12px; color:var(--secondary-text-color); }
+        .learning-metrics progress { appearance:none; display:block; margin-top:5px; width:100%; height:8px; accent-color:var(--primary-color,#03a9f4); }
+        .analysis-workspace.empty { grid-template-columns:minmax(0,1fr); place-items:stretch; text-align:start; }
+        .analysis-workspace.empty .analysis-filters { max-width:360px; }
+        .learning-metrics progress::-webkit-progress-bar { background:var(--divider-color,#e1e6ec); border-radius:4px; }
+        .learning-metrics progress::-webkit-progress-value { background:var(--primary-color,#03a9f4); border-radius:4px; }
         .analysis-workspace { display:grid; grid-template-columns:minmax(260px, .8fr) minmax(0,1.7fr); gap:var(--panel-space); align-items:start; }
         .analysis-filters { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:12px; }
         .analysis-filters label { flex:1 1 110px; font-size:12px; color:var(--secondary-text-color); }
@@ -379,17 +621,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .analysis-timeline div { border-top:3px solid var(--primary-color,#03a9f4); padding-top:8px; }
         .analysis-timeline dt { font-size:12px; }
         .analysis-timeline dd { text-align:left; font-size:12px; margin-top:6px; }
-        .prediction-summary { margin:18px 0; }
-        .prediction-summary details { margin:12px 0 18px; }
-        .prediction-summary summary { cursor:pointer; min-height:44px; padding:10px 0; color:var(--primary-color,#03a9f4); }
-        .prediction-summary details dl { margin:8px 0; }
-        .prediction-summary dl,.prediction-models dl,.prediction-comparison dl { row-gap:16px; }
-        .prediction-explanation,.prediction-comparison-status { margin-top:14px; padding:12px; border-radius:10px; background:var(--secondary-background-color,#edf3f8); }
-        .prediction-models { margin-bottom:18px; }
-        .prediction-comparison { margin-top:18px; }
-        /* Keep prediction card spacing uniform across viewports; related: predictionRoot layout below. */
-        #prediction { display:grid; gap:var(--panel-space); }
-        #prediction>.box,#prediction>.analysis-intro { margin:0; }
         .analysis-evidence { font-size:13px; margin:16px 0; }
         .analysis-subheading { font-size:14px; margin:24px 0 10px; }
         .analysis-table-wrap { max-width:100%; overflow:auto; }
@@ -402,10 +633,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .analysis-bucket-chart .grid { stroke:var(--divider-color,#e1e6ec); }
         .analysis-bucket-chart .actual { stroke:var(--primary-color,#03a9f4); stroke-width:2; fill:none; }
         .analysis-curves { margin:20px 0; }
-        /* Align learning cards and collapse the common curve by default; related: test_learning_frontend.cjs. */
+        /* Learning results and cycle evidence. Related: test_learning_frontend.cjs. */
         #learning { display:grid; gap:var(--panel-space); }
         #learning > .analysis-intro, #learning > .analysis-summary, #learning > .analysis-curves { margin:0; }
-        #learning .common-on summary h2 { display:inline; margin:0; }
         #learning details>summary { cursor:pointer; padding:12px 0; min-height:44px; }
         .analysis-technical { border-top:1px solid var(--divider-color,#e1e6ec); margin-top:12px; }
         .analysis-technical .analysis-subheading { margin-top:12px; }
@@ -417,7 +647,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         [hidden] { display: none !important; }
         .menu { display: none; }
         :host([narrow]) .menu { display: inline-flex; }
-        @media (max-width: 700px) { :host { --panel-space: 12px; --panel-radius: 14px; } header { position: static; padding: 12px 16px; gap: 8px; } .brand { flex: 1; } nav { width: 100%; overflow-x: auto; flex-wrap: nowrap; } nav button { flex: 0 0 auto; padding-inline: 12px; } main { padding: 20px 16px 28px; } .overview, .details { grid-template-columns: 1fr; } .box { padding: 18px; } .sensor-heading { grid-template-columns:repeat(2,minmax(0,1fr)); } .sensor-heading h3 { grid-column:1/-1; } .sensor-heading button { grid-column:2; justify-self:end; } }
+        @media (max-width: 700px) { :host { --panel-space: 12px; --panel-radius: 14px; } header { position: static; padding: 12px 16px; gap: 8px; } .brand { flex: 1; } nav { width: 100%; overflow-x: auto; flex-wrap: nowrap; } nav button { flex: 0 0 auto; padding-inline: 12px; } main { padding: 20px 16px 28px; } .overview, .details { grid-template-columns: 1fr; } .box { padding: 18px; } }
       </style>
       <header>
         <button class="menu" aria-label="Home Assistant 사이드바 열기">☰</button>
@@ -426,88 +656,94 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           <button id="tab-dashboard" role="tab" data-tab="dashboard" aria-controls="dashboard" aria-selected="true">대시보드</button>
           <button id="tab-prediction" role="tab" data-tab="prediction" aria-controls="prediction" aria-selected="false" tabindex="-1">예측 분석</button>
           <button id="tab-learning" role="tab" data-tab="learning" aria-controls="learning" aria-selected="false" tabindex="-1">학습 분석</button>
+          <button id="tab-settings" role="tab" data-tab="settings" aria-controls="settings" aria-selected="false" tabindex="-1">설정</button>
         </nav>
       </header>
       <main>
-        <div class="room-row"><label for="room">방 / 통합</label><select id="room" aria-label="방 / 통합 선택" disabled></select></div>
+        <div class="room-row"><label for="room" title="방 / 통합"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 10L12 3L21 10V21H15V14H9V21H3Z"/></svg></label><select id="room" aria-label="방 / 통합 선택" disabled></select></div>
         <p class="notice" role="status">항목을 불러오는 중입니다.</p>
         <section id="dashboard" role="tabpanel" aria-labelledby="tab-dashboard">
           <div class="overview">
             <article class="box"><h2>운전 제어</h2></article>
-            <article class="box"><h2>학습 상태</h2><section class="status-section"><dl><dt>현재 진행 단계</dt><dd data-value="learning">—</dd><dt>정상 학습 누적</dt><dd data-learning-summary="accepted">—</dd><dt>제외 난방 기록</dt><dd data-learning-summary="excluded">—</dd><dt>이전 학습 결과</dt><dd data-learning-summary="result">—</dd><dt>학습한 외기 범위</dt><dd data-learning-summary="outdoor-range">—</dd><dt>예상 최고점 검증</dt><dd data-learning-summary="validation">—</dd><dt>누적 예측 정확도</dt><dd data-dashboard-history="accuracy">—</dd></dl></section><section class="status-section"><h3>직전 난방 기록</h3><dl><dt>가동시간</dt><dd data-dashboard-history="duration">—</dd><dt>실측 최고 온도</dt><dd data-dashboard-history="peak">—</dd><dt>최고 온도 차이 (실측 − 예상)</dt><dd data-dashboard-history="difference">—</dd><dt>잔열 상승량</dt><dd data-dashboard-history="residual">—</dd></dl></section></article>
+            <article class="box status-section"><h2>예측 상태<button data-analysis="prediction">예측 분석 ↗</button></h2>
+              <div class="phase">
+                <small>현재 예측 상태</small><strong class="forecast-status">—</strong>
+                <small>현재 진행 단계</small><strong class="forecast-phase">—</strong>
+              </div>
+              <h3 class="forecast-heading">예측 계산 내역</h3><dl class="forecast-values"></dl>
+            </article>
+            <article class="box status-section"><h2>학습 상태<button data-analysis="learning">학습 분석 ↗</button></h2>
+              <div class="phase"><small>현재 진행 단계</small><strong data-value="learning">—</strong></div>
+              <h3>누적 학습 기록</h3><dl class="accepted-counts"></dl>
+            </article>
           </div>
           <div class="dashboard-charts">
             <article class="box graph"><h2>온도와 난방 운전</h2><div class="empty"><p>온도 이력이 연결되면 그래프가 표시됩니다.</p></div></article>
-            <article class="box sensor-observation"><div class="sensor-heading"><h2>실내 온도 변화율</h2><select class="sensor-period" aria-label="변화율 그래프 기간"><option value="6">최근 6시간</option><option value="24">최근 24시간</option></select><button class="sensor-refresh">새로고침</button></div><p class="sensor-notice" role="status">온도 이력을 불러오는 중입니다.</p><div class="sensor-chart"></div><p class="sensor-detail">보고 구간별 온도 변화율 (°C/h)</p></article>
-          </div>
-          <div class="dashboard-charts">
             <article class="box"><h2>실제 보일러 가동시간</h2><p>최근 난방 종료 20회</p><div class="cycle-chart" data-cycle-chart="duration" aria-live="polite"></div></article>
             <article class="box"><h2>온도 오차</h2><p class="cycle-legend"><span>실측 최고 온도 − 예측 최고 온도</span><span>(설정온도 + 정지 편차) − 실측 최고 온도</span></p><div class="cycle-chart" data-cycle-chart="difference" aria-live="polite"></div></article>
           </div>
         </section>
         <section id="prediction" role="tabpanel" aria-labelledby="tab-prediction" hidden>
-          <div class="analysis-intro"><div><button class="prediction-download">예측 진단 JSON 다운로드</button><p class="prediction-download-status" role="status"></p></div></div>
-          <article class="box prediction-graph"><div class="graph-heading"><h2>예측 운전 그래프</h2><div class="control-row"><select class="history-period" aria-label="예측 그래프 기간"><option value="6">최근 6시간</option><option value="24">최근 24시간</option></select><button class="history-refresh">새로고침</button></div></div><p class="history-notice" role="status"></p><div class="history-chart"></div><div class="graph-legend"><span><i class="swatch"></i>실내 온도</span><span><i class="swatch target"></i>목표온도</span><span><i class="swatch heater"></i>히터 ON 확인</span><span><i class="swatch forecast"></i>지금 OFF 시 잔열 예측</span><span><i class="swatch learned"></i>학습 커브 예상</span></div><p class="graph-detail">그래프를 가리키거나 터치하면 시각별 관측과 예측값을 확인할 수 있습니다.</p></article>
-          <article class="box prediction-summary"><h2>현재 예측 상태</h2><dl><dt>예측 상태</dt><dd data-prediction="status">—</dd><dt>예측 운전 모드</dt><dd data-prediction="mode">—</dd><dt>현재 진행 단계</dt><dd data-prediction="observation">—</dd><dt>예상 총 가동시간</dt><dd data-prediction="live-runtime">예측 대기</dd></dl><details class="runtime-details"><summary>가동시간 계산 근거</summary><dl data-runtime-details></dl><p>정상 사이클의 가동시간과 실제 최고온도 상승량을 비교해 목표에 필요한 총 가동시간을 추정합니다.</p></details><dl><dt>최종 예상 최고온도</dt><dd data-prediction="live-peak">예측 대기</dd></dl><details class="peak-details"><summary>난방 최고점 예측 계산 방식</summary><div class="prediction-additive"></div></details><p class="prediction-explanation" role="status"></p></article>
-          <div class="details prediction-models">
-            <article class="box"><h2>가동시간 기반 예측 OFF</h2><dl><dt>예상 최고온도</dt><dd data-prediction="curve-peak">—</dd><dt>목표까지 필요 가동</dt><dd data-prediction="required-runtime">—</dd><dt>학습 상승 지연</dt><dd data-prediction="learned-lag">—</dd><dt>외기 조건 모델</dt><dd data-prediction="outdoor-bucket">—</dd><dt>Peak 검증 점수</dt><dd data-prediction="curve-confidence">—</dd><dt>완료 비교 표본</dt><dd data-prediction="comparison-count">0</dd><dt>최근 예측 시각</dt><dd data-prediction="curve-time">—</dd><dt>판정 상태</dt><dd data-prediction="curve-reason">—</dd></dl></article>
-            <article class="box prediction-evidence"><h2>가동시간 학습 근거</h2><dl><dt>완료 학습 사이클</dt><dd data-prediction="accepted-cycles">—</dd><dt>예측 최소 표본</dt><dd data-prediction="rejected-cycles">3회</dd><dt>학습 내용</dt><dd data-prediction="learning-reason">—</dd></dl></article>
+          <article class="box prediction-summary">
+            <h2>현재 운전 상태</h2>
+            <dl><dt>예측 상태</dt><dd data-prediction="status">—</dd><dt>현재 진행 단계</dt><dd data-prediction="observation">—</dd>
+              <dt>제어 상태</dt><dd class="decision-control">—</dd></dl>
+            <button class="prediction-download">예측 진단 JSON 다운로드</button><p class="prediction-download-status" role="status"></p>
+          </article>
+          <div class="decision-grid">
+            <article class="box decision-card" data-direction="on">
+              <h2>예측 ON · 난방 시작</h2><p class="decision-result"></p>
+              <ol></ol><p class="decision-command"></p>
+              <details><summary>시작 판단 근거</summary>
+                <dl><dt>예측 ON 설정</dt><dd data-prediction="mode"></dd></dl>
+                <p data-prediction="start-evidence"></p>
+              </details>
+            </article>
+            <article class="box decision-card" data-direction="off">
+              <h2>예측 OFF · 난방 종료</h2><p class="decision-result"></p>
+              <ol></ol><p class="decision-command"></p>
+              <details><summary>종료 판단 근거</summary>
+                <dl><dt>이번 난방의 OFF 모델</dt><dd data-prediction="active-off-model"></dd><dt>정지 판단</dt><dd data-prediction="off-decision"></dd></dl>
+                <div class="prediction-highlight"><span data-prediction-label="live-runtime"></span><strong data-prediction="live-runtime"></strong></div>
+                <div class="prediction-highlight"><span>예상 최고 온도</span><strong data-prediction="live-peak"></strong></div>
+                <div class="prediction-highlight"><span>현재 예정 종료</span><strong data-prediction="planned-end"></strong></div>
+                <p class="prediction-explanation" role="status"></p>
+              </details>
+              <details class="runtime-details"><summary>가동시간 계산 근거</summary><dl data-runtime-details></dl></details>
+              <details class="peak-details"><summary>난방 최고점 예측 계산 방식</summary><div class="prediction-additive"></div></details>
+              <details class="prediction-technical"><summary>예측 검증과 상세 정보</summary>
+                <div class="prediction-models">
+                  <section class="box"><h2>예측 검증</h2><dl><dt>최근 예측 비교 점수</dt><dd data-prediction="curve-confidence"></dd><dt>최근 예측 비교 횟수</dt><dd data-prediction="comparison-count"></dd><dt>최근 예측 시각</dt><dd data-prediction="curve-time"></dd></dl></section>
+                  <section class="prediction-evidence"><h2>난방 예약</h2><dl></dl></section>
+                </div>
+                <p>가동시간 기반 예측 OFF에는 난방 시간과 정지 후 최고온도가 확인된 유효 사이클이 최소 3회 필요합니다.</p>
+              </details>
+            </article>
           </div>
-          <article class="box prediction-accuracy"><h2>누적 예측 정확도</h2><dl><dt>전체 평균 절대 오차</dt><dd data-accuracy="mae">비교 기록 없음</dd><dt>전체 비교 횟수</dt><dd data-accuracy="count">0회</dd></dl><p>저장된 모든 비교 회차의 |예상 − 실제| 평균입니다. 0에 가까울수록 정확합니다. 기록 기능 추가 이후부터 누적하며, 예측값 없는 회차는 제외합니다.</p></article>
-          <article class="box prediction-comparison"><h2>이전 난방 예측 이력</h2><p>자체 저장된 최근 난방 5회 · 오차 = 예상 − 실제</p><p class="prediction-comparison-status" role="status"></p><div class="prediction-history-rows"></div><button class="prediction-history-refresh">새로고침</button></article>
+          <article class="box common-on">
+            <div class="graph-heading"><h2>공통 난방 곡선</h2><button class="learning-refresh">새로고침</button></div>
+            <p class="common-notice" role="status"></p>
+            <div class="common-on-content"></div>
+            <dl class="common-result"></dl>
+          </article>
+          <article class="box prediction-accuracy"><h2>누적 예측 정확도</h2>
+            <dl><dt>전체 평균 절대 오차</dt><dd data-accuracy="mae">—</dd><dt>전체 비교 횟수</dt><dd data-accuracy="count">—</dd></dl>
+            <details><summary>모델별 비교 및 정지 결과</summary><dl class="model-scores"></dl><p>저장된 모든 비교 회차의 |예상 − 실제| 평균입니다. 0에 가까울수록 정확합니다. 기록 기능 추가 이후부터 누적하며, 예측값 없는 회차는 제외합니다.</p></details>
+          </article>
+          <article class="box prediction-comparison">
+            <div class="graph-heading"><h2>이전 난방 예측 이력</h2><button class="prediction-history-refresh">새로고침</button></div>
+            <p>자체 저장된 최근 난방 5회 · 오차 = 예상 − 실제</p><p class="history-retention" hidden></p>
+            <p class="prediction-comparison-status" role="status"></p>
+            <details class="previous-stop"><summary>직전 난방 기록</summary>
+              <dl><dt>마지막 정지 예측 모델</dt><dd data-prediction="last-off-model"></dd><dt>마지막 정지 예측</dt><dd data-prediction="last-off-decision"></dd></dl>
+              <dl><dt>누적 예측 정확도</dt><dd data-dashboard-history="accuracy">—</dd><dt>난방 구간</dt><dd data-dashboard-history="period">—</dd><dt>학습 반영</dt><dd data-dashboard-history="result">—</dd><dt>시작 → 정지</dt><dd data-dashboard-history="change">—</dd><dt>당시 예상 최고 온도</dt><dd data-dashboard-history="forecast">—</dd><dt>가동시간</dt><dd data-dashboard-history="duration">—</dd><dt>실측 최고 온도</dt><dd data-dashboard-history="peak">—</dd><dt>최고 온도 차이 (실측 − 예상)</dt><dd data-dashboard-history="difference">—</dd><dt>잔열 상승량</dt><dd data-dashboard-history="residual">—</dd></dl>
+            </details>
+            <div class="prediction-history-rows"></div>
+          </article>
         </section>
         <section id="learning" role="tabpanel" aria-labelledby="tab-learning" hidden></section>
+        <section id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden></section>
       </main>`;
-    // Group each forecast value once and keep supporting evidence expandable; related: runtime.py.
-    const predictionRoot = this.shadowRoot.querySelector("#prediction");
-    // Explain runtime learning eligibility; related: runtime.py, curve_storage.py.
-    const learningMinimum = document.createElement("p");
-    learningMinimum.textContent = "가동시간 기반 예측 OFF에는 난방 시간과 정지 후 최고온도가 확인된 유효 사이클이 최소 3회 필요합니다.";
-    predictionRoot.querySelector(".prediction-evidence").append(learningMinimum);
-    const summary = predictionRoot.querySelector(".prediction-summary");
-    const onStatus = summary.querySelector('[data-prediction="mode"]');
-    onStatus.previousElementSibling.textContent = "예측 ON 설정";
-    onStatus.insertAdjacentHTML("afterend", '<dt>예측 ON 판단</dt><dd data-prediction="start-evidence">—</dd><dt>이번 난방의 OFF 모델</dt><dd data-prediction="active-off-model">—</dd><dt>정지 판단</dt><dd data-prediction="off-decision">—</dd><dt>마지막 정지 예측 모델</dt><dd data-prediction="last-off-model">—</dd><dt>마지막 정지 예측</dt><dd data-prediction="last-off-decision">—</dd>');
-    summary.querySelector("h2").textContent = "이번 난방 예측";
-    const highlights = document.createElement("div");
-    highlights.className = "prediction-highlights";
-    for (const [key, label] of [["live-peak", "예상 최고 온도"], ["live-runtime", "예상 총 가동시간"]]) {
-      const value = summary.querySelector(`[data-prediction="${key}"]`);
-      value.previousElementSibling.remove();
-      const tile = document.createElement("div"), title = document.createElement("p"), amount = document.createElement("strong");
-      tile.className = "prediction-highlight";
-      title.dataset.predictionLabel = key;
-      title.textContent = label;
-      amount.dataset.prediction = key;
-      amount.textContent = "예측 대기";
-      value.remove();
-      tile.append(title, amount);
-      highlights.append(tile);
-    }
-    summary.insertBefore(highlights, summary.querySelector(".runtime-details"));
-    const planned = document.createElement("div");
-    planned.className = "prediction-highlight";
-    planned.innerHTML = '<p>현재 예정 종료</p><strong data-prediction="planned-end">해당 없음</strong>';
-    highlights.append(planned);
-    predictionRoot.insertBefore(summary, predictionRoot.querySelector(".prediction-graph"));
-    const models = predictionRoot.querySelector(".prediction-models");
-    const evidence = document.createElement("details");
-    evidence.className = "box prediction-technical";
-    const evidenceTitle = document.createElement("summary");
-    evidenceTitle.textContent = "예측 검증과 상세 정보";
-    evidence.append(evidenceTitle, models);
-    const scoreNote = document.createElement("p");
-    scoreNote.textContent = "최근 비교는 예측 당시 모델의 보정 이력입니다. 장기 학습으로 제어한 회차를 포함한 결과는 아래 모델별 누적 예측 정확도에서 확인할 수 있습니다.";
-    evidence.append(scoreNote);
-    predictionRoot.insertBefore(evidence, predictionRoot.querySelector(".prediction-accuracy"));
-    predictionRoot.querySelector(".prediction-comparison h2 + p").insertAdjacentHTML("afterend", '<p class="history-retention" hidden></p>');
-    for (const key of ["curve-peak", "required-runtime", "learned-lag", "outdoor-bucket", "curve-reason"]) {
-      const value = models.querySelector(`[data-prediction="${key}"]`);
-      value?.previousElementSibling?.remove();
-      value?.remove();
-    }
-    models.querySelector('[data-prediction="curve-confidence"]').previousElementSibling.textContent = "최근 예측 비교 점수";
-    models.querySelector('[data-prediction="comparison-count"]').previousElementSibling.textContent = "최근 예측 비교 횟수";
     this.shadowRoot.querySelector(".menu").addEventListener("click", () => {
       this.dispatchEvent(new Event("hass-toggle-menu", { bubbles: true, composed: true }));
     });
@@ -610,21 +846,33 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       grid.before(settings); settings.append(grid,note);
     });
     // History stays read-only and uses the same selected Climate; related: climate.py.
-    const graphMarkup = `<div class="graph-heading"><h2>온도와 난방 운전</h2><div class="control-row"><select class="history-period" aria-label="그래프 기간"><option value="6">최근 6시간</option><option value="24">최근 24시간</option></select><button class="history-refresh">새로고침</button></div></div><p class="history-notice" role="status"></p><div class="history-chart"></div><div class="graph-legend"><span><i class="swatch"></i>실내 온도</span><span><i class="swatch target"></i>목표온도</span><span><i class="swatch heater"></i>히터 ON 확인</span></div><p class="graph-detail">그래프를 가리키거나 터치하면 해당 시각의 기록을 확인할 수 있습니다.</p>`;
+    this.shadowRoot.querySelectorAll("[data-analysis]").forEach(button => {
+      button.onclick = () => {
+        this.selectTab(button.dataset.analysis);
+        this.shadowRoot.getElementById("tab-"+button.dataset.analysis).focus();
+      };
+    });
+    const graphMarkup = `<div class="graph-heading"><h2>온도와 난방 운전</h2><div class="control-row"><select class="history-period" aria-label="그래프 기간"><option value="12">최근 12시간</option><option value="24">최근 24시간</option></select><button class="history-refresh">새로고침</button></div></div><p class="history-notice" role="status"></p><div class="history-chart"></div><div class="graph-legend"><span><i class="swatch"></i>실내 온도</span><span><i class="swatch target"></i>목표온도</span><span><i class="swatch heater"></i>히터 ON 확인</span></div><p class="graph-detail">그래프를 가리키거나 터치하면 해당 시각의 기록을 확인할 수 있습니다.</p>`;
     this.shadowRoot.querySelector("#dashboard .graph").innerHTML = graphMarkup;
     this.shadowRoot.querySelectorAll(".history-period").forEach(select => select.addEventListener("change", () => {
       this.historyHours = Number(select.value);
       this.syncHistory();
     }));
     this.shadowRoot.querySelectorAll(".history-refresh").forEach(button => button.addEventListener("click", () => this.loadHistory()));
-    this.shadowRoot.querySelector(".sensor-period").addEventListener("change", event => {
-      this.sensorHours=Number(event.target.value);this.sensorDiscovery=null;this.syncSensors();
-    });
-    this.shadowRoot.querySelector(".sensor-refresh").addEventListener("click", () => this.loadSensorHistory());
-    const learningMarkup = `<div class="learning-heading"><h2>학습 커브</h2><select class="learning-kind" aria-label="학습 커브 종류"><option value="WARM_HEATING" selected>Warm</option><option value="PREDICTIVE_WARM_HEATING">Predictive Warm</option><option value="COOLING">Cooling</option><option value="SOLAR_GAIN">일출 자연 상승</option><option value="SUNRISE_HEATING">일출 절약 난방</option></select><button class="learning-refresh">새로고침</button></div><p class="learning-notice" role="status"></p><dl class="learning-metrics"><dt>승인 / 제외 사이클</dt><dd data-learning="counts">—</dd><dt>Current 신뢰도</dt><dd data-learning="current-confidence">—</dd><dt>Long-term 신뢰도</dt><dd data-learning="long-confidence">—</dd></dl><div class="learning-chart"></div><div class="graph-legend"><span><i class="swatch"></i>Current</span><span><i class="swatch target"></i>Long-term</span></div><p class="learning-detail">5분 구간별 온도 변화량 · 누락 구간은 연결하지 않습니다.</p>`;
+    // Present one selected curve and its evidence. Related: curve_api.py, panel.en.js.
+    const learningMarkup = `<div class="learning-heading"><h2></h2></div>
+      <p class="learning-notice" role="status"></p>
+      <dl class="learning-metrics">
+        <dt>최근 커브 최저 신뢰도</dt><dd data-learning="current-confidence"></dd>
+        <dt>표본 3개 이상 / 연속 기록 구간</dt><dd data-learning="current-coverage"></dd>
+        <dt>장기 커브 최저 신뢰도</dt><dd data-learning="long-confidence"></dd>
+      </dl>
+      <div class="learning-chart"></div>
+      <div class="graph-legend"><span><i class="swatch"></i>최근 학습</span><span><i class="swatch target"></i>장기 학습</span></div>
+      <p class="learning-detail"></p>`;
     // Build a complete investigation surface; all stored text is rendered via textContent below.
     // Related: curve_api.py authenticated cycle reads and curve_storage.py schema-five evidence.
-    this.shadowRoot.querySelector("#learning").innerHTML = `<div class="analysis-intro"><div><button class="learning-download">학습 데이터 JSON 다운로드</button><p class="learning-download-status" role="status"></p></div></div><div class="analysis-summary"></div><p class="analysis-latest"></p><div class="analysis-workspace"><article class="box analysis-records"><div class="learning-heading"><h2>사이클 기록</h2><button class="analysis-refresh">새로고침</button></div><div class="analysis-filters"><label>종류<select class="analysis-kind"><option value="">전체</option><option value="WARM_HEATING">Warm</option><option value="PREDICTIVE_WARM_HEATING">Predictive Warm</option><option value="COOLING">Cooling</option><option value="SOLAR_GAIN">일출 자연 상승</option><option value="SUNRISE_HEATING">일출 절약 난방</option></select></label><label>학습 결과<select class="analysis-accepted"><option value="">전체</option><option value="false">제외</option><option value="true">승인</option></select></label><label>조회 개수<select class="analysis-limit"><option value="30">최근 30건</option><option value="100">최근 100건</option></select></label></div><p class="analysis-notice" role="status"></p><p class="analysis-count"></p><div class="analysis-list"></div><p class="cycle-note">Heating과 Cooling은 같은 운전에서도 별도 기록입니다. 진행 중인 사이클은 종료 후 표시됩니다.</p></article><article class="box analysis-detail"><h2>사이클 상세</h2><div class="analysis-detail-body"><p>기록을 선택해 주세요.</p></div></article></div><article class="box analysis-curves">${learningMarkup}</article>`;
+    this.shadowRoot.querySelector("#learning").innerHTML = `<div class="analysis-intro"><div><button class="learning-download">학습 데이터 JSON 다운로드</button><p class="learning-download-status" role="status"></p></div></div><div class="analysis-summary"></div><div class="analysis-workspace"><article class="box analysis-records"><div class="learning-heading"><h2>사이클 기록</h2><button class="analysis-refresh">새로고침</button></div><div class="analysis-filters"><label>학습 결과<select class="analysis-accepted"><option value="">전체</option><option value="false">제외</option><option value="true">학습 반영</option></select></label><label>조회 개수<select class="analysis-limit"><option value="30">최근 30건</option><option value="100">최근 100건</option></select></label></div><p class="analysis-notice" role="status"></p><p class="analysis-count"></p><div class="analysis-list"></div><p class="cycle-note">Heating과 Cooling은 같은 운전에서도 별도 기록입니다. 진행 중인 사이클은 종료 후 표시됩니다.</p></article><article class="box analysis-detail"><h2>사이클 상세</h2><div class="analysis-detail-body"><p>기록을 선택해 주세요.</p></div></article></div><article class="box analysis-curves">${learningMarkup}</article>`;
     // Present counts once, then model state and historical evidence; related: curve_api.py and frontend tests.
     const learningRoot=this.shadowRoot.querySelector("#learning"),curveBox=learningRoot.querySelector(".analysis-curves");
     learningRoot.querySelector(".analysis-count").insertAdjacentHTML("afterend", '<p class="cycle-retention" hidden></p>');
@@ -637,7 +885,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       <form method="dialog"><button value="cancel" autofocus>취소</button><button class="learning-reset-confirm" value="reset">학습 리셋 실행</button></form>
     </dialog>`);
     const resetDialog = learningRoot.querySelector(".learning-reset-dialog");
-    learningRoot.querySelector(".learning-reset").addEventListener("click", () => this.confirmLearningReset());
     resetDialog.addEventListener("close", () => {
       if (resetDialog.open) return;
       const request = this.learningResetConfirmation;
@@ -646,7 +893,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     });
     learningRoot.querySelector(".analysis-workspace").before(curveBox);
     // Present the ON-only aggregate without changing prediction or control; related: curve_api.py.
-    curveBox.insertAdjacentHTML("afterend", '<article class="box common-on"><details><summary><h2>공통 난방 곡선</h2></summary><p>장기 곡선 참고값은 초기값 하나로 평균에 반영하며 ON 관측 횟수에는 포함하지 않습니다.</p><p>난방 예측이나 정지 제어에는 사용하지 않습니다.</p><div class="common-on-content"></div></details></article>');
+
     // Keep the regular actions together and expose retries only on query failures.
     // Related: refreshVisibleLearning, loadCycles and test_learning_frontend.cjs.
     const actions = learningRoot.querySelector(".analysis-intro>div:last-child");
@@ -661,26 +908,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     retry.textContent = "다시 시도";
     retry.hidden = true;
     actions.append(retry);
-    learningRoot.querySelector(".learning-refresh").remove();
-    curveBox.querySelector("[data-learning=counts]").previousElementSibling.remove();
-    curveBox.querySelector("[data-learning=counts]").remove();
     const modelState=document.createElement("details");modelState.className="analysis-model-state";
     modelState.innerHTML='<summary>현재 모델의 장기 학습 반영 근거</summary><div class="analysis-model-evidence"></div>';
     curveBox.append(modelState);
-    learningRoot.querySelector(".analysis-latest").remove();
-    for(const option of learningRoot.querySelectorAll("option")) {
-      if(option.value==="WARM_HEATING")option.textContent="일반 난방";
-      if(option.value==="PREDICTIVE_WARM_HEATING")option.textContent="예측 시작 난방";
-      if(option.value==="COOLING")option.textContent="냉각";
-      if(option.value==="true")option.textContent="학습 반영";
-    }
-    for(const label of curveBox.querySelectorAll("dt,.graph-legend span"))for(const text of [...label.childNodes])if(text.nodeType===Node.TEXT_NODE)text.textContent=text.textContent.replace("Current 신뢰도","최근 커브 최저 신뢰도").replace("Long-term 신뢰도","장기 커브 최저 신뢰도").replace("Current","최근 학습").replace("Long-term","장기 학습");
-    // Show recent coverage alongside confidence; related: curve_memory.py, curve_api.py.
-    const coverageLabel=document.createElement("dt"), coverageValue=document.createElement("dd");
-    coverageLabel.textContent="표본 3개 이상 / 연속 기록 구간";
-    coverageValue.dataset.learning="current-coverage";
-    curveBox.querySelector("[data-learning=current-confidence]").after(coverageLabel,coverageValue);
-    const learningScoreNote=document.createElement("p");learningScoreNote.textContent="커브 점수는 학습 근거의 안정성을 나타내며 예측 정확도가 아닙니다.";curveBox.querySelector(".learning-metrics").after(learningScoreNote);
+    modelState.querySelector("summary").insertAdjacentHTML("afterend","<p>커브 점수는 학습 근거의 안정성을 나타내며 예측 정확도가 아닙니다.</p>");
     retry.addEventListener("click", () => {
       if (["error", "unavailable"].includes(this.learningStatus)) this.loadLearning();
       if (["error", "unavailable"].includes(this.cyclesStatus)) this.loadCycles();
@@ -688,23 +919,33 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.shadowRoot.querySelector(".learning-download").addEventListener("click",()=>this.downloadLearningData());
     this.shadowRoot.querySelector(".prediction-download").addEventListener("click",()=>this.downloadPredictionData());
     this.shadowRoot.querySelector(".prediction-history-refresh").addEventListener("click",()=>this.loadPredictionHistory());
-    for(const [selector,field] of [[".analysis-kind","cyclesKind"],[".analysis-accepted","cyclesAccepted"],[".analysis-limit","cyclesLimit"]]){
+    for(const [selector,field] of [[".analysis-accepted","cyclesAccepted"],[".analysis-limit","cyclesLimit"]]){
       this.shadowRoot.querySelector(selector).addEventListener("change",event=>{this[field]=field==="cyclesLimit"?Number(event.target.value):event.target.value;this.selectedCycle=null;this.loadCycles();});
     }
-    this.shadowRoot.querySelectorAll(".learning-kind").forEach(select => select.addEventListener("change", () => {
-      this.learningKind = select.value;
+    // Use a single selection for curve memory and paged history. Related: curve_api.py.
+    learningRoot.querySelector(".analysis-summary").addEventListener("click", event => {
+      const kind = event.target.closest(".analysis-stat")?.dataset.kind;
+      if (!kind || kind === this.learningKind) return;
+      this.learningKind = kind;
+      this.selectedCycle = null;
+      modelState.open = false;
       this.drawLearning();
-    }));
+      this.loadCycles();
+    });
     this.shadowRoot.querySelectorAll(".learning-refresh").forEach(button => button.addEventListener("click", () => this.loadLearning()));
     // Share right-aligned actions across tabs; related: panel.en.js and download/reset handlers.
     const roomActions = document.createElement("div");
     roomActions.className = "room-actions";
-    roomActions.style.cssText = "margin-left:auto;display:flex;align-items:center;gap:4px;flex-wrap:wrap";
     const refresh = document.createElement("button");
     refresh.className = "panel-refresh";
     refresh.setAttribute("aria-label", "새로고침");
     refresh.title = "새로고침";
     refresh.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M17.65 6.35A7.95 7.95 0 0 0 12 4a8 8 0 1 0 7.75 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4z"/></svg>';
+    // Reuse the toolbar glyph without changing the chart's refresh handler. Related: panel.en.js, test_history_frontend.cjs.
+    const historyRefresh = this.shadowRoot.querySelector("#dashboard .history-refresh");
+    historyRefresh.setAttribute("aria-label", refresh.title);
+    historyRefresh.title = refresh.title;
+    historyRefresh.replaceChildren(refresh.querySelector("svg").cloneNode(true));
     refresh.addEventListener("click", () => this.refreshPanelData());
     const predictionDownload = this.shadowRoot.querySelector(".prediction-download");
     for (const [button, label] of [[download,"학습 데이터 JSON 다운로드"],[predictionDownload,"예측 진단 JSON 다운로드"]]) {
@@ -712,11 +953,45 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       button.title = label;
       button.innerHTML = '<svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M19 9h-4V3H9v6H5l7 7zM5 18v3h14v-3z"/></svg>';
     }
-    roomActions.append(refresh, predictionDownload, download, this.shadowRoot.querySelector(".learning-reset"));
+    // Disclose reset separately and keep the existing confirmation. Related: test_learning_frontend.cjs.
+    const more = document.createElement("button");
+    more.className = "room-more";
+    more.title = "학습 더보기";
+    more.setAttribute("aria-label", more.title);
+    more.innerHTML = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>';
+    const reset = this.shadowRoot.querySelector(".learning-reset");
+    reset.id = "room-reset";
+    more.setAttribute("aria-controls", reset.id);
+    this.setResetOpen = open => {
+      more.setAttribute("aria-expanded", String(open));
+      reset.hidden = !open;
+    };
+    more.addEventListener("click", () => this.setResetOpen(reset.hidden));
+    roomActions.addEventListener("keydown", event => {
+      if (event.key === "Escape" && !reset.hidden) {
+        this.setResetOpen(false);
+        more.focus();
+      }
+    });
+    for (const type of ["focusin","pointerdown"]) this.shadowRoot.addEventListener(type, event => {
+      if (!reset.hidden && !more.contains(event.target) && !reset.contains(event.target)) this.setResetOpen(false);
+    });
+    reset.addEventListener("click", () => {
+      this.setResetOpen(false);
+      more.focus();
+      this.confirmLearningReset();
+    });
+    roomActions.append(refresh, predictionDownload, download, more, reset);
     this.shadowRoot.querySelector(".room-row").append(roomActions);
     this.syncRoomActions();
     this.startGraphLifecycle();
     this.shadowRoot.getElementById("room").addEventListener("change", (event) => {
+      // Protect pending edits across room switches. Related: drawOptions, curve_api.py.
+      if (this.optionsView?.dirty && (this.optionsView.busy || !window.confirm(this.panelEnglish
+          ? "Discard unsaved settings and switch rooms?" : "저장하지 않은 설정을 버리고 방을 변경할까요?"))) {
+        event.target.value = this.selectedEntry;
+        return;
+      }
       this.selectedEntry = event.target.value;
       this.commandMessage = "";
       this.renderState();
@@ -729,6 +1004,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   // Related: climate.py unique IDs and panel.py local custom-panel registration.
   set hass(value) {
     this._hass = value;
+    // Follow the selected HA theme independently of OS preferences. Related: test_sensor_frontend.cjs.
+    for (const tab of this.shadowRoot.querySelectorAll("header,.room-row,#dashboard,#prediction,#learning,#settings")) {
+      tab.classList.toggle("dark", Boolean(value?.themes?.darkMode));
+    }
     this.syncPanelLanguage();
     if (value?.connection?.connected === false) {
       this.disconnectedCallback();
@@ -806,8 +1085,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.panelEnglish = undefined;
     this.shadowRoot.querySelector(".learning-reset-dialog")?.close("cancel");
     this.learningResetResult = null;
-    this.sensorRequest += 1; this.sensorKey=null; this.sensorRows=[]; this.sensorStatus="idle";
-    this.drawSensorHistory();
     this.generation += 1;
     this.unsubscribeRegistry?.();
     this.unsubscribeRegistry = null;
@@ -894,6 +1171,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       room.replaceChildren(...options.map((item) => new Option(item.label, item.value)));
     }
     room.value = this.selectedEntry || "";
+    this.syncOptions();
     room.disabled = !entries.length || this.commandBusy;
     const entry = entries.find((item) => item.unique_id === this.selectedEntry);
     const state = entry && states[entry.entity_id];
@@ -911,9 +1189,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       mode: unavailable ? "확인 불가" : ({off:"OFF",heat:"HEAT",auto:"AUTO"}[state.state] || state.state),
       preset: unavailable ? "확인 불가" : ({home:"재실",away:"외출"}[attrs.preset_mode] || "—"),
       prediction: unavailable ? "확인 불가" : (this.selector("prediction_mode")?.state.state === "on" ? "예측 ON 켜짐" : "예측 ON 꺼짐"),
-      observation: unavailable ? "확인 불가" : ({idle:"대기",heating_delay:"가동 후 온도 반응 대기",heating_response:"가동 중 온도 상승 관측",response_wait:"정지 후 지연 반응 대기",residual_rising:"정지 후 잔열 상승 관측",peak_confirming:"최고점 확인 중",cooling:"최고점 이후 냉각 관측",fault:"관측 오류"}[this.diagnosticSensorValue("observation_status")] || "확인 불가"),
       learning: unavailable ? "확인 불가" : ({idle:"대기",heating:"난방 곡선 관측 중",post_heat_rise:"정지 후 잔열 관측 중",cooling:"최고점 이후 냉각 관측 중",applied:"학습 반영 완료",excluded:"표본 제외",storage_error:"학습 저장 오류"}[this.diagnosticSensorValue("learning_status")] || "확인 불가"),
-      predictionStatus: unavailable ? "확인 불가" : ({idle:"대기",inactive:"예측 운전 비활성",fault:"오류",minimum_on:"최소 가동 시간 대기",insufficient_reports:"온도 관측 수집 중",insufficient_evidence:"예측 근거 부족",ready:"예측 가능",waiting_peak:"정지 후 최고점 확인 중",completed:"관측 완료"}[this.diagnosticSensorValue("prediction_status")] || "확인 불가"),
       heater: unavailable ? "확인 불가" : bool(attrs.heater_confirmed_on, "ON 확인", "OFF 확인"),
       pending: unavailable ? "확인 불가" : attrs.heater_command_pending === true ? "ON 확인 대기" : attrs.heater_command_pending === false ? "OFF 확인 대기" : attrs.heater_command_pending === null ? "없음" : "확인 불가",
       control: unavailable ? "확인 불가" : ({OFF:"정지",STARTUP:"시작 대기",HEATING:"난방 중",IDLE:"대기",FAULT:"오류 잠금",WAIT_MIN_ON:"최소 ON 대기",WAIT_MIN_OFF:"최소 OFF 대기",PREDICTIVE_ON:"예측 난방 시작",MAXIMUM_RUNTIME_LIMIT:"최대 연속 가동시간 도달",PREDICTIVE_OFF:"예측 난방 정지",PREDICTIVE_FINAL:"예측 종료 예약",PREDICTIVE_WAIT:"잔열 관측 대기"}[attrs.control_state] || attrs.control_state || "—"),
@@ -925,39 +1201,159 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if (display) display.textContent = value;
     }
     this.renderControls(state, unavailable, unit);
-    this.renderDashboardLearning(attrs, unavailable, unit);
     this.renderCompletedCycle(state, unit);
+    this.syncLearning();
     this.renderPrediction(state, unavailable, unit);
     this.syncHistory();
-    this.syncLearning();
     this.renderLearningReset();
-    this.syncSensors();
     this.drawHistory();
   }
 
-  // Show stored coverage without calculating predictions or counting Cooling as a separate heating cycle.
-  // Related: diagnostics.py learning_summary, climate.py, test_sensor_frontend.cjs.
-  renderDashboardLearning(attrs, unavailable, unit) {
-    const root=this.shadowRoot.querySelector("#dashboard"),summary=unavailable?null:attrs.learning_summary;
-    const numeric=value=>typeof value==="number"&&Number.isFinite(value);
-    const put=(key,value)=>{const node=root.querySelector(`[data-learning-summary="${key}"]`);if(node)node.textContent=value;};
-    const model = AFH_OFF_MODEL_LABELS[attrs.active_off_model ?? attrs.off_model];
-    const validationLabel = root.querySelector('[data-learning-summary="validation"]').previousElementSibling;
-    validationLabel.textContent = !unavailable && model ? `${model} 최근 예측 비교` : "예상 최고점 최근 예측 비교";
-    const ready=(count,minimum)=>`${count} / ${minimum}회 · ${count>=minimum?"표본 기준 충족":"수집 중"}`;
-    if(!summary){for(const key of ["accepted","excluded","result","updated","base","outdoor","outdoor-range","reaction","validation"])put(key,"정보 없음");return;}
-    put("accepted",`난방 ${summary.normal_heating_cycles}회 · 냉각 ${summary.cooling_segments}구간`);
-    put("excluded",`${summary.excluded_heating_records}건`);
-    put("result",summary.last_quality_reason?this.cycleReason(summary.last_quality_reason):"아직 기록 없음");
-    put("updated",numeric(summary.last_normal_learning_at)?this.cycleTime(new Date(summary.last_normal_learning_at*1000).toISOString()):"아직 기록 없음");
-    for(const key of ["base","outdoor","reaction"])put(key,ready(summary[`${key}_samples`],summary[`${key}_minimum`]));
-    const absolute=value=>(unit==="°F"?value*1.8+32:value).toFixed(1);
-    const range=summary.outdoor_range;put("outdoor-range",Array.isArray(range)&&range.length===2?`${absolute(range[0])} ~ ${absolute(range[1])} ${unit}`:"아직 기록 없음");
-    put("validation",summary.comparison_count&&numeric(summary.mean_absolute_error)?`${summary.comparison_count}회 · 평균 절대오차 ${(summary.mean_absolute_error*(unit==="°F"?1.8:1)).toFixed(2)} ${unit}`:"최근 예측 비교 기록 없음");
-  }
 
   // Explain missing forecast values from the published diagnostic sensors without running prediction.
   // Related: sensor.py, diagnostics.py and runtime.py diagnostic attributes.
+  // Present recorded decisions and command confirmation separately. Never simulate a control decision.
+  // Related: runtime.py _predictive_start, predictive_off_control.py, climate.py, panel.en.js.
+  renderDecisions({root,state,attrs,unavailable,heating,current,currentPeak,activeReservation:plan,status,unit,english,explanation}) {
+    const tr=(ko,en)=>english?en:ko;
+    const valid=Number.isFinite;
+    const factor=unit==="°F"?1.8:1;
+    const degrees=n=>valid(n)?n.toFixed(2)+" "+unit:null;
+    const temp=n=>valid(n)?degrees(n*factor+(unit==="°F"?32:0)):null;
+    const delta=n=>valid(n)?(n>0?"+":"")+degrees(n*factor):null;
+    const minutes=n=>valid(n)?Number(n.toFixed(2))+tr("분"," min"):null;
+    const time=n=>new Intl.DateTimeFormat("en-GB",{timeZone:this._hass?.config?.time_zone||"Asia/Seoul",hour:"2-digit",minute:"2-digit"}).format(n*1000);
+    const card=direction=>{
+      const box=root.querySelector('[data-direction="'+direction+'"]');
+      const list=box.querySelector("ol"), note=box.querySelector(".decision-command");
+      list.replaceChildren();
+      note.textContent="";
+      return {
+        row(label,value,equation=false){
+          if(value==null || value==="")return;
+          const item=document.createElement("li"), title=document.createElement("span"), amount=document.createElement("strong");
+          if(equation)item.className="equation";
+          title.textContent=label;
+          amount.textContent=value;
+          item.append(title,amount);
+          list.append(item);
+        },
+        result(message,level="idle"){
+          box.querySelector(".decision-result").textContent=message;
+          box.dataset.level=level;
+        },
+        note(message){note.textContent=message;}
+      };
+    };
+    const on=card("on"),off=card("off");
+    const pending=attrs.heater_command_pending;
+    const unknown=tr("상태 확인 불가","Status unavailable");
+    const actual=unavailable?unknown:pending===true?tr("난방 시작 확인 대기","Awaiting ON confirmation"):
+      pending===false?tr("난방 정지 확인 대기","Awaiting OFF confirmation"):
+      heating?tr("난방 ON 확인","Heating confirmed on"):attrs.heater_confirmed_on===false?tr("난방 OFF 확인","Heating confirmed off"):unknown;
+    const gates={WAIT_MIN_OFF:tr("최소 정지시간 대기","Minimum off time"),WAIT_MIN_ON:tr("최소 가동시간 대기","Minimum runtime"),
+      STARTUP:tr("시작 대기","Starting up"),FAULT:tr("오류 잠금","Fault lock"),MAXIMUM_RUNTIME_LIMIT:tr("최대 가동시간 도달","Runtime limit reached")};
+    root.querySelector(".decision-control").textContent=[actual,!unavailable&&gates[attrs.control_state]].filter(Boolean).join(" · ");
+    const fault=status==="fault" || attrs.control_state==="FAULT";
+    if(unavailable || fault || !valid(attrs.current_temperature) || typeof attrs.heater_confirmed_on!=="boolean"){
+      const reason=unavailable?unknown:fault?tr("센서 또는 제어 오류","Sensor or control fault"):
+        !valid(attrs.current_temperature)?tr("실내 온도 확인 불가","Indoor temperature unavailable"):tr("난방기 상태 확인 대기","Waiting for heater state");
+      on.result(reason,"error");off.result(reason,"error");return;
+    }
+    if(state.state!=="auto"){
+      const reason=tr("AUTO 모드에서 예측합니다.","Predictions require AUTO mode.");
+      on.result(reason);off.result(reason);return;
+    }
+    const start=attrs.start_prediction;
+    if(heating){
+      on.result(attrs.prediction_on===false?tr("예측 ON 꺼짐","Predictive ON disabled"):tr("난방 중 · 다음 정지 후 판단","Heating · waiting for next stop"));
+      const learning=attrs.start_learning, recent=learning?.last;
+      if(valid(recent?.request?.predicted_minimum) && valid(recent?.actual_minimum)){
+        on.row("직전 예상 최저 온도",temp(recent.request.predicted_minimum));
+        on.row("직전 실측 최저 온도",temp(recent.actual_minimum));
+        if(learning.comparisons>0 && valid(learning.mae))on.row("시작 예측 평균 절대 오차",degrees(learning.mae*factor));
+      }
+    }
+    else if(attrs.prediction_on===false || start?.status==="disabled")on.result(tr("예측 ON 꺼짐","Predictive ON disabled"));
+    else if(!start)on.result(tr("시작 판단 자료 대기","Waiting for start evidence"),"wait");
+    else {
+      on.row("현재 실내 온도",degrees(attrs.current_temperature));
+      if(valid(start.sample_count) && valid(start.required_runtime_samples))
+        on.row("일반 난방 학습",start.sample_count+" / "+start.required_runtime_samples+tr("회"," cycles"));
+      const ready=["waiting","start","no_cooling"].includes(start.status);
+      if(ready){
+        on.row("난방 반응 지연",minutes(start.response_delay_minutes));
+        const minimum=start.predicted_minimum, change=start.cooling_delta;
+        if(valid(minimum) && valid(change) && Math.abs(attrs.current_temperature+change*factor-(minimum*factor+(unit==="°F"?32:0)))<.005){
+          on.row("예상 최저 온도",degrees(attrs.current_temperature)+" "+(change<0?"− ":"+ ")+degrees(Math.abs(change)*factor)+" ≈ "+temp(minimum),true);
+        } else {
+          on.row("예상 온도 변화",delta(change));
+          on.row("예상 최저 온도",temp(minimum));
+        }
+      }
+      on.row("난방 시작 기준",temp(start.threshold));
+      const reasons={
+        insufficient_regular_samples:tr("일반 난방 학습 부족 · 기본 시작 기준 사용","Collecting runs · using basic start threshold"),
+        learning_unavailable:tr("학습 저장소 사용 불가","Learning storage unavailable"),
+        target_not_reached:tr("실내 온도가 목표 이상입니다.","Indoor temperature is at or above target."),
+        response_delay_missing:tr("난방 반응 지연 학습 대기","Waiting for response delay evidence"),
+        cooling_coverage_missing:tr("냉각 학습 구간 부족","Insufficient cooling coverage"),
+        slope_unavailable:tr("최근 온도 변화 관측 부족","Insufficient recent readings"),
+        morning_saving:tr("아침 절약으로 난방 시작 보류","Start deferred for morning savings"),
+        peak_unconfirmed:tr("최고점 확정 대기","Waiting for peak confirmation"),
+        observation_invalid:tr("관측 중단 · 기본 시작 기준 사용","Observation interrupted · basic threshold"),
+        temperature_unavailable:tr("실내 온도 확인 불가","Indoor temperature unavailable"),
+      };
+      const outcomes={start:tr("난방 시작 조건 충족","Start threshold reached"),waiting:tr("시작 기준 도달 대기","Waiting for start threshold"),
+        no_cooling:tr("추가 하락 예측 없음","No further cooling predicted"),blocked:tr("가동 조건 충족 대기","Waiting for heating conditions"),
+        insufficient_data:tr("학습 근거 부족 · 기본 시작 기준 사용","Insufficient evidence · using basic threshold")};
+      on.result(reasons[start.reason]||outcomes[start.status]||tr("판단 대기","Waiting for evaluation"),
+        start.status==="start"?"ready":start.reason==="learning_unavailable"?"error":"wait");
+      const commands={requested:tr("난방 시작 요청","ON requested"),pending:tr("시작 확인 대기","Awaiting ON confirmation"),
+        buffered:tr("시작 명령 보류","ON deferred"),overridden:tr("시작 명령 취소","ON suppressed")};
+      on.note(commands[start.command] || gates[attrs.control_state] || "");
+    }
+    if(!heating){
+      off.result(status==="waiting_peak"?tr("정지 후 최고점 확인 중","Confirming peak after shutdown"):tr("난방 시작 후 판단","Waiting for heating"));
+      off.row("직전 정지 시 예상 최고온도",temp(attrs.last_off_prediction?.predictions?.curve));
+      return;
+    }
+    const control=attrs.hybrid_control_support || current?.off_control;
+    const cycle=this.learningStatus==="ready"?this.learningData?.active_heating:null;
+    off.row("난방 시작 온도",temp(cycle?.baseline));
+    const planned=minutes(plan?.planned_minutes ?? current?.required_heating_minutes),elapsed=minutes(current?.elapsed_heating_minutes);
+    if(planned && elapsed)off.row("가동시간 · 경과 / 예정",elapsed+" / "+planned);
+    else off.row(planned?"예상 총 가동시간":"현재까지 가동시간",planned || elapsed);
+    const forecast=current?.peak_forecast;
+    const peakLabel=current?.runtime_extrapolated?"참고용 예상 최고온도":"예상 최고 온도";
+    if(valid(forecast?.temperature) && valid(currentPeak)){
+      const rise=currentPeak-forecast.temperature;
+      off.row(peakLabel,temp(forecast.temperature)+" "+(rise<0?"− ":"+ ")+degrees(Math.abs(rise)*factor)+" ≈ "+temp(currentPeak),true);
+    } else {
+      off.row("현재 실내 온도",degrees(attrs.current_temperature));
+      off.row(peakLabel,temp(currentPeak));
+    }
+    if(valid(plan?.planned_off_at)){
+      const extra=plan.extension_minutes ?? 0;
+      off.row("최초 종료 예약",time(plan.planned_off_at-extra*60));
+      if(extra>0)off.row("수정 종료 예약",time(plan.planned_off_at)+" (+"+minutes(extra)+")");
+    }
+    const actions={extend_plan:tr("종료 예약 연장","Stop extended"),early_off:tr("조기 정지 판단","Early stop selected"),
+      plan_off:tr("예약 정지 판단","Scheduled stop selected"),override_off:tr("우선 제어로 정지","Stop override"),
+      buffered:tr("정지 명령 보류","Stop deferred"),keep_plan:tr("기존 종료 예약 유지","Keeping scheduled stop"),base_control:tr("기본 온도 제어","Basic temperature control")};
+    const reason={BELOW_TARGET:tr("예상 최고온도가 목표 미만","Predicted peak below target"),
+      BELOW_MEASURED_RUNTIME:tr("최소 가동시간 대기","Waiting for minimum runtime"),
+      EXTENSION_LIMIT:tr("연장 한도 도달","Extension limit reached"),INSUFFICIENT_DURATION_SUPPORT:tr("유사 가동시간 표본 부족","Insufficient comparable runs")};
+    const action=actions[control?.action];
+    off.result(pending===false?actual:status==="minimum_on"?gates.WAIT_MIN_ON:action || reason[control?.reason] ||
+      (plan?actions.keep_plan:!current?explanation.textContent:tr("정지 조건 평가 중","Evaluating stop conditions")),
+      pending===false || ["early_off","plan_off"].includes(control?.action)?"ready":"wait");
+    if(control?.action==="extend_plan" && valid(plan?.common_gap) && plan?.common_extension>0)
+      off.note(tr("연장 판단 당시 실측 평균보다 ","At extension, the rise was ")+degrees(plan.common_gap*factor)+tr(" 낮았습니다."," below the observed mean."));
+    else if(action && reason[control.reason])off.note(reason[control.reason]);
+    else if(plan && !current)off.note(explanation.textContent);
+  }
+
   renderPrediction(state, unavailable, unit) {
     const root = this.shadowRoot.querySelector("#prediction");
     if (!root) return;
@@ -975,7 +1371,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const heating = !unavailable && attrs.heater_confirmed_on === true;
     const activeModel = heating && state?.state === "auto" ? (attrs.active_off_model ?? afhForecastModel(live)) : null;
     const liveModel = afhForecastModel(live);
-    const current = heating && live?.model === "curve" && (!liveModel || !activeModel || liveModel === activeModel) ? live : null;
+    const current = heating && state?.state==="auto" && live?.model === "curve" && (!liveModel || !activeModel || liveModel === activeModel) ? live : null;
     const last = !unavailable && numeric(off.predictions?.curve) ? off : null;
     const shownLast = !heating && attrs.heater_confirmed_on === false ? last : null;
     const currentModel = current ? (liveModel ?? activeModel) : activeModel;
@@ -1010,7 +1406,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       lastDetails.push(...afhOffControlText(lastControl, english));
     }
     put("last-off-decision", lastDetails.filter(Boolean).join(" · ") || "기록 없음");
-    put("observation", phaseLabels[observation] || "확인 불가");
+    put("observation", !unavailable && phaseLabels[observation] || "확인 불가");
     const outdoorLabels={WARM:"온화 (10°C 초과)",NORMAL:"보통 (0~10°C)",COLD:"추움 (-5~0°C)",VERY_COLD:"매우 추움 (-5°C 미만)"};
     put("curve-confidence", source === "long_term" ? "장기 학습 적용 · 누적 정확도 참고"
       : numeric(confidence) ? `${(confidence * 100).toFixed(1)}%` : "평가 데이터 부족");
@@ -1026,7 +1422,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const livePlan = attrs.runtime_off_plan;
     const activeReservation = !unavailable && heating && numeric(livePlan?.planned_off_at) ? livePlan
       : !unavailable && heating && runtimeView && info.model === "runtime" && numeric(info.planned_off_at) ? info : null;
-    const reservation = !unavailable && !heating && info.model === "runtime" && numeric(info.planned_off_at) ? info : null;
+    const reservation = !unavailable && !heating && attrs.heater_confirmed_on===false && info.model === "runtime" && numeric(info.planned_off_at) ? info : null;
     const hybridView = currentModel === "hybrid";
     const runtimeTile = root.querySelector('[data-prediction="live-runtime"]').parentElement;
     runtimeTile.hidden = !runtimeView && !hybridView;
@@ -1050,7 +1446,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const runtimeRows = current ? [
       ["현재까지 가동시간", numeric(current.elapsed_heating_minutes) ? `${current.elapsed_heating_minutes.toFixed(0)}분` : "정보 없음"],
       // Distinguish the fixed original reservation from hybrid extensions; related: predictive_off_control.py, storage.py.
-      ...(numeric(activeReservation?.extension_minutes) ? [[english ? "Forecast shortfall extension" : "예측 미달 연장", english
+      ...(numeric(activeReservation?.common_gap) ? [[english ? "Common curve lag" : "공통곡선 대비 부족", `${activeReservation.common_gap.toFixed(2)}°C`]] : []),
+      ...(numeric(activeReservation?.extension_minutes) && numeric(activeReservation.original_planned_minutes) ? [[english ? "Forecast shortfall extension" : "예측 미달 연장", english
         ? `${activeReservation.extension_minutes.toFixed(2)} min · initial plan ${activeReservation.original_planned_minutes.toFixed(1)} min`
         : `${activeReservation.extension_minutes.toFixed(2)}분 · 최초 예약 ${activeReservation.original_planned_minutes.toFixed(1)}분`]] : []),
       ["학습된 온도 상승 지연", numeric(current.rise_start_delay_minutes) ? `${current.rise_start_delay_minutes.toFixed(0)}분` : "정보 없음"],
@@ -1070,7 +1467,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     root.querySelector(".prediction-evidence h2").textContent = !heating && reservation ? "마지막 난방 예약" : "이번 난방 예측 정보";
     let sumBox=root.querySelector(".prediction-additive");
     // Show weighted residual previews separately from the forecast used to stop; related: runtime.py.
-    const currentBreakdown = current?.peak_forecast ?? (!heating ? off.peak_forecast : null)
+    const currentBreakdown = unavailable || (!heating && !shownLast) ? null : current?.peak_forecast ?? (!heating ? off.peak_forecast : null)
       ?? current?.residual_preview ?? (!heating ? off.residual_preview : null);
     const weighted = currentBreakdown?.kind === "weighted_residual_v1";
     const previewOnly = !(current?.peak_forecast ?? (!heating ? off.peak_forecast : null));
@@ -1084,7 +1481,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       for (const [label,value] of [["기준 실내온도",temperature(currentBreakdown.temperature)],
         ["예상 잔열 상승",error(currentBreakdown.base_residual)],
         [previewOnly ? "참고용 예상 최고온도" : "최종 예상 Peak",temperature(currentBreakdown.predicted_peak)],
-        ["유사 사례",english ? String(currentBreakdown.nearby_samples) : `${currentBreakdown.nearby_samples}회`]]) {
+        ["유사 사례",!numeric(currentBreakdown.nearby_samples) ? "—" : english ? String(currentBreakdown.nearby_samples) : `${currentBreakdown.nearby_samples}회`]]) {
         const term=document.createElement("dt"),amount=document.createElement("dd");
         term.textContent=label;amount.textContent=value;list.append(term,amount);
       }
@@ -1098,10 +1495,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         if (label === labels[4] && !numeric(value)) continue;
         const term=document.createElement("dt"),amount=document.createElement("dd");term.textContent=label;amount.textContent=absolute?temperature(value):error(value);list.append(term,amount);
       }
-      const note=document.createElement("p");note.textContent=`정상 완료 ${breakdown.sample_count}회 · 유사 가동시간 ${breakdown.nearby_samples}회 · 외기 근거 ${breakdown.outdoor_samples}회. `+({missing:"외기 입력 없음: 외기 보정 0.",untrained:"외기 학습 부족: 외기 보정 0.",extrapolated:"외기가 학습 범위 밖입니다. 외기 보정은 제한 적용되며 해당 기온의 정확도는 미검증입니다.",learned:"외기는 관측된 학습 범위 안입니다. 보정 효과는 완료 Peak로 검증합니다."}[breakdown.outdoor_status]||"");
+      const note=document.createElement("p");note.textContent=`정상 완료 ${breakdown.sample_count ?? "—"}회 · 유사 가동시간 ${breakdown.nearby_samples ?? "—"}회 · 외기 근거 ${breakdown.outdoor_samples ?? "—"}회. `+({missing:"외기 입력 없음: 외기 보정 0.",untrained:"외기 학습 부족: 외기 보정 0.",extrapolated:"외기가 학습 범위 밖입니다. 외기 보정은 제한 적용되며 해당 기온의 정확도는 미검증입니다.",learned:"외기는 관측된 학습 범위 안입니다. 보정 효과는 완료 Peak로 검증합니다."}[breakdown.outdoor_status]||"");
       note.textContent += breakdown.calibration_samples < 4 ? " 난방 반응 근거 부족: 반응 보정 0." : "";
       note.textContent += " 전체 보정 ±0.5°C, 최종 잔열 0~5°C.";
-      if (english) note.textContent = `Completed ${breakdown.sample_count} · Similar duration ${breakdown.nearby_samples} · Outdoor samples ${breakdown.outdoor_samples}. ` + ({missing:"Outdoor input missing: correction is zero.",untrained:"Insufficient outdoor evidence: correction is zero.",learned:"Outdoor correction supported by observations."}[breakdown.outdoor_status] || "") + (breakdown.calibration_samples < 4 ? " Insufficient heating response evidence: correction is zero." : "") + " Total correction ±0.5°C; final residual 0–5°C.";
+      if (english) note.textContent = `Completed ${breakdown.sample_count ?? "—"} · Similar duration ${breakdown.nearby_samples ?? "—"} · Outdoor samples ${breakdown.outdoor_samples ?? "—"}. ` + ({missing:"Outdoor input missing: correction is zero.",untrained:"Insufficient outdoor evidence: correction is zero.",learned:"Outdoor correction supported by observations."}[breakdown.outdoor_status] || "") + (breakdown.calibration_samples < 4 ? " Insufficient heating response evidence: correction is zero." : "") + " Total correction ±0.5°C; final residual 0–5°C.";
       // Show the selected weather band separately from all observations; related: peak_prediction.py.
       if (numeric(breakdown.outdoor_selected_samples)) {
         const radius = numeric(breakdown.outdoor_radius) ? ` ±${breakdown.outdoor_radius}°C` : "";
@@ -1141,7 +1538,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const reasons = {BELOW_MEASURED_RUNTIME:"실측 근거의 최소 가동시간 대기",
         INSUFFICIENT_DURATION_SUPPORT:"가동시간 양쪽의 유사 회차 부족", INSUFFICIENT_HYBRID_EVIDENCE:"가동합산 예측 근거 부족"};
       const required = support.reason === "INSUFFICIENT_DURATION_SUPPORT" ? "/2" : "";
-      const evidence = `짧은 쪽 ${support.shorter_cycles}${required}회 · 긴 쪽 ${support.longer_cycles}${required}회`;
+      const evidence = numeric(support.shorter_cycles) && numeric(support.longer_cycles) ? `짧은 쪽 ${support.shorter_cycles}${required}회 · 긴 쪽 ${support.longer_cycles}${required}회` : "표본 정보 없음";
       const status = reasons[support.reason] || (activeModel === "hybrid" ? "가동합산 적용" : "가동합산 평가 중");
       offDecision = [activeModel === "runtime" && numeric(initialMinutes) ? "가동시간 예약 유지" : null,
         status, evidence].filter(Boolean).join(" · ");
@@ -1150,12 +1547,41 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     // Show the single planned stop and duration; related: runtime.py.
     const details = root.querySelector(".prediction-evidence dl");
     details.replaceChildren();
-    const minutes = value => numeric(value) ? `${value.toFixed(1)}분` : "해당 없음";
+    const minutes = value => numeric(value) ? `${value.toFixed(1)}${english?" min":"분"}` : "해당 없음";
     const shownReservation = heating ? activeReservation : reservation;
     details.parentElement.hidden = !shownReservation;
     for (const [label,value] of shownReservation ? [["예상 총 가동시간",minutes(shownReservation.planned_minutes)],["예정 종료",formatTimestamp(shownReservation.planned_off_at)]] : []) {
       const term=document.createElement("dt"),valueNode=document.createElement("dd");term.textContent=label;valueNode.textContent=value;details.append(term,valueNode);
     }
+    // Reuse analysis values without recalculating a forecast. Related: predictive_off_control.py, panel.en.js.
+    const dashboard = this.shadowRoot.querySelector("#dashboard");
+    // Mirror both analysis fields, including unavailable states. Related: sensor.py, test_sensor_frontend.cjs.
+    dashboard.querySelector(".forecast-status").textContent = root.querySelector('[data-prediction="status"]').textContent;
+    dashboard.querySelector(".forecast-phase").textContent = root.querySelector('[data-prediction="observation"]').textContent;
+    dashboard.querySelector(".forecast-heading").textContent = heating || !shownLast ? "예측 계산 내역" : "마지막 정지 예측 계산 내역";
+    const output = dashboard.querySelector(".forecast-values");
+    output.replaceChildren();
+    const appendRow = (label, value) => {
+      const dt = document.createElement("dt"), dd = document.createElement("dd");
+      dt.textContent = label;
+      dd.textContent = value;
+      output.append(dt,dd);
+    };
+    if (unavailable) {
+      appendRow("예측 상태", "확인 불가");
+    } else if (shownReservation) {
+      appendRow("예상 총 가동시간",minutes(shownReservation.planned_minutes));
+      appendRow("예정 종료",formatTimestamp(shownReservation.planned_off_at));
+    } else if (heating && numeric(plannedMinutes)) {
+      appendRow("예상 총 가동시간",root.querySelector('[data-prediction="live-runtime"]').textContent);
+    }
+    if (currentBreakdown) {
+      for (const term of sumBox.querySelectorAll("dt")) appendRow(term.textContent,term.nextElementSibling.textContent);
+    } else if (!unavailable) {
+      if (current && numeric(current.rise_start_delay_minutes)) appendRow("학습된 온도 상승 지연",minutes(current.rise_start_delay_minutes));
+      appendRow("최종 예상 최고온도",root.querySelector('[data-prediction="live-peak"]').textContent);
+    }
+    this.renderDecisions({root,state,attrs,unavailable,heating,current,currentPeak,activeReservation,status,unit,english,explanation});
     this.syncPredictionHistory();
   }
 
@@ -1166,7 +1592,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const state = this.selectedState();
     const key = this.isConnected && this.registryStatus==="ready" && entry && state
       && !["unknown","unavailable"].includes(state.state) && this._hass?.connection?.connected!==false
-      ? JSON.stringify([entry.entity_id,this.generation]) : null;
+      ? JSON.stringify([entry.entity_id,this.generation,state.attributes?.learning_summary?.excluded_heating_records,
+          state.attributes?.learning_summary?.normal_heating_cycles]) : null;
     if(key!==this.predictionHistoryKey){
       this.predictionHistoryKey=key;
       this.predictionHistoryRequest++;
@@ -1215,7 +1642,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
 
   // Plot paired errors with shared dates and scale from saved OFF evidence. Related: curve_storage.py, panel.en.js.
   drawDashboardCycleCharts(status, unit, factor, timestamp, numeric) {
-    const cycles = (this.dashboardCycleHistory?.cycles || [])
+    // Use all completed runs for duration, retaining accepted-only error series. Related: curve_history_query.py.
+    const ordered = history => (history?.cycles || [])
       .map(cycle => ({cycle, time: Date.parse(cycle.off_at)}))
       .filter(({time}) => numeric(time))
       .sort((a, b) => a.time - b.time)
@@ -1239,6 +1667,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       ["duration", [duration], "min", 1],
       ["difference", [difference, thresholdDifference], unit, 2],
     ]) {
+      const cycles = ordered(key === "duration" ? this.predictionHistory : this.dashboardCycleHistory);
       const chart = this.shadowRoot.querySelector(`[data-cycle-chart="${key}"]`);
       const series = readers.map(read => cycles.map(({cycle}) => read(cycle)));
       const points = series.flat().filter(numeric);
@@ -1323,16 +1752,35 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const noRecord = status === "loading" ? "기록 조회 중" : status === "ready" ? "기록 없음" : "정보 없음";
     const duration = numeric(latest?.heating_duration_minutes) && latest.heating_duration_minutes >= 0
       ? `${latest.heating_duration_minutes.toFixed(1)}분` : noRecord;
-    const comparison = latest?.analysis?.prediction_comparison;
+    // Display OFF-only evidence without inferring a peak. Related: runtime.py, curve_storage.py, panel.en.js.
+    const evidenceFor = cycle => cycle?.analysis?.prediction_comparison ?? cycle?.analysis?.off_snapshot;
+    // Older excluded rounds may retain the OFF estimate only in the sunrise baseline. Related: runtime.py.
+    const peakFor = (cycle, record) => record?.predictions?.curve ?? cycle?.analysis?.sunrise_prediction?.predicted_peak
+      ?? (cycle?.accepted === false ? cycle.analysis?.sunrise_peak_excess?.predicted_peak : null);
+    const changeFor = cycle => {
+      if (!numeric(cycle?.start_temperature) || !numeric(cycle.off_temperature)) return noRecord;
+      const delta = (cycle.off_temperature - cycle.start_temperature) * factor;
+      return `${temperature(cycle.start_temperature)} → ${temperature(cycle.off_temperature)} (${delta > 0 ? "+" : ""}${delta.toFixed(1)} ${unit})`;
+    };
+    const exclusion = cycle => cycle.end_reason === "NEXT_ON_BEFORE_PEAK"
+      ? (this.panelEnglish ? "Restart before peak confirmation" : "최고점 확인 전 재난방")
+      : this.panelEnglish ? cycle.quality_reason || "Excluded" : this.cycleReason(cycle.quality_reason);
+    const unconfirmed = this.panelEnglish ? "Unconfirmed" : "미확정";
+    const comparison = evidenceFor(latest);
     const actual = latest?.peak_temperature ?? comparison?.actual_peak;
-    const predicted = comparison?.predictions?.curve ?? latest?.analysis?.sunrise_prediction?.predicted_peak;
+    const predicted = peakFor(latest, comparison);
     const difference = numeric(actual) && numeric(predicted) ? actual - predicted : null;
     const dashboardValues = {
+      period: latest ? `${timestamp(latest.started_at)} → ${timestamp(latest.off_at)}` : noRecord,
+      result: !latest ? noRecord : latest.accepted === false
+        ? (this.panelEnglish ? "Excluded · " : "제외 · ") + exclusion(latest) : (this.panelEnglish ? "Included" : "반영"),
+      change: changeFor(latest),
+      forecast: numeric(predicted) ? temperature(predicted) : noRecord,
       accuracy: status === "ready" ? accuracy?.count > 0 && numeric(accuracy.mean_absolute_error)
         ? `${accuracy.count}회 · 평균 절대오차 ${(accuracy.mean_absolute_error * factor).toFixed(2)} ${unit}`
         : "비교 기록 없음" : noRecord,
       duration,
-      peak: numeric(actual) ? temperature(actual) : noRecord,
+      peak: numeric(actual) ? temperature(actual) : latest?.accepted === false ? unconfirmed : noRecord,
       difference: numeric(difference) ? `${difference > 0 ? "+" : ""}${(difference * factor).toFixed(2)} ${unit}`
         : status === "ready" ? "비교 기록 없음" : noRecord,
       residual: numeric(latest?.residual_rise) ? `${(latest.residual_rise * factor).toFixed(2)} ${unit}` : noRecord,
@@ -1349,9 +1797,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     retention.hidden = !retention.textContent;
     root.querySelector(".prediction-history-refresh").disabled=!this.predictionHistoryKey || status==="loading";
     root.querySelector(".prediction-comparison-status").textContent=({idle:"예측 분석을 열면 기록을 조회합니다.",loading:"자체 난방 기록을 읽는 중입니다…",unavailable:"자체 기록 저장소를 사용할 수 없습니다.",error:"기록을 조회하지 못했습니다. 새로고침으로 다시 시도해 주세요."})[status] || (!this.predictionHistory?.cycles.length?"저장된 난방 기록이 없습니다.":"회차를 펼치면 시각과 가동시간을 확인할 수 있습니다.");
-    root.querySelector('[data-accuracy="count"]').textContent=status==="ready"?`${accuracy?.count||0}회`:"—";
-    root.querySelector('[data-accuracy="mae"]').textContent=status!=="ready"?"—":numeric(accuracy?.mean_absolute_error)?`${(accuracy.mean_absolute_error*factor).toFixed(2)} ${unit}`:"비교 기록 없음";
-    const accuracyList = root.querySelector(".prediction-accuracy dl");
+    root.querySelector('[data-accuracy="count"]').textContent=status==="ready" && Number.isInteger(accuracy?.count)
+      ? (this.panelEnglish ? String(accuracy.count) : accuracy.count+"회") : "—";
+    root.querySelector('[data-accuracy="mae"]').textContent=status!=="ready"?"—":accuracy?.count > 0 && numeric(accuracy.mean_absolute_error)?`${(accuracy.mean_absolute_error*factor).toFixed(2)} ${unit}`:"비교 기록 없음";
+    const accuracyList = root.querySelector(".model-scores");
     accuracyList.querySelectorAll("[data-model-accuracy]").forEach(node => node.remove());
     const locale = this._hass?.language || this._hass?.locale?.language || "";
     const english = /^en(?:-|$)/i.test(locale);
@@ -1381,7 +1830,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     }
     for (const [model, label] of Object.entries(AFH_OFF_MODEL_LABELS)) {
       const stats = this.predictionHistory?.accuracy_by_model?.[model];
-      if (!numeric(stats?.mean_absolute_error)) continue;
+      if (!(stats?.count > 0) || !numeric(stats.mean_absolute_error)) continue;
       const term = document.createElement("dt"), amount = document.createElement("dd");
       term.dataset.modelAccuracy = amount.dataset.modelAccuracy = model;
       term.textContent = label;
@@ -1397,23 +1846,43 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       amount.textContent=`기존 ${error("hybrid_paired")} · 요약 학습 ${error("hybrid_summary")} ${unit} · ${paired.hybrid_summary.count}회`;
       accuracyList.append(term,amount);
     }
+    accuracyList.parentElement.hidden = !accuracyList.childElementCount;
+    root.querySelector(".previous-stop").hidden = !latest && !this.selectedState()?.attributes?.last_off_prediction;
     const rows=root.querySelector(".prediction-history-rows");
     const latestComparison = this.selectedState()?.attributes?.last_peak_comparison;
     const signature=JSON.stringify([this.predictionHistory,latestComparison,unit,this._hass?.config?.time_zone,locale]);
     if(rows.historySignature===signature)return;
     rows.historySignature=signature;
     rows.replaceChildren();
-    for(const cycle of (this.predictionHistory?.cycles||[]).slice(0,5)){
-      const saved=cycle.analysis?.prediction_comparison;
+    const stopTime = cycle => Date.parse(cycle.off_at || cycle.ended_at);
+    for(const cycle of [...(this.predictionHistory?.cycles||[])].sort((a,b)=>stopTime(b)-stopTime(a)).slice(0,5)){
+      const saved=evidenceFor(cycle);
       const latest=latestComparison;
       const off=Date.parse(cycle.off_at)/1000;
-      const comparison=saved || (numeric(off) && numeric(latest?.off_at) && Math.abs(off-latest.off_at)<=30?latest:null);
-      const predicted=comparison?.predictions?.curve;
+      const comparison=saved || (cycle.accepted !== false && numeric(off) && numeric(latest?.off_at) && Math.abs(off-latest.off_at)<=30?latest:null);
+      const predicted=peakFor(cycle, comparison);
       const actual=comparison?.actual_peak ?? cycle.peak_temperature;
       const difference=numeric(predicted)&&numeric(actual)?predicted-actual:null;
       const errorText=numeric(difference)?`${difference>0?"+":""}${(difference*factor).toFixed(2)} ${unit}`:"비교 불가";
       const details=document.createElement("details"),heading=document.createElement("summary"),list=document.createElement("dl");
-      heading.textContent=`${timestamp(cycle.off_at||cycle.ended_at)} · 예상 ${temperature(predicted)} → 실제 ${temperature(actual)} · 오차 ${errorText}`;
+      const measured = cycle.accepted === false && !numeric(actual) ? unconfirmed : temperature(actual);
+      // Keep summary columns aligned across rounds. Related: curve_storage.py, test_cycle_frontend.cjs.
+      const cells = [
+        [english?"Stopped":"정지 시각",timestamp(cycle.off_at||cycle.ended_at)],
+        [english?"Runtime":"가동시간",numeric(cycle.heating_duration_minutes)?cycle.heating_duration_minutes.toFixed(1)+(english?" min":"분"):"—"],
+        [english?"Predicted":"예상",temperature(predicted)], [english?"Actual":"실제",measured], [english?"Error":"오차",errorText],
+      ];
+      for (const [label,value] of cells) {
+        const cell=document.createElement("span"), caption=document.createElement("small");
+        caption.textContent=label;
+        cell.append(caption,value);
+        heading.append(cell);
+      }
+      if (cycle.accepted === false) {
+        const reason=document.createElement("small");
+        reason.textContent=(english?"Excluded · ":"제외 · ")+exclusion(cycle);
+        heading.firstChild.append(reason);
+      }
       const stopError = cycle.stop_target_error;
       const outcomeLabels = english ? {overshoot:"Over", within:"Within", undershoot:"Under"}
         : {overshoot:"초과", within:"적정", undershoot:"미달"};
@@ -1422,8 +1891,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const stopText = comparable
         ? `${stopError > 0 ? "+" : ""}${(stopError * factor).toFixed(2)} ${unit} · ${outcomeLabels[cycle.stop_target_outcome]}`
         : english ? "Unavailable" : "비교 불가";
-      heading.textContent += ` · ${stopLabel} ${stopText}`;
-      for (const [label, value] of [[english ? "Stop target" : "당시 정지 기준", temperature(cycle.target_peak_temperature)],
+      for (const [label, value] of [[english ? "Start → stop" : "시작 → 정지", changeFor(cycle)],
+                                    [english ? "Stop target" : "당시 정지 기준", temperature(cycle.target_peak_temperature)],
                                     [stopLabel, stopText]]) {
         const term = document.createElement("dt"), amount = document.createElement("dd");
         term.textContent = label;
@@ -1506,20 +1975,19 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   startGraphLifecycle() {
     clearInterval(this.historyTimer);
     this.historyTimer = setInterval(() => {
-      if (document.visibilityState !== "hidden" && ["dashboard", "prediction"].includes(this.activeTab)
+      if (document.visibilityState !== "hidden" && this.activeTab === "dashboard"
           && this.historyKey && this.historyStatus !== "loading") this.loadHistory();
       this.refreshVisibleLearning();
       if (document.visibilityState !== "hidden" && ["dashboard","prediction"].includes(this.activeTab)) this.loadPredictionHistory();
-      if (document.visibilityState !== "hidden" && this.activeTab === "dashboard" && this.sensorKey) this.loadSensorHistory();
     }, 300000);
     this.historyObserver?.disconnect();
-    this.historyObserver = new ResizeObserver(() => {this.positionCycleDetail();this.drawHistory();this.drawLearning();this.drawCycleBuckets();this.drawSensorHistory();});
-    this.shadowRoot.querySelectorAll(".history-chart,.learning-chart,.sensor-chart").forEach(chart => this.historyObserver.observe(chart));
+    this.historyObserver = new ResizeObserver(() => {this.positionCycleDetail();this.drawHistory();this.drawLearning();this.drawCycleBuckets();});
+    this.shadowRoot.querySelectorAll(".history-chart,.learning-chart,.common-on").forEach(chart => this.historyObserver.observe(chart));
   }
 
   refreshVisibleLearning() {
     if (document.visibilityState === "hidden" || !this.learningKey) return;
-    if (["dashboard", "learning"].includes(this.activeTab) && this.learningStatus !== "loading") this.loadLearning();
+    if (["dashboard", "prediction", "learning"].includes(this.activeTab) && this.learningStatus !== "loading") this.loadLearning();
     if (this.activeTab === "learning" && this.cyclesStatus !== "loading") this.loadCycles();
   }
 
@@ -1527,16 +1995,17 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   refreshPanelData() {
     this.renderState();
     if (["dashboard", "prediction"].includes(this.activeTab)) {
-      if (this.historyStatus !== "loading") this.loadHistory();
+      if (this.activeTab === "dashboard" && this.historyStatus !== "loading") this.loadHistory();
       this.loadPredictionHistory();
     }
-    if (this.activeTab === "dashboard" && this.sensorKey && this.sensorStatus !== "loading") this.loadSensorHistory();
     this.refreshVisibleLearning();
   }
 
   // Keep download/reset actions scoped to their analysis tab; related: selectTab and panel.en.js.
   syncRoomActions() {
-    for (const [selector, tab] of [[".prediction-download","prediction"],[".learning-download","learning"],[".learning-reset","learning"]]) {
+    // The initial tab is selected before toolbar construction. Related: connectedCallback.
+    this.setResetOpen?.(false);
+    for (const [selector, tab] of [[".prediction-download","prediction"],[".learning-download","learning"],[".room-more","learning"]]) {
       const button = this.shadowRoot.querySelector(selector);
       if (button) button.hidden = this.activeTab !== tab;
     }
@@ -1548,7 +2017,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const entry = this.registry.find(item => item.unique_id === this.selectedEntry);
     const state = this.selectedState();
     const valid = this.isConnected && this.registryStatus === "ready" && entry && state && this._hass?.connection?.connected !== false;
-    const key = valid ? JSON.stringify([entry.unique_id,entry.entity_id,this.generation,this._hass?.config?.unit_system?.temperature]) : null;
+    const key = valid ? JSON.stringify([entry.unique_id,entry.entity_id,state.state, state.attributes?.heater_confirmed_on, this.generation,this._hass?.config?.unit_system?.temperature]) : null;
     if (key === this.learningKey) return;
     this.learningKey = key;
     this.learningRequest += 1;
@@ -1622,6 +2091,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     }
   }
 
+  // Refresh the comparison and baseline together after a room-scoped read. Related: curve_api.py.
+  renderStateAfterLearning() {
+    this.drawLearning();
+    const state=this.selectedState();
+    this.renderPrediction(state,!state || ["unavailable","unknown"].includes(state.state),this._hass?.config?.unit_system?.temperature || "°C");
+  }
+
   async loadLearning() {
     if (!this.learningKey || !this.isConnected) return;
     const key = this.learningKey, request = ++this.learningRequest;
@@ -1643,7 +2119,119 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       this.learningStatus = "error";
     } finally {
       clearTimeout(timeout);
-      if (key===this.learningKey && request===this.learningRequest && this.isConnected) this.drawLearning();
+      if (key===this.learningKey && request===this.learningRequest && this.isConnected) this.renderStateAfterLearning();
+    }
+  }
+
+  // Match elapsed five-minute buckets only. The control comparison uses observed means, not seeded rises.
+  // Related: curve_api.py, predictive_off_control.py _common_lag, test_learning_frontend.cjs.
+  drawCommonHeating() {
+    const box=this.shadowRoot.querySelector("#prediction .common-on");
+    if(!box)return;
+    const root=box.querySelector(".common-on-content"),notice=box.querySelector(".common-notice"),stats=box.querySelector(".common-result");
+    const state=this.selectedState(),attrs=state?.attributes;
+    const heating=attrs?.heater_confirmed_on===true && !["unavailable","unknown"].includes(state.state);
+    const unit=this._hass?.config?.unit_system?.temperature || "°C",factor=unit==="°F"?1.8:1;
+    const en=this.panelEnglish, tr=(ko,english)=>en?english:ko;
+    const rows=Array.isArray(this.learningData?.common_on)?this.learningData.common_on.filter(p=>Number.isInteger(p?.index)&&p.index>=0 && Number.isFinite(p.rise)).sort((a,b)=>a.index-b.index):[];
+    const active=heating?this.learningData?.active_heating:null;
+    const live=Array.isArray(active?.rises)?active.rises:[];
+    const plan=heating?attrs.runtime_off_plan:null;
+    const width=Math.max(220,root.clientWidth);
+    const key=JSON.stringify([this.learningKey,this.learningStatus,rows,heating,live,plan?.common_extension,plan?.common_gap,unit,en,width]);
+    box.querySelector("button").disabled=!this.learningKey || this.learningStatus==="loading";
+    if(root.plotKey===key)return;
+    root.plotKey=key;
+    const expanded=root.querySelector("details")?.open;
+    root.replaceChildren();stats.replaceChildren();
+    const messages={
+      idle:tr("방을 선택하면 학습 기록을 확인합니다.","Select a room to view learned data."),
+      loading:tr("공통곡선을 불러오는 중…","Loading common curve…"),
+      error:tr("학습 기록 조회 실패 · 새로고침으로 다시 시도하세요.","Could not load learning history. Refresh to retry."),
+      unavailable:tr("학습 저장소를 사용할 수 없습니다.","Learning storage is unavailable."),
+    };
+    notice.textContent=messages[this.learningStatus] || "";
+    if(this.learningStatus!=="ready")return;
+    const add=(parent,tag,text)=>{
+      const node=document.createElement(tag);
+      if(text!=null)node.textContent=text;
+      parent.append(node);return node;
+    };
+    const fmt=value=>Number.isFinite(value)?(value*factor).toFixed(2)+" "+unit:"—";
+    const metric=(name,value)=>{add(stats,"dt",name);add(stats,"dd",value);};
+    const minutes=n=>n+tr("분"," min");
+    const matched=rows.findLast(p=>Number.isFinite(live[p.index]) && Number.isFinite(p.observed_mean) && p.samples>0);
+    if(!rows.length)notice.textContent=tr("아직 공통 난방 곡선이 없습니다. 학습이 반영되면 표시됩니다.","No common curve yet. It will appear after learning.");
+    else if(!heating)notice.textContent=tr("난방 중에는 이번 회차의 실측 상승량을 함께 표시합니다.","The current rise appears during heating.");
+    else if(!live.length)notice.textContent=active?tr("첫 5분 관측 완료 대기","Waiting for the first complete five-minute interval"):tr("이번 난방의 유효한 실측 자료가 없습니다.","No valid measurements for this run.");
+    else if(!matched)notice.textContent=tr("같은 시간대의 실측 평균이 없어 비교를 보류합니다.","No matching observed interval for comparison.");
+    else {
+      metric(tr("비교 시점","Comparison time"),minutes((matched.index+1)*5));
+      metric(tr("실측 평균","Observed mean"),fmt(matched.observed_mean));
+      metric(tr("이번 난방","Current run"),fmt(live[matched.index]));
+      metric(tr("이번 난방 − 평균","Run − mean"),fmt(live[matched.index]-matched.observed_mean));
+      if(matched.samples<3)notice.textContent=tr("해당 구간의 실측 표본이 3회 미만입니다.","Fewer than three observations for this interval.");
+    }
+    if(Number.isFinite(plan?.common_extension) && plan.common_extension>0){
+      metric(tr("공통곡선 누적 연장","Curve extension"),minutes(Number(plan.common_extension.toFixed(2))));
+      if(Number.isFinite(plan.common_gap))metric(tr("연장 판단 당시 부족분","Lag at extension"),fmt(plan.common_gap));
+    }
+    if(!rows.length && !live.length)return;
+    const series=[
+      [tr("공통곡선","Common curve"),"var(--primary-color,#0288d1)",rows.map(p=>[p.index,p.rise])],
+      [tr("실측 평균","Observed mean"),"var(--secondary-text-color,#657588)",rows.filter(p=>p.samples>0 && Number.isFinite(p.observed_mean)).map(p=>[p.index,p.observed_mean])],
+      [tr("이번 난방","Current run"),"var(--warning-color,#e78227)",live.map((v,i)=>[i,v]).filter(([,v])=>Number.isFinite(v))],
+    ].filter(([, ,points])=>points.length);
+    if(!series.length)return;
+    const svgNode=(tag,props,text)=>{
+      const el=document.createElementNS("http://www.w3.org/2000/svg",tag);
+      for(const [key,value] of Object.entries(props))el.setAttribute(key,value);
+      if(text!=null)el.textContent=text;
+      return el;
+    };
+    const svg=svgNode("svg",{viewBox:"0 0 "+width+" 196",role:"img","aria-label":tr("가동시간별 온도 상승량","Temperature rise by runtime")});
+    root.append(svg);
+    const points=series.flatMap(s=>s[2]),values=points.map(p=>p[1]*factor);
+    const max=Math.max(...points.map(p=>p[0]+1)),low=Math.min(0,...values),high=Math.max(.1,...values);
+    const x=i=>48+i/max*(width-74),y=v=>154-(v-low)/(high-low)*132;
+    for(let i=0;i<=3;i++){
+      const v=low+(high-low)*i/3;
+      svg.append(svgNode("line",{x1:48,x2:width-26,y1:y(v),y2:y(v),stroke:"var(--divider-color,#e1e6ec)"}),
+        svgNode("text",{x:42,y:y(v)+4,"text-anchor":"end"},v.toFixed(2)));
+    }
+    svg.append(svgNode("text",{x:5,y:12},unit));
+    const step=Math.max(1,Math.ceil(max/(width<440?3:8)));
+    for(let i=0;i<=max;i+=step)svg.append(svgNode("text",{x:x(i),y:180,"text-anchor":"middle"},minutes(i*5)));
+    const legend=add(root,"div");legend.className="graph-legend";
+    for(const [label,color,points] of series){
+      let path="",previous=-2;
+      for(const [index,value] of points){
+        if(index===0)path="M"+x(0)+" "+y(0);
+        path+=(index===0 || previous+1===index?" L":" M")+x(index+1)+" "+y(value*factor);
+        previous=index;
+      }
+      const dashed=color.includes("secondary");
+      svg.append(svgNode("path",{d:path,fill:"none",stroke:color,"stroke-width":2.5,"stroke-dasharray":dashed?"5 5":"none"}));
+      for(const [index,value] of points){
+        const dot=svgNode("circle",{cx:x(index+1),cy:y(value*factor),r:3,fill:color});
+        dot.append(svgNode("title",{},label+" · "+minutes((index+1)*5)+" · "+fmt(value)));svg.append(dot);
+      }
+      const item=add(legend,"span"),swatch=add(item,"i");
+      swatch.className="swatch";swatch.style.background=color;
+      item.append(label);
+    }
+    if(!rows.length)return;
+    const details=add(root,"details");details.open=!!expanded;
+    add(details,"summary",tr("구간별 학습 데이터","Interval data"));
+    add(details,"p",tr("공통곡선에는 장기 참고값이 포함될 수 있습니다. 실측 평균은 이 참고값을 제외합니다.","The common curve may include a long-term reference. The observed mean excludes it."));
+    const wrap=add(details,"div");wrap.className="analysis-table-wrap";
+    const table=add(wrap,"table");table.className="analysis-table";
+    const header=add(table,"tr");
+    for(const title of (en?["Runtime","Common rise","Samples","Range","Long-term","Mean","Current"]:["가동 시간","공통 변화량","ON 관측 횟수","ON 관측 범위","장기 참고값","실측 평균","이번 난방"]))add(header,"th",title);
+    for(const point of rows){
+      const row=add(table,"tr");
+      const range=Number.isFinite(point.minimum)&&Number.isFinite(point.maximum)?fmt(point.minimum)+" ~ "+fmt(point.maximum):"—";
+      for(const cell of [minutes((point.index+1)*5),fmt(point.rise),point.samples??"—",range,fmt(point.seed_rise),fmt(point.observed_mean),fmt(live[point.index])])add(row,"td",cell);
     }
   }
 
@@ -1653,41 +2241,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const numeric = value => typeof value === "number" && Number.isFinite(value);
     const unit = this._hass?.config?.unit_system?.temperature || "°C";
     const factor = unit === "°F" ? 1.8 : 1;
-    const commonRoot=this.shadowRoot.querySelector(".common-on-content");
-    if(commonRoot){
-      const rows=Array.isArray(this.learningData?.common_on)?this.learningData.common_on:[];
-      const signature=JSON.stringify([rows,unit,this.learningStatus]);
-      if(commonRoot.dataset.signature!==signature){
-        commonRoot.dataset.signature=signature;commonRoot.replaceChildren();
-        if(!rows.length){const p=document.createElement("p");p.textContent="공통 난방 곡선의 관측 자료가 없습니다.";commonRoot.append(p);}
-        else{
-          // Draw cumulative values without bridging missing bins; related: curve_api.py.
-          const points=rows.filter(point=>Number.isInteger(point.index)&&numeric(point.rise)).sort((a,b)=>a.index-b.index);
-          if(points.length){
-            const ns="http://www.w3.org/2000/svg",svg=document.createElementNS(ns,"svg");
-            svg.setAttribute("viewBox","0 0 600 160");svg.setAttribute("role","img");svg.setAttribute("aria-label","공통 난방 곡선");
-            svg.style.width="100%";svg.style.maxHeight="180px";
-            const maxMinutes=Math.max(5,...points.map(point=>(point.index+1)*5));
-            const values=[0,...points.map(point=>point.rise*factor)],low=Math.min(...values),high=Math.max(...values),span=Math.max(.1,high-low);
-            const xy=(minutes,value)=>`${30+540*minutes/maxMinutes},${140-120*(value*factor-low)/span}`;
-            let path="",previous=-1;
-            for(const point of points){
-              if(point.index===0)path+=`M ${xy(0,0)} L ${xy(5,point.rise)} `;
-              else path+=`${point.index===previous+1?"L":"M"} ${xy((point.index+1)*5,point.rise)} `;
-              previous=point.index;
-            }
-            const line=document.createElementNS(ns,"path");line.setAttribute("d",path);line.setAttribute("fill","none");line.setAttribute("stroke","currentColor");line.setAttribute("stroke-width","2");svg.append(line);commonRoot.append(svg);
-          }
-          const table=document.createElement("table"),header=document.createElement("tr");table.className="analysis-table";
-          for(const title of ["가동 시간","공통 변화량","ON 관측 횟수","ON 관측 범위","장기 참고값"]){const th=document.createElement("th");th.textContent=title;header.append(th);}table.append(header);
-          const format=value=>numeric(value)?`${(value*factor).toFixed(2)} ${unit}`:"—";
-          for(const point of rows){const row=document.createElement("tr");
-            for(const value of [`${point.minutes}분`,format(point.rise),String(point.samples),numeric(point.minimum)&&numeric(point.maximum)?`${format(point.minimum)} ~ ${format(point.maximum)}`:"—",format(point.seed_rise)]){const cell=document.createElement("td");cell.textContent=value;row.append(cell);}table.append(row);}
-          commonRoot.append(table);
-        }
-      }
-    }
-    const points = layer => Array.isArray(curve?.[layer]) ? curve[layer].filter(point=>Number.isInteger(point.index)&&point.index>=0&&numeric(point.delta)).map(point=>({...point,minutes:(point.index+1)*5,delta:point.delta*factor})).sort((a,b)=>a.index-b.index) : [];
+    this.drawCommonHeating();
+    const points = layer => Array.isArray(curve?.[layer]) ? curve[layer].filter(point=>Number.isInteger(point?.index)&&point.index>=0&&numeric(point.delta)).map(point=>({...point,minutes:(point.index+1)*5,delta:point.delta*factor})).sort((a,b)=>a.index-b.index) : [];
     const layers = {current:points("current"),long_term:points("long_term")};
     const values = [...layers.current,...layers.long_term].map(point=>point.delta);
     const notices = {idle:"표시할 항목을 선택해 주세요.",loading:"학습 커브를 불러오는 중입니다.",unavailable:"학습 저장소를 사용할 수 없습니다.",error:"학습 커브를 조회할 수 없습니다. 통합 버전과 조회 권한을 확인해 주세요."};
@@ -1722,7 +2277,6 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         intervals.replaceChildren(...weights.map(row =>
           new Option(`${row.index*5}–${(row.index+1)*5}분`, row.index)));
       }
-      intervals.hidden = weights.length < 2;
       const context = `${this.selectedEntry}:${this.learningKind}`;
       if (chart.weightContext !== context) {
         chart.weightContext = context;
@@ -1750,7 +2304,17 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           label("장기 반영률"), ` ${valid ? (100-percent) + "%" : "—"}`, ...fallback);
       };
       chart.showWeight(chart.weightIndex);
-      box.querySelector(".learning-kind").value=this.learningKind;
+      // Keep stored curves independent of live prediction weights. Related: runtime.py, curve_api.py.
+      const available = this.learningStatus === "ready" && values.length > 0;
+      const kindTitle = document.createElement("span");
+      kindTitle.textContent = this.cycleKind(this.learningKind);
+      box.querySelector("h2").replaceChildren(kindTitle, this.panelEnglish ? " · Learning status" : " · 학습 현황");
+      box.querySelector(".learning-metrics").hidden = !available;
+      box.querySelector(".analysis-model-state").hidden = !curve?.promotion;
+      box.querySelector(".graph-legend").hidden = !available;
+      box.querySelector(".learning-detail").hidden = !available;
+      weighting.hidden = !weights.length;
+      intervals.hidden = weights.length < 2;
       const refresh=box.querySelector(".learning-refresh");if(refresh)refresh.disabled=!this.learningKey||this.learningStatus==="loading";
       const notice=box.querySelector(".learning-notice");
       notice.textContent=notices[this.learningStatus] || (!values.length?"이 종류의 학습된 5분 구간이 없습니다.":"");notice.hidden=!notice.textContent;
@@ -1766,15 +2330,27 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if(weakest && aggregate.reasons?.length && curve.current_confidence<(curve.promotion.threshold??0.7)){
         currentScore.append(` · ${weakest.index*5}–${weakest.minutes}분 · 표본 ${weakest.samples}개 · ${this.promotionReason(aggregate.reasons)}`);
       }
-      box.querySelector("[data-learning=current-coverage]").textContent=curve?`${covered.filter(point=>point.samples>=3).length} / ${covered.length}`:"—";
-      box.querySelector("[data-learning=long-confidence]").textContent=curve && !layers.long_term.length?"학습 데이터 없음":confidence(curve?.long_term_confidence);
+      // Render only measured values, including genuine zero scores. Related: curve_memory.py.
+      const sampled = covered.filter(point=>point.samples>=3).length;
+      const coverage = box.querySelector("[data-learning=current-coverage]");
+      coverage.textContent = covered.length ? `${sampled} / ${covered.length}` : "—";
+      const longScore = box.querySelector("[data-learning=long-confidence]");
+      longScore.textContent = curve && !layers.long_term.length ? "학습 데이터 없음" : confidence(curve?.long_term_confidence);
+      for (const [cell, score] of [[currentScore,layers.current.length ? curve?.current_confidence : null],
+          [coverage,sampled / covered.length],[longScore,layers.long_term.length ? curve?.long_term_confidence : null]]) {
+        if (!numeric(score) || score < 0 || score > 1) continue;
+        const bar = document.createElement("progress");
+        bar.value = score;
+        bar.setAttribute("aria-hidden","true");
+        cell.append(bar);
+      }
       let samples = box.querySelector(".sunrise-learning-samples");
       if (!samples) {
         samples = document.createElement("p");
         samples.className = "sunrise-learning-samples";
         chart.before(samples);
       }
-      samples.hidden = !["SOLAR_GAIN", "SUNRISE_HEATING"].includes(this.learningKind);
+      samples.hidden = !curve || !["SOLAR_GAIN", "SUNRISE_HEATING"].includes(this.learningKind);
       if (!samples.hidden) {
         const label = document.createElement("span");
         label.textContent = this.learningKind === "SOLAR_GAIN" ? "유효 일출 표본" : "유효 가동 표본";
@@ -1785,9 +2361,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           samples.append(" · ", residual, ` ${curve?.residual_samples ?? "—"} / 10`);
         }
       }
-      // Keep existing plots during refresh and skip unchanged geometry/data.
-      // Related: loadLearning, startGraphLifecycle and frontend browser tests.
-      if(this.learningStatus==="loading" && chart.firstChild)return;
+      // Retain a refreshing plot only for the same room and type. Related: loadLearning.
+      if(this.learningStatus==="loading" && chart.firstChild && chart.plotContext===context)return;
+      chart.plotContext=context;
       const signature=JSON.stringify([this.learningKey,this.learningKind,this.learningStatus,curve,unit,chart.clientWidth]);
       if(chart.plotSignature===signature)return;
       chart.plotSignature=signature;
@@ -1875,7 +2451,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const key=this.learningKey,request=++this.cyclesRequest;
     const entry=this.registry.find(item=>item.unique_id===this.selectedEntry);
     const query={type:"adaptive_floor_heating/curve_cycles",entity_id:entry.entity_id,limit:this.cyclesLimit};
-    if(this.cyclesKind)query.curve_type=this.cyclesKind;
+    query.curve_type=this.learningKind;
     if(this.cyclesAccepted!=="")query.accepted=this.cyclesAccepted==="true";
     this.cyclesStatus="loading";this.cyclesData=null;this.drawCycleAnalysis();let timeout;
     try{
@@ -2168,13 +2744,30 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const root=this.shadowRoot.querySelector("#learning .analysis-summary");if(!root)return;
     this.shadowRoot.querySelector(".analysis-refresh").hidden = !this.learningKey
       || ![this.learningStatus, this.cyclesStatus].some(status => ["error", "unavailable"].includes(status));
-    root.replaceChildren();
+    // Preserve keyboard focus across status updates. Related: test_cycle_analysis_frontend.cjs.
+    const counts = this.shadowRoot.querySelector(".accepted-counts");
+    counts.replaceChildren();
     for(const kind of ["WARM_HEATING","PREDICTIVE_WARM_HEATING","COOLING","SOLAR_GAIN","SUNRISE_HEATING"]){
-      const curve=this.learningData?.curves?.[kind],card=document.createElement("div");card.className="analysis-stat";
-      const title=document.createElement("h3"),count=document.createElement("strong"),caption=document.createElement("p");
-      title.textContent=this.cycleKind(kind);count.textContent=curve?`${curve.accepted} / ${curve.rejected}`:"—";
-      caption.textContent="학습 반영 / 제외 · 누적 기록";
-      card.append(title,count,caption);root.append(card);
+      const curve=this.learningData?.curves?.[kind];
+      let card=root.querySelector('[data-kind="'+kind+'"]');
+      if (!card) {
+        card=document.createElement("button");
+        card.type="button";
+        card.className="analysis-stat";
+        card.dataset.kind=kind;
+        card.innerHTML="<b></b><strong></strong><span></span>";
+        root.append(card);
+      }
+      card.setAttribute("aria-pressed",String(kind===this.learningKind));
+      const [title,count,caption]=card.children;
+      title.textContent=this.cycleKind(kind);
+      const formatCount=value=>Number.isFinite(value)?String(value)+(this.panelEnglish?"":"회"):"—";
+      count.textContent=(this.panelEnglish?"Applied ":"학습 반영 ")+formatCount(curve?.accepted);
+      caption.textContent=(this.panelEnglish?"Excluded ":"제외 ")+formatCount(curve?.rejected);
+      const term = document.createElement("dt"), total = document.createElement("dd");
+      term.textContent = title.textContent;
+      total.textContent = Number.isFinite(curve?.accepted) ? (this.panelEnglish ? String(curve.accepted) : curve.accepted+"회") : "—";
+      counts.append(term,total);
     }
     if(summaryOnly)return;
     const cycles=this.cyclesData?.cycles||[];
@@ -2183,16 +2776,37 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     retention.hidden = !retention.textContent;
     const notices={idle:"표시할 항목을 선택해 주세요.",loading:"사이클 기록을 불러오는 중입니다.",error:"조회에 실패했습니다. 통합 업데이트와 읽기 권한을 확인한 뒤 다시 시도해 주세요.",unavailable:"학습 저장소를 사용할 수 없습니다."};
     this.shadowRoot.querySelector(".analysis-notice").textContent=notices[this.cyclesStatus]||(cycles.length?"":"조건에 맞는 종료된 사이클이 없습니다.");
-    this.shadowRoot.querySelector(".analysis-count").textContent=this.cyclesStatus==="ready"?`최근 ${cycles.length}건 / 조건에 맞는 전체 ${this.cyclesData.total}건 · 시작 시각 표시, 관측 종료 최신순`:"";
+    this.shadowRoot.querySelector(".analysis-count").textContent=this.cyclesStatus==="ready" && cycles.length?`최근 ${cycles.length}건 / 조건에 맞는 전체 ${this.cyclesData.total ?? '—'}건 · 시작 시각 표시, 관측 종료 최신순`:"";
     const list=this.shadowRoot.querySelector(".analysis-list");
-    this.shadowRoot.querySelector(".analysis-workspace").append(this.shadowRoot.querySelector(".analysis-detail"));
+    // Avoid a selection prompt without selectable history. Related: test_cycle_analysis_frontend.cjs.
+    const workspace=this.shadowRoot.querySelector(".analysis-workspace");
+    const detail=this.shadowRoot.querySelector(".analysis-detail");
+    workspace.append(detail);
+    workspace.classList.toggle("empty", !cycles.length);
+    detail.hidden=!cycles.length;
     list.replaceChildren();
     if(!cycles.some(cycle=>this.cycleKey(cycle)===this.selectedCycle))this.selectedCycle=cycles.length?this.cycleKey(cycles[0]):null;
     for(const cycle of cycles){
       const button=document.createElement("button");button.className="analysis-record";button.dataset.cycleKey=this.cycleKey(cycle);
       button.setAttribute("aria-pressed",String(button.dataset.cycleKey===this.selectedCycle));
       const heading=document.createElement("b"),time=document.createElement("span"),reason=document.createElement("span");
-      heading.textContent=`${this.cycleLearningLabel(cycle)} · ${this.cycleKind(cycle.curve_type)}`;time.textContent=this.cycleTime(cycle.started_at);
+      // Summarize heater runtime or observed bucket changes. Related: curve_storage.py.
+      const result=document.createElement("span");
+      result.textContent=this.cycleLearningLabel(cycle);
+      result.style.display="inline";
+      heading.append(result," · "+this.cycleTime(cycle.started_at));
+      const heating=cycle.curve_type?.endsWith("HEATING");
+      const buckets=Array.isArray(cycle.buckets)?cycle.buckets:[];
+      const duration=heating?cycle.heating_duration_minutes:null;
+      const delta=heating
+        ? Number.isFinite(cycle.start_temperature)&&Number.isFinite(cycle.off_temperature)?cycle.off_temperature-cycle.start_temperature:null
+        : buckets.length && buckets.every(row=>Number.isFinite(row?.delta))?buckets.reduce((sum,row)=>sum+row.delta,0):null;
+      const unit=this._hass?.config?.unit_system?.temperature||"°C";
+      const summary=[];
+      if(Number.isFinite(duration))summary.push(Math.round(duration)+(this.panelEnglish?" min":"분"));
+      if(Number.isFinite(delta))summary.push((delta>0?"+":"")+(delta*(unit==="°F"?1.8:1)).toFixed(2)+" "+unit);
+      time.textContent=summary.join(" · ");
+      time.hidden=!summary.length;
       reason.textContent=this.cycleReason(cycle.quality_reason);
       button.append(heading,time,reason);button.addEventListener("click",()=>{this.selectedCycle=button.dataset.cycleKey;this.drawCycleAnalysis();});list.append(button);
     }
@@ -2443,138 +3057,14 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     chart.append(svg);
   }
 
-  syncSensors() {
-    const climate=this.registry.find(entry=>entry.unique_id===this.selectedEntry);
-    const connected=this.isConnected && this.registryStatus==="ready" && this._hass?.connection?.connected!==false;
-    const sensors=[];
-    const climateState=climate?this._hass?.states?.[climate.entity_id]:null;
-    const temperatureEntity=climateState?.attributes?.temperature_sensor_entity_id;
-    if(connected && climate?.config_entry_id && typeof temperatureEntity==="string" && this._hass.states[temperatureEntity]
-        ){
-      sensors.push({platform:"configured",entity_id:temperatureEntity,unique_id:`${climate.config_entry_id}_configured_temperature`,config_entry_id:climate.config_entry_id,name:"실내 온도 센서",sensor_role:"observation"});
-    }
-    const phaseLabels={
-      observation_status:{idle:"대기",heating_delay:"가동 후 온도 반응 대기",heating_response:"가동 중 온도 상승 관측",response_wait:"정지 후 지연 반응 대기",residual_rising:"정지 후 잔열 상승 관측",peak_confirming:"최고점 확인 중",cooling:"최고점 이후 냉각 관측",fault:"관측 오류"},
-      learning_status:{idle:"대기",heating:"난방 곡선 관측 중",post_heat_rise:"정지 후 잔열 관측 중",cooling:"최고점 이후 냉각 관측 중",applied:"학습 반영 완료",excluded:"표본 제외",storage_error:"학습 저장 오류"},
-      prediction_status:{idle:"대기",inactive:"예측 운전 비활성",fault:"오류",minimum_on:"최소 가동 시간 대기",insufficient_reports:"온도 관측 수집 중",insufficient_evidence:"예측 근거 부족",ready:"예측 가능",waiting_peak:"정지 후 최고점 확인 중",completed:"관측 완료"},
-    };
-    for(const [phase,key] of [["observation","observation_status"],["learning","learning_status"],["prediction","prediction_status"]]){
-      const display=this.shadowRoot.querySelector(`[data-sensor-phase="${phase}"]`),value=this.diagnosticSensorValue(key);
-      if(display){
-        const valid=connected&&climateState&&!['unknown','unavailable'].includes(climateState.state);
-        const current=valid?value:null;
-        display.textContent=phaseLabels[key][current]||"확인 불가";
-        const card=display.parentElement;
-        const active=({observation_status:["heating_delay","heating_response","response_wait","residual_rising","peak_confirming","cooling"],learning_status:["heating","post_heat_rise","cooling"],prediction_status:["ready","minimum_on","insufficient_reports","waiting_peak"]})[key].includes(current);
-        const failed=["fault","failed","storage_error"].includes(current),complete=["completed","applied"].includes(current),warning=["excluded","interrupted","insufficient_evidence"].includes(current);
-        card.classList.toggle("is-active",active);card.classList.toggle("is-error",failed);card.classList.toggle("is-complete",complete);card.classList.toggle("is-warning",warning);
-        if(active)card.setAttribute("aria-current","step");else card.removeAttribute("aria-current");
-        let badge=card.querySelector(".sensor-role-badge");if(!badge){badge=document.createElement("em");badge.className="sensor-role-badge";card.append(badge);}
-        badge.textContent=failed?"오류 확인":warning?"확인 필요":complete?"완료":active?(current==="ready"?"사용 가능":current==="minimum_on"||current==="scheduled"?"시간 대기":"진행 중"):valid?"대기":"상태 확인 불가";
-      }
-    }
-    this.sensorCandidates=sensors;
-    const discovery=connected && climate ? `${this.generation}:${climate.unique_id}:${this.sensorHours}:${sensors.map(entry=>`${entry.entity_id}:${this._hass.states[entry.entity_id]?.attributes?.unit_of_measurement||""}`).join("|")}`:null;
-    if(discovery!==this.sensorDiscovery)this.sensorDiscovery=discovery;
-    this.shadowRoot.querySelector(".sensor-period").value=String(this.sensorHours);
-    this.selectedSensor=sensors[0]?.unique_id||"";
-    this.sensorEntry=sensors[0]||null;
-    this.sensorUnit=this._hass?.states?.[this.sensorEntry?.entity_id]?.attributes?.unit_of_measurement||"";
-    const key=sensors.length?`${discovery}:${this.selectedSensor}:${this.sensorUnit}`:null;
-    if(key===this.sensorKey)return;
-    this.sensorKey=key;this.sensorRequest++;this.sensorRows=[];this.sensorStatus=key?"idle":connected?"unconfigured":"idle";this.drawSensorHistory();
-    if(key)this.loadSensorHistory();
-  }
-
-  async loadSensorHistory() {
-    if(!this.sensorKey || !this.isConnected)return;
-    const key=this.sensorKey,request=++this.sensorRequest,discovery=this.sensorDiscovery;
-    const candidates=this.sensorCandidates.map(entry=>({...entry,unit:this._hass.states[entry.entity_id]?.attributes?.unit_of_measurement||""}));
-    const end=Date.now(),start=end-this.sensorHours*3600000;
-    this.sensorStatus="loading";this.drawSensorHistory();let timeout;
-    try{
-      const response=await Promise.race([this._hass.callWS({type:"history/history_during_period",entity_ids:candidates.map(entry=>entry.entity_id),start_time:new Date(start).toISOString(),end_time:new Date(end).toISOString(),include_start_time_state:true,significant_changes_only:false,minimal_response:false,no_attributes:false}),new Promise((resolve,reject)=>{timeout=setTimeout(()=>reject(Error("timeout")),15000);})]);
-      if(key!==this.sensorKey || request!==this.sensorRequest || !this.isConnected)return;
-      const histories=new Map();
-      for(const candidate of candidates){
-      let attrs={};
-      const rows=(Array.isArray(response?.[candidate.entity_id])?response[candidate.entity_id]:[]).map(record=>{
-        const timestamp=record.lu??record.last_updated??record.lc??record.last_changed;
-        const time=typeof timestamp==="number"?timestamp*1000:Date.parse(timestamp);
-        attrs=record.a??record.attributes??attrs;
-        const raw=record.s??record.state;
-        const numeric=typeof raw==="number" || typeof raw==="string" && raw.trim()!=="";
-        const value=numeric && Number.isFinite(Number(raw)) && (attrs.unit_of_measurement||"")===candidate.unit ? Number(raw):null;
-        return {time,value};
-      }).filter(row=>Number.isFinite(row.time)&&row.time<=end).sort((a,b)=>a.time-b.time);
-      const seed=rows.filter(row=>row.time<=start).at(-1),visible=rows.filter(row=>row.time>start);
-      if(seed)visible.unshift({...seed,time:start});
-      if(visible.some(row=>row.value!==null))histories.set(candidate.unique_id,visible);
-      }
-      if(discovery!==this.sensorDiscovery)return;
-      this.sensorRows=histories.get(this.selectedSensor)||[];this.sensorStart=start;this.sensorEnd=end;
-      this.sensorStatus=this.sensorRows.some(row=>row.value!==null)?"ready":"empty";
-    }catch{
-      if(key!==this.sensorKey || request!==this.sensorRequest || !this.isConnected)return;
-      this.sensorRows=[];this.sensorStatus="error";
-    }finally{clearTimeout(timeout);if(key===this.sensorKey && request===this.sensorRequest)this.drawSensorHistory();}
-  }
-
-  drawSensorHistory() {
-    const chart=this.shadowRoot.querySelector(".sensor-chart");if(!chart)return;
-    const notice=this.shadowRoot.querySelector(".sensor-notice"),refresh=this.shadowRoot.querySelector(".sensor-refresh");
-    if(!notice||!refresh)return;
-    notice.textContent=({idle:"실내 온도 이력을 불러오는 중입니다.",unconfigured:"설정된 실내 온도 센서를 찾을 수 없습니다.",loading:"실내 온도 이력을 불러오는 중입니다.",empty:"이 기간에 온도 변화율을 계산할 수 있는 숫자 이력이 없습니다.",error:"실내 온도 이력을 조회할 수 없습니다. Recorder 설정과 권한을 확인해 주세요."})[this.sensorStatus]||"";
-    refresh.disabled=!this.sensorKey || this.sensorStatus==="loading";
-    // Preserve the current sensor plot while its replacement is being fetched.
-    // Related: loadSensorHistory and test_sensor_frontend.cjs.
-    if(this.sensorStatus==="loading" && chart.firstChild)return;
-    const signature=JSON.stringify([this.sensorKey,this.sensorStatus,this.sensorRows,this.sensorStart,this.sensorEnd,this.sensorUnit,this._hass?.config?.time_zone,chart.clientWidth]);
-    if(chart.plotSignature===signature)return;
-    chart.plotSignature=signature;
-    chart.replaceChildren();
-    const detail=this.shadowRoot.querySelector(".sensor-detail");detail.textContent="5분 간격 온도 차이 × 12로 계산한 시간당 변화율입니다. 정상값은 다음 보고까지 유지하며 변화가 없으면 0입니다. 예측·제어 계산과는 별개입니다.";
-    if(this.sensorStatus!=="ready" || chart.clientWidth<100)return;
-    // Sample held Recorder states on clock-aligned five-minute boundaries for display only.
-    // Reject intervals crossing invalid states; related: loadSensorHistory, test_sensor_frontend.cjs.
-    const stepMs=5*60*1000,rates=[];
-    let cursor=0,held=null,previousValue=null;
-    const first=Math.ceil(this.sensorStart/stepMs)*stepMs;
-    for(let time=first;time<=this.sensorEnd;time+=stepMs){
-      let interrupted=false;
-      while(cursor<this.sensorRows.length && this.sensorRows[cursor].time<=time){
-        held=this.sensorRows[cursor++].value;
-        if(held===null)interrupted=true;
-      }
-      if(time>first)rates.push({time,value:previousValue!==null&&held!==null&&!interrupted?(held-previousValue)*12:null});
-      previousValue=held;
-    }
-    const validRates=rates.filter(row=>row.value!==null);
-    if(!validRates.length){this.sensorStatus="empty";notice.textContent="변화율을 계산할 수 있는 정상 5분 구간이 없습니다.";return;}
-    const width=chart.clientWidth,left=64,right=width-12,top=30,bottom=180,unit=this.sensorUnit||"온도";
-    const values=validRates.map(row=>row.value);
-    let low=values.reduce((a,b)=>Math.min(a,b),Infinity),high=values.reduce((a,b)=>Math.max(a,b),-Infinity);const padding=Math.max((high-low)*.15,Math.abs(high)*.15,.01);low-=padding;high+=padding;
-    const x=time=>left+(time-this.sensorStart)/(this.sensorEnd-this.sensorStart)*(right-left),y=value=>bottom-(value-low)/(high-low)*(bottom-top);
-    const svg=document.createElementNS("http://www.w3.org/2000/svg","svg");svg.setAttribute("viewBox",`0 0 ${width} 225`);svg.setAttribute("role","img");svg.setAttribute("aria-label",`실내 온도 시간당 변화율 (${unit}/h)`);
-    const add=(tag,attrs,text)=>{const node=document.createElementNS(svg.namespaceURI,tag);Object.entries(attrs).forEach(([key,value])=>node.setAttribute(key,value));if(text!==undefined)node.textContent=text;svg.append(node);return node;};
-    add("text",{x:left,y:16},`온도 변화율 (${unit}/h)`);
-    const zero=low<=0&&high>=0?y(0):null;
-    for(let i=0;i<4;i++){const value=low+(high-low)*i/3;add("path",{class:"grid",d:`M${left} ${y(value)}H${right}`});add("text",{x:left-6,y:y(value)+4,"text-anchor":"end"},Number(value.toPrecision(3)).toString());}
-    if(zero!==null)add("path",{class:"grid",d:`M${left} ${zero}H${right}`,"stroke-dasharray":"3 3"});
-    const timeLabel=time=>new Intl.DateTimeFormat("ko-KR",{timeZone:this._hass?.config?.time_zone||"Asia/Seoul",hour:"2-digit",minute:"2-digit",hour12:false}).format(new Date(time));
-    for(let i=0;i<3;i++){const time=this.sensorStart+(this.sensorEnd-this.sensorStart)*i/2;add("text",{x:x(time),y:216,"text-anchor":i===0?"start":i===2?"end":"middle"},timeLabel(time));}
-    let d="",previous=null;for(const row of rates){if(row.value===null){previous=null;continue;}const rateX=x(row.time),rateY=y(row.value);d+=previous?`L${rateX} ${rateY}`:`M${rateX} ${rateY}`;previous=row;}
-    add("path",{class:"actual",d,"data-sensor-series":"true"});
-    const show=event=>{const rect=svg.getBoundingClientRect(),pointer=Math.max(left,Math.min(right,(event.clientX-rect.left)*width/rect.width)),time=this.sensorStart+(pointer-left)/(right-left)*(this.sensorEnd-this.sensorStart),row=rates.reduce((nearest,item)=>!nearest||Math.abs(item.time-time)<Math.abs(nearest.time-time)?item:nearest,null);detail.textContent=`${timeLabel(time)} · ${row?.value!=null?`${row.value.toFixed(3)} ${unit}/h`:"계산 가능한 변화율 없음"}`;};
-    svg.addEventListener("pointermove",show);svg.addEventListener("pointerdown",show);chart.append(svg);
-  }
-
   syncHistory() {
     const entry = this.registry.find(item => item.unique_id === this.selectedEntry);
     const unit = this._hass?.config?.unit_system?.temperature || "°C";
     const valid = this.isConnected && this.registryStatus === "ready" && entry && this._hass?.states?.[entry.entity_id] && this._hass?.connection?.connected !== false;
+    if (this.activeTab !== "dashboard") return;
     const key = valid ? `${entry.unique_id}:${entry.entity_id}:${this.historyHours}:${unit}:${this.generation}` : null;
-    this.shadowRoot.querySelectorAll(".history-period").forEach(select => {select.value = String(this.historyHours);});
+    const picker = this.shadowRoot.querySelector(".history-period");
+    if (picker) picker.value = String(this.historyHours);
     if (key === this.historyKey) return;
     this.historyKey = key;
     this.historyRequest += 1;
@@ -2736,6 +3226,80 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     return {reference,cooling};
   }
 
+  // Rebuild historical reservations only from a timestamped decision, never from a delayed OFF confirmation.
+  // Related: runtime.py, predictive_off_control.py, test_history_frontend.cjs.
+  stopPlans(attrs, heating) {
+    const plans = [];
+    const add = (end, extra, live) => {
+      if (!Number.isFinite(end) || !Number.isFinite(extra) || extra < 0) return;
+      const final = end * 1000;
+      if (!live && (final < this.historyStart || final > this.historyEnd)) return;
+      plans.push({initial:final-extra*60000, final, extra, live});
+    };
+    const records = new Map();
+    for (const event of this.operationEvents || []) {
+      if (event.kind === "off_prediction") records.set(event.data.off_at, event.data);
+    }
+    const last = attrs.last_off_prediction;
+    if (last && !records.has(last.off_at)) records.set(last.off_at,last);
+    for (const record of records.values()) {
+      const decision = record.decision_forecast?.generated_at;
+      const control = record.off_control;
+      if (Number.isFinite(decision) && record.off_at*1000 >= this.historyStart && record.off_at*1000 <= this.historyEnd && Number.isFinite(record.advance_minutes) && Number.isFinite(control?.planned_minutes)) {
+        add(decision + record.advance_minutes*60, control.extension_minutes ?? 0, false);
+      }
+    }
+    const plan = attrs.runtime_off_plan ?? (attrs.heating_prediction_info?.model === "runtime" ? attrs.heating_prediction_info : null);
+    if (heating && plan) add(plan.planned_off_at, plan.extension_minutes ?? 0, true);
+    return plans;
+  }
+
+  // Keep observed heating edges distinct from scheduled stops and gaps. Related: decodeHistory, panel.en.js.
+  heatingSpans(rows) {
+    const spans = [];
+    let run;
+    for (const [index,row] of rows.entries()) {
+      if (row.heater && !run) {
+        run = {start:row.time, end:this.historyEnd, started:rows[index-1]?.heater === false, stopped:false};
+        spans.push(run);
+      } else if (!row.heater && run) {
+        run.end = row.time;
+        run.stopped = row.heater === false;
+        run = null;
+      }
+    }
+    return spans;
+  }
+
+  // Use separate lanes for closely spaced reservations. Related: stopPlans, test_history_frontend.cjs.
+  drawStopPlans(plans, {add,x,left,right,top,bottom,timeLabel,english}) {
+    const used = [Infinity,Infinity];
+    for (const plan of [...plans].reverse()) {
+      for (const revised of plan.extra > 0 ? [true,false] : [false]) {
+        const time = revised ? plan.final : plan.initial;
+        const pos = x(time);
+        if (pos < left || pos > right) continue;
+        const tone = revised ? "var(--warning-color,#ed8a3b)" : "var(--secondary-text-color,#657588)";
+        const name = revised ? (english ? "Revised" : "수정") : (english ? "Initial" : "최초");
+        const delta = revised ? " +"+Number(plan.extra.toFixed(2))+(english ? " min" : "분") : "";
+        const text = name+" "+timeLabel(time)+delta;
+        const line = add("line",{x1:pos,x2:pos,y1:top,y2:bottom,stroke:tone,"stroke-width":1.6,
+          "stroke-dasharray":revised?"6 4":"3 4","data-time":time,"data-series":revised?"revised-stop-plan":"initial-stop-plan"});
+        const title = document.createElementNS(line.namespaceURI,"title");
+        title.textContent = text;
+        line.append(title);
+        const lane = revised ? 1 : 0;
+        const size = text.length*7+18;
+        const start = Math.max(left,Math.min(pos-size/2,right-size));
+        if (start+size > used[lane]) continue;
+        used[lane] = start-4;
+        const y = revised ? 34 : 16;
+        add("circle",{cx:pos,cy:top,r:3,fill:tone});
+        add("text",{x:start,y,class:"plot-label",style:"fill:"+tone},text);
+      }
+    }
+  }
+
   drawHistory() {
     const root = this.shadowRoot;
     const unit = this._hass?.config?.unit_system?.temperature || "°C";
@@ -2764,38 +3328,48 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     root.querySelectorAll(".history-notice").forEach(notice => {notice.textContent = messages[this.historyStatus] || "";notice.hidden = !notice.textContent;});
     root.querySelectorAll(".history-refresh").forEach(button => {button.disabled = !this.historyKey || this.historyStatus === "loading";});
     root.querySelectorAll(".history-chart").forEach(chart => {
+      const dashboard = !!chart.closest("#dashboard");
+      const plans = dashboard ? this.stopPlans(attrs,heating) : [];
       // HA pushes unrelated states too; retain SVG nodes until plot inputs change.
       // Related: renderState, loadHistory and test_history_frontend.cjs.
       if(this.historyStatus==="loading" && chart.firstChild)return;
-      const signature=JSON.stringify([this.historyKey,this.historyStatus,this.historyRows,this.historyStart,this.historyEnd,forecast,liveStart,english,savedSeries,attrs.last_peak_comparison,heating,liveModel,livePeak,planned,holdReason,lastStop?.off_at,lastStop?.advance_minutes,lastStop?.off_control?.extension_minutes,unit,this._hass?.config?.time_zone,chart.clientWidth]);
+      const signature=JSON.stringify([this.historyKey,this.historyStatus,this.historyRows,this.historyStart,this.historyEnd,forecast,liveStart,english,savedSeries,attrs.last_peak_comparison,heating,liveModel,livePeak,plans,planned,holdReason,lastStop?.off_at,lastStop?.advance_minutes,lastStop?.off_control?.extension_minutes,unit,this._hass?.config?.time_zone,chart.clientWidth]);
       if(chart.plotSignature===signature)return;
       chart.plotSignature=signature;
       chart.replaceChildren();
       chart.parentElement.querySelector(".graph-detail").textContent = "기록된 값은 다음 보고까지 유지해 표시합니다. 히터 확인 상태는 실제 열공급 측정값이 아닙니다.";
       if ((!forecast && !savedSeries.length && (this.historyStatus !== "ready" || !this.historyRows.length)) || !this.historyStart || chart.clientWidth < 100) return;
       const width = chart.clientWidth, height = 285;
-      const left = 55, right = width-12, top = 25, bottom = 195;
+      const left = dashboard ? 42 : 55, right = width-12, top = dashboard ? 46 : 25, bottom = 195;
       const rows = this.historyRows;
       const numbers = [...rows.flatMap(row => [row.current,row.target]).filter(value => value !== null),...[forecast,...savedSeries].flatMap(item=>item?item.points.map(point=>point.value):[])];
+      const peak = attrs.last_peak_comparison;
+      const peakTime = peak?.peak_at*1000;
+      const actual = dashboard && Number.isFinite(peak?.actual_peak) && peakTime >= this.historyStart && peakTime <= this.historyEnd
+        ? (unit === "°F" ? peak.actual_peak*1.8+32 : peak.actual_peak) : null;
+      if (actual !== null) numbers.push(actual);
+      const scalar = dashboard && !forecast && livePeak ? (unit==="°F" ? livePeak.value*1.8+32 : livePeak.value) : null;
+      if (scalar !== null) numbers.push(scalar);
       let low = numbers.length ? numbers.reduce((a,b)=>Math.min(a,b),Infinity) : 0;
       let high = numbers.length ? numbers.reduce((a,b)=>Math.max(a,b),-Infinity) : 1;
       const padding = Math.max((high-low)*.15,.3); low-=padding; high+=padding;
-      const plotEnd=Math.max(this.historyEnd,forecast?.points.at(-1).time||0,cooling?.points.at(-1).time||0);
+      const plotEnd=Math.max(this.historyEnd,plans.at(-1)?.final || 0,forecast?.points.at(-1).time||0,cooling?.points.at(-1).time||0);
       const x = time => left+(time-this.historyStart)/(plotEnd-this.historyStart)*(right-left);
       const y = value => bottom-(value-low)/(high-low)*(bottom-top);
       const ns = "http://www.w3.org/2000/svg";
       const svg = document.createElementNS(ns,"svg");
       svg.setAttribute("viewBox",`0 0 ${width} ${height}`);svg.setAttribute("role","img");svg.setAttribute("aria-label",`기록된 실내 온도, 목표온도와 히터 ON 확인 구간 (${unit})`);
       const add = (tag, attrs, text) => {const node = document.createElementNS(ns,tag);Object.entries(attrs).forEach(([key,value]) => node.setAttribute(key,value));if(text!==undefined)node.textContent=text;svg.append(node);return node;};
-      const clip=document.createElementNS(ns,"clipPath");clip.id="prediction-plot-clip";
+      const clip=document.createElementNS(ns,"clipPath");clip.id=dashboard?"dashboard-plot-clip":"prediction-plot-clip";
       const clipRect=document.createElementNS(ns,"rect");
       for(const [key,value] of Object.entries({x:left,y:top,width:right-left,height:bottom-top}))clipRect.setAttribute(key,value);
       clip.append(clipRect);svg.append(clip);
-      add("text",{x:left,y:15},numbers.length?`온도 (${unit})`:"유효한 온도 기록 없음");
+      if (dashboard) add("text",{x:0,y:16},unit);
+      else add("text",{x:left,y:15},numbers.length?`온도 (${unit})`:"유효한 온도 기록 없음");
       if(numbers.length)for (let i=0;i<4;i++) {const value=low+(high-low)*i/3;add("path",{class:"grid",d:`M${left} ${y(value)}H${right}`});add("text",{x:left-7,y:y(value)+4,"text-anchor":"end"},value.toFixed(1));}
       const timeLabel = time => new Intl.DateTimeFormat("ko-KR",{timeZone:this._hass?.config?.time_zone || "Asia/Seoul",hour:"2-digit",minute:"2-digit",hour12:false}).format(new Date(time));
       const showPlan = planned !== null && planned >= this.historyStart && planned <= plotEnd;
-      if (showPlan) {
+      if (!dashboard && showPlan) {
         const position = x(planned);
         add("line",{x1:position,x2:position,y1:top,y2:238,stroke:"var(--secondary-text-color,#657588)",
           "stroke-dasharray":"3 4","data-series":"initial-stop-plan"});
@@ -2803,7 +3377,20 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       }
       const ticks = width<420 ? 3 : 5;
       for(let i=0;i<ticks;i++){const time=this.historyStart+(plotEnd-this.historyStart)*i/(ticks-1);add("text",{x:x(time),y:272,"text-anchor":i===0?"start":i===ticks-1?"end":"middle"},timeLabel(time));}
-      add("text",{x:left,y:218},"히터 확인");
+      const spans = dashboard ? this.heatingSpans(rows) : [];
+      const duration = ms => Math.round(ms/60000)+(english ? " min" : "분");
+      const orange = "var(--warning-color,#ed8a3b)";
+      if (!dashboard) add("text",{x:left,y:218},"히터 확인");
+      for (const run of spans) {
+        const start = x(run.start), end = x(run.end);
+        add("rect",{x:start,y:top,width:end-start,height:bottom-top,fill:orange,opacity:.13,"data-series":"heating-span"});
+        for (const [edge,visible,pos] of [["ON",run.started,start],["OFF",run.stopped,end]]) {
+          if (visible) add("circle",{cx:pos,cy:232,r:3.5,stroke:orange,fill:edge==="ON"?orange:"var(--card-background-color,white)","data-edge":edge});
+        }
+        if (run.started && run.stopped && end-start >= 42) {
+          add("text",{x:(start+end)/2,y:215,"text-anchor":"middle"},duration(run.end-run.start));
+        }
+      }
       for (let i=0;i<rows.length;i++) {
         const row=rows[i], next=rows[i+1]?.time ?? this.historyEnd;
         add("rect",{x:x(row.time),y:226,width:Math.max(0,x(next)-x(row.time)),height:12,fill:row.heater===true?"var(--warning-color, #ed8a3b)":"var(--divider-color, #e1e6ec)",opacity:row.heater===null ? .2 : row.heater ? .6 : .35,"data-heater":row.heater===null?"unknown":String(row.heater)});
@@ -2826,7 +3413,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       ]) {
         if(!series)continue;
         const d=series.points.map((point,index)=>`${index?"L":"M"}${x(point.time)} ${y(point.value)}`).join("");
-        add("path",{d,fill:"none",stroke:color,"stroke-width":2,"stroke-dasharray":"5 4","data-series":name,"clip-path":"url(#prediction-plot-clip)"});
+        add("path",{d,fill:"none",stroke:color,"stroke-width":2,"stroke-dasharray":"5 4","data-series":name,"clip-path":"url(#"+clip.id+")"});
       }
       const comparison=attrs.last_peak_comparison;
       const absolute=value=>unit==="°F"?value*1.8+32:value;
@@ -2854,8 +3441,61 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if (liveStart) summary += (english ? " · Current predictive ON · " : " · 현재 예측 ON · ") + liveStart;
       chart.parentElement.querySelector(".graph-detail").textContent=summary;
       const legend=chart.parentElement.querySelector(".graph-legend");
-      if(legend)legend.textContent="실내 온도 · 목표온도 · 히터 ON 확인 · 주황 점선: 이전 OFF 예측 (다음 가동 전까지) · 파란 점선: 저장한 공통 냉각 예측"
-        +(showPlan?" · 세로 점선: 초기 정지 예약":"");
+      // Keep the full description available to assistive technology. Related: panel.en.js.
+      if (dashboard) {
+        this.drawStopPlans(plans,{add,x,left,right,top,bottom,timeLabel,english});
+        const occupied = [];
+        const mark = (time,value,label,color,series) => {
+          if (!Number.isFinite(value) || !Number.isFinite(time)) return;
+          const cx = x(time), cy = y(value);
+          add("circle",{cx,cy,r:4,fill:color,"data-point":series});
+          const size = label.length*7+12;
+          const tx = Math.max(left,Math.min(cx+6,right-size));
+          for (const offset of series === "forecast-peak" ? [-9,17] : [-9,17,-27,35,-45,53]) {
+            const ty = cy+offset;
+            if (ty < top+10 || ty > bottom || occupied.some(p=>Math.abs(p.y-ty)<16 && tx<p.end && tx+size>p.x)) continue;
+            occupied.push({x:tx,end:tx+size,y:ty});
+            add("text",{x:tx,y:ty,class:"plot-label",style:"fill:"+color},label);
+            break;
+          }
+        };
+        const last = rows.at(-1);
+        const degrees = value => Number.isFinite(value) ? value.toFixed(1)+"°" : "";
+        // Scalar forecasts have no arrival time. Related: runtime.py, test_history_frontend.cjs.
+        if (scalar !== null) {
+          const cy = y(scalar);
+          add("path",{d:"M"+left+" "+cy+"H"+right,stroke:orange,"stroke-dasharray":"5 4","data-series":"live-peak-level"});
+          add("text",{x:left+4,y:cy-5,class:"plot-label",style:"fill:"+orange},(english?"Est. peak ":"예상 최고 ")+degrees(scalar));
+          occupied.push({x:left,end:left+112,y:cy-5});
+        }
+        mark(this.historyEnd,last?.current,degrees(last?.current),"var(--primary-color,#0288d1)","current");
+        mark(this.historyEnd,last?.target,(english?"Target ":"목표 ")+degrees(last?.target),"var(--primary-text-color,#253549)","target");
+        const offRow = actual !== null && Number.isFinite(peak.off_at) && peak.off_at*1000 >= this.historyStart
+          ? rows.findLast(row=>row.time<=peak.off_at*1000) : null;
+        const rise = Number.isFinite(offRow?.current) ? actual-offRow.current : null;
+        mark(peakTime,actual,(english?"Peak ":"최고 ")+degrees(actual)+(rise>0?" (+"+degrees(rise)+")":""),"var(--primary-text-color,#253549)","actual-peak");
+        const estimated = forecast?.points.reduce((best,p)=>p.value>best.value?p:best) ?? (width >= 480 ? reference?.points[0] : null);
+        if (estimated) mark(estimated.time,estimated.value,(forecast ? (english?"Est. ":"예상 ") : (english?"At OFF ":"정지 시 예상 "))+degrees(estimated.value),orange,"forecast-peak");
+        legend.querySelectorAll("[data-extra]").forEach(el=>el.remove());
+        for (const [visible,text,color] of [
+          [scalar !== null || forecast || reference || historicalReferences.length,english?"Predicted peak":"최고온도 예측",orange],
+          [cooling,english?"Cooling":"냉각 예측","var(--info-color,#039be5)"],
+        ]) {
+          if (!visible) continue;
+          const item = document.createElement("span"), swatch = document.createElement("i");
+          item.dataset.extra = "";
+          swatch.className = "swatch forecast";
+          swatch.style.borderColor = color;
+          item.append(swatch,text);
+          legend.append(item);
+        }
+      } else if (legend) {
+        legend.textContent="실내 온도 · 목표온도 · 히터 ON 확인 · 주황 점선: 이전 OFF 예측 (다음 가동 전까지) · 파란 점선: 저장한 공통 냉각 예측"
+          +(showPlan?" · 세로 점선: 초기 정지 예약":"");
+      }
+      const tip = document.createElement("div");
+      tip.className = "plot-tip";
+      tip.hidden = true;
       const guide=add("line",{x1:left,x2:left,y1:top,y2:240,stroke:"var(--secondary-text-color, #657588)",visibility:"hidden"});
       const show = event => {
         const rect=svg.getBoundingClientRect();const pointer=Math.max(left,Math.min(right,(event.clientX-rect.left)*width/rect.width));
@@ -2874,8 +3514,40 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           predicted=end.time===start.time?end.value:start.value+(end.value-start.value)*(time-start.time)/(end.time-start.time);
         }
         chart.parentElement.querySelector(".graph-detail").textContent = `${summary} · ${timeLabel(time)} · 실내 ${temperature(time<=this.historyEnd?row?.current:null)} · 목표 ${temperature(time<=this.historyEnd?row?.target:null)} · 히터 ${time>this.historyEnd?"예측 구간":row?.heater===true?"ON 확인":row?.heater===false?"OFF 확인":"확인 불가"}${predicted===null?"":` · 지금 OFF 시 잔열 예측 ${temperature(predicted)}`}${cooled===null?"":` · 저장한 공통 냉각 예측 ${temperature(cooled)}`}`;
+        if (dashboard) {
+          const observed = time<=this.historyEnd && row;
+          const run = spans.find(item=>time>=item.start && time<item.end);
+          const saved = [...historicalReferences,reference].find(item=>item && time>=item.points[0].time && time<=item.points.at(-1).time);
+          const lines = [timeLabel(time)];
+          if (observed) {
+            const value = n => Number.isFinite(n) ? temperature(n) : "—";
+            lines.push((english?"Indoor ":"실내 ")+value(row.current), (english?"Target ":"목표 ")+value(row.target));
+            lines.push((english?"Heater ":"히터 ")+(row.heater===true?"ON":row.heater===false?"OFF":"—")+
+              (run?.started?" · "+duration(time-run.start):""));
+          }
+          if (saved) lines.push((english?"Peak at OFF ":"정지 시 예상 최고 ")+temperature(saved.points[0].value));
+          if (scalar!==null && time>=this.historyEnd) lines.push((english?"Estimated peak ":"예상 최고 ")+temperature(scalar));
+          if (predicted!==null) lines.push((english?"Residual ":"잔열 예측 ")+temperature(predicted));
+          if (cooled!==null) lines.push((english?"Cooling ":"냉각 예측 ")+temperature(cooled));
+          tip.textContent = lines.join("\n");
+          tip.hidden = false;
+          tip.style.left = pointer>width/2 ? "6px" : "auto";
+          tip.style.right = pointer>width/2 ? "auto" : "6px";
+        }
       };
       svg.addEventListener("pointermove",show);svg.addEventListener("pointerdown",show);
+      if (dashboard) {
+        chart.append(tip);
+        const hide = () => {
+          tip.hidden = true;
+          guide.setAttribute("visibility","hidden");
+          chart.parentElement.querySelector(".graph-detail").textContent = summary;
+        };
+        svg.addEventListener("pointerleave",event=>{if(event.pointerType!=="touch") hide();});
+        svg.addEventListener("pointercancel",hide);
+        svg.addEventListener("click",event=>{if(event.pointerType==="touch"){clearTimeout(chart.tipTimer);chart.tipTimer=setTimeout(hide,4000);}});
+        clearTimeout(chart.tipTimer);
+      }
       chart.append(svg);
     });
   }
@@ -3009,6 +3681,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if (!limitInput.dataset.dirty) limitInput.value = limit?.state ?? "";
       limitInput.disabled = blocked || !limit;
       const savingSwitch = this.selector("sunrise_saving");
+      // Only show times for an enabled switch. Related: switch.py, time.py.
+      sunrise.querySelector(".sunrise-times").hidden = !(savingSwitch ? savingSwitch.state.state === "on" : attrs.sunrise_saving_enabled === true);
       sunrise.hidden = typeof attrs.sunrise_saving_enabled !== "boolean" && !savingSwitch;
       const active = !unavailable && attrs.sunrise_saving_active === true;
       const status = sunrise.querySelector(".sunrise-status");
@@ -3098,8 +3772,172 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.toggleAttribute("narrow", Boolean(value));
   }
 
+  // Keep edits scoped to the selected config entry. Related: curve_api.py, config_flow.py.
+  syncOptions(force=false) {
+    const root = this.shadowRoot.getElementById("settings");
+    if (!root) return;
+    const id = this.registry.find(item => item.unique_id === this.selectedEntry)?.config_entry_id;
+    if (!this._hass?.user?.is_admin || !id) {
+      this.optionsView = null;
+      root.textContent = !id ? "방을 선택하세요." : "관리자만 설정을 변경할 수 있습니다.";
+      return;
+    }
+    if (this.optionsView?.id !== id) this.optionsView = null;
+    if (this.activeTab !== "settings" || (!force && this.optionsView)) return;
+    const view = this.optionsView = {id};
+    root.textContent = "설정을 불러오는 중…";
+    this.requestOptions(root, view);
+  }
+
+  async requestOptions(root, view, payload={}) {
+    view.busy = true;
+    const retry = () => this.syncOptions(true);
+    try {
+      const data = await this._hass.callWS({type:"adaptive_floor_heating/panel_options", entry_id:view.id, ...payload});
+      if (view !== this.optionsView) return;
+      if (data.error) {
+        view.fail(data.error);
+        return;
+      }
+      this.drawOptions(root, view, data, !!payload.changes);
+    } catch {
+      if (view !== this.optionsView) return;
+      if (view.fail) view.fail("connection");
+      else {
+        root.textContent = "설정을 불러오지 못했습니다.";
+        const button = document.createElement("button");
+        button.textContent = "다시 불러오기";
+        button.onclick = retry;
+        root.append(button);
+      }
+    } finally {
+      view.busy = false;
+    }
+  }
+
+  // Build controls from server limits and render entity names as text. Related: panel.en.js.
+  drawOptions(root, view, {numbers, sensors, values}, saved) {
+    const groups = [
+      ["온도 제어", "목표 온도를 기준으로 난방 시작과 정지 편차를 조절합니다.",
+        {cold_tolerance:"난방 시작 편차", hot_tolerance:"AUTO 정지 편차", heat_hot_tolerance:"HEAT 정지 편차"}],
+      ["운전 시간", "시간은 분 단위입니다. 배율은 장시간 난방 후 대기시간에 적용됩니다.",
+        {minimum_on_time:"최소 가동시간", initial_maximum_on_minutes:"최대 연속 가동시간", minimum_off_time:"최소 정지시간", minimum_off_multiplier:"최소 정지시간 배율"}],
+      ["프리셋 온도", "재실과 외출 시 사용할 목표 온도입니다.",
+        {home_temperature:"재실 (HOME)", away_temperature:"외출 (AWAY)"}],
+      ["보호 설정", "온도 보고 한도와 난방기 통신이 끊겼을 때의 학습 유예 시간을 설정합니다.",
+        {sensor_timeout:"온도 보고 간격 한도", heater_unavailable_grace:"통신 끊김 학습 유예"}],
+      ["기존 온도조절기", "정지와 가동 시 기기에 보낼 온도와 응답 대기시간입니다.",
+        {climate_low:"하한 (OFF)", climate_high:"상한 (ON)", climate_command_wait:"명령 확인 대기시간"}],
+      ["센서 연결", "실내 온도는 필수입니다. 내일 출근일은 오늘과 다른 센서를 선택하세요.",
+        {temperature_sensor:"실내 온도", outdoor_temperature_sensor:"실외 온도", sunrise_weather_entity:"일출 학습용 날씨", workday_sensor:"오늘 출근일", tomorrow_workday_sensor:"내일 출근일"}],
+    ];
+    root.replaceChildren();
+    const add = (parent, tag, text="") => {
+      const el = document.createElement(tag);
+      el.textContent = text;
+      parent.append(el);
+      return el;
+    };
+    const grid = add(root,"div");
+    grid.className = "option-grid";
+    const fields = {};
+    const actions = add(root,"div");
+    actions.className = "box option-actions";
+    const status = add(actions,"span",saved ? "설정을 저장했습니다." : "");
+    status.setAttribute("role","status");
+    const cancel = add(actions,"button","취소");
+    const save = add(actions,"button","저장하기");
+    cancel.disabled = save.disabled = true;
+    cancel.onclick = () => this.syncOptions(true);
+    const changes = {};
+    for (const [title, hint, labels] of groups) {
+      if (!Object.keys(labels).some(key => key in values)) continue;
+      const card = add(grid,"article");
+      card.className = "box";
+      add(card,"h2",title);
+      add(card,"small",hint);
+      for (const [key, label] of Object.entries(labels)) {
+        if (!(key in values)) continue;
+        const row = add(card,"label");
+        const name = add(row,"span",label);
+        let input, unit = "";
+        if (sensors[key]) {
+          input = add(row,"select");
+          const {domain, device_class} = sensors[key];
+          if (key !== "temperature_sensor") input.add(new Option("연결 안 함",""));
+          for (const [id,state] of Object.entries(this._hass.states)) {
+            if (!id.startsWith(domain+".") || (device_class && state.attributes?.device_class !== device_class)) continue;
+            input.add(new Option(state.attributes?.friendly_name ? state.attributes.friendly_name+" · "+id : id,id));
+          }
+          input.value = values[key] || "";
+          if (values[key] && !input.value) input.add(new Option(values[key],values[key],true,true));
+        } else {
+          const [,min,max,step,suffix] = numbers.find(item => item[0] === key);
+          unit = suffix;
+          const controls = add(row,"span");
+          const minus = add(controls,"button","−");
+          input = add(controls,"input");
+          input.type = "number";
+          input.required = true;
+          input.step = "any";
+          if (min != null) input.min = Math.min(min,values[key]);
+          if (max != null) input.max = max;
+          input.value = values[key];
+          const plus = add(controls,"button","+");
+          add(controls,"span",unit);
+          for (const [button,sign] of [[minus,-1],[plus,1]]) {
+            button.setAttribute("aria-label",label+" "+button.textContent);
+            button.onclick = event => {
+              event.preventDefault();
+              const next = (input.valueAsNumber || 0) + sign*(unit === "min" ? 1 : step);
+              input.value = Number(Math.max(input.min || -Infinity,Math.min(input.max || Infinity,next)).toFixed(2));
+              input.oninput();
+            };
+          }
+        }
+        input.name = key;
+        if (key === "temperature_sensor") input.required = true;
+        fields[key] = {input,name,unit};
+        input.oninput = () => {
+          const value = sensors[key] ? input.value || null : input.valueAsNumber;
+          if (value === values[key]) delete changes[key];
+          else changes[key] = value;
+          row.classList.toggle("changed",key in changes);
+          view.dirty = !!Object.keys(changes).length;
+          cancel.disabled = save.disabled = !view.dirty;
+          status.textContent = view.dirty ? "저장하지 않은 변경사항이 있습니다." : "";
+        };
+      }
+    }
+    view.fail = key => {
+      grid.inert = false;
+      cancel.disabled = false;
+      save.disabled = key === "stale";
+      status.textContent = key === "stale" ? "다른 화면에서 설정이 변경되었습니다. 취소를 눌러 다시 불러오세요."
+        : key === "connection" ? "저장 결과를 확인하지 못했습니다. 취소를 눌러 다시 불러오세요." : "입력값과 연결 기기 상태를 확인하세요.";
+      fields[key]?.input.focus();
+    };
+    save.onclick = () => {
+      if (view.busy || !Object.values(fields).every(({input}) => input.reportValidity())) return;
+      const summary = Object.entries(changes).map(([key,value]) => {
+        const {name,unit} = fields[key];
+        return name.textContent+"   "+(values[key] ?? "—")+" → "+(value ?? "—")+" "+unit;
+      });
+      const warning = this.panelEnglish ? "Save changes? Heating may pause during reload." : "저장할까요? 설정을 다시 불러오는 동안 난방이 일시 중단될 수 있습니다.";
+      if (!window.confirm([this.shadowRoot.getElementById("room").selectedOptions[0]?.text, ...summary, "", warning].join("\n"))) return;
+      grid.inert = save.disabled = cancel.disabled = true;
+      status.textContent = "저장 중…";
+      this.requestOptions(root,view,{changes,previous:values});
+    };
+    view.dirty = false;
+  }
+
   selectTab(name) {
+    const refresh = this.activeTab !== name && !this.optionsView?.dirty && !this.optionsView?.busy;
     this.activeTab = name;
+    if (name==="dashboard") this.syncHistory();
+    if (name==="prediction" && this.learningKey && this.learningStatus!=="loading") this.loadLearning();
+    if (name === "settings") this.syncOptions(refresh);
     this.syncRoomActions();
     this.shadowRoot.querySelectorAll("[role=tab]").forEach((tab) => {
       const selected = tab.dataset.tab === name;

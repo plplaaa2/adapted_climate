@@ -66,6 +66,10 @@ Set heating temperature offsets and operating times on separate screens, then en
 
 Indoor and outdoor temperature sensors and the selected weather entity are checked at startup and every five minutes. One unavailable or unknown check reuses the last valid value once. After two consecutive misses, an unavailable indoor sensor stops heating and excludes the learning cycle. Optional sensors are omitted from the features that depend on them. New overheating readings take effect at the next check.
 
+### Edit settings after setup
+
+Administrators can select a room in the floor heating sidebar's **Settings** tab and edit its operating options and sensors. Choose **Save** to review the room name and each change. Confirming reloads the room's configuration and may briefly interrupt heating. Choose **Cancel** to restore saved values.
+
 ## 4. Check the first run
 
 1. Verify that the new Climate starts in OFF and shows the connected indoor temperature.

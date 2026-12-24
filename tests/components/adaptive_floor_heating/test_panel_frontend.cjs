@@ -163,6 +163,8 @@ const fs = require("node:fs");
     const end = controls.getByLabel("종료 시각",{exact:true});
     const savingStatus = controls.locator(".sunrise-status");
     assert.equal(await savingStatus.textContent(),"꺼짐");
+    assert.equal(await start.isVisible(),false);
+    assert.equal(await end.isVisible(),false);
     await page.evaluate(() => {
       window.hass.states["climate.renamed"].attributes.start_prediction = {status:"disabled"};
       window.panel.hass={...window.hass};
@@ -179,6 +181,8 @@ const fs = require("node:fs");
       window.panel.hass={...window.hass};
     });
     assert.equal(await savingStatus.textContent(),"예약 대기");
+    assert.equal(await start.isVisible(),true);
+    assert.equal(await end.isVisible(),true);
     await page.evaluate(() => {
       window.hass.states["climate.renamed"].attributes.sunrise_saving_active=true;
       window.panel.hass={...window.hass};
@@ -244,6 +248,11 @@ const fs = require("node:fs");
     });
     assert.match(await start.inputValue(),/^04:15/);
     assert.equal(await end.isDisabled(),true);
+    assert.equal(await start.isVisible(),false);
+    await page.evaluate(() => {
+      window.hass.states["climate.custom_living"].attributes.sunrise_saving_enabled=true;
+      window.panel.hass={...window.hass};
+    });
     await start.fill("04:30:00");
     await controls.getByRole("button",{name:"시작 시각 저장"}).click();
     await page.waitForFunction(() => !window.panel.commandBusy);
@@ -334,6 +343,67 @@ const fs = require("node:fs");
     await panel.getByRole("tab",{name:"학습 분석",exact:true}).click();
     assert.equal(await panel.locator(".learning-migration").count(), 0);
     await panel.getByRole("tab",{name:"학습 분석",exact:true}).focus();
+    await page.keyboard.press("ArrowRight");
+    // Test keyboard navigation and admin option drafts. Related: panel.js, curve_api.py.
+    const settings = panel.locator("#settings");
+    assert.match(await settings.textContent(), /관리자/);
+    await page.evaluate(() => {
+      const callWS = window.hass.callWS;
+      window.panel.hass = {...window.hass,user:{is_admin:true},callWS:async query => {
+        if (query.type !== "adaptive_floor_heating/panel_options") return callWS(query);
+        if (query.changes) {
+          window.optionSave = query;
+          if (!window.retrySave) return {error:"minimum_on_time"};
+        }
+        // Exercise all six option cards with a single palette. Related: frontend/panel.js.
+        const values={cold_tolerance:0.3,hot_tolerance:0.2,heat_hot_tolerance:0.4,
+          minimum_on_time:query.changes?.minimum_on_time ?? 5,minimum_off_time:10,
+          initial_maximum_on_minutes:90,minimum_off_multiplier:1.5,home_temperature:23,away_temperature:18,
+          sensor_timeout:30,heater_unavailable_grace:5,climate_low:15,climate_high:28,climate_command_wait:5};
+        const numbers=Object.keys(values).map(key=>[key,0,120,0.1,
+          /time|minutes|grace/.test(key)?"min":key==="minimum_off_multiplier"?"×":key==="climate_command_wait"?"s":"°C"]);
+        return {numbers,sensors:{temperature_sensor:{domain:"sensor"},outdoor_temperature_sensor:{domain:"sensor"}},
+          values:{...values,temperature_sensor:"sensor.living_temperature",outdoor_temperature_sensor:null}};
+      }};
+    });
+    await page.setViewportSize({width:320,height:800});
+    const timer = settings.locator('[name="minimum_on_time"]');
+    await settings.locator("label").filter({has:page.locator('[name="minimum_on_time"]')}).getByText("+",{exact:true}).click();
+    assert.equal(await timer.inputValue(),"6");
+    assert.ok(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    page.once("dialog",dialog=>dialog.dismiss());
+    await panel.locator("#room").selectOption("living_climate");
+    assert.equal(await panel.locator("#room").inputValue(),"bedroom_climate");
+    assert.equal(await timer.inputValue(),"6");
+    for (const retry of [false,true]) {
+      await page.evaluate(value=>window.retrySave=value,retry);
+      page.once("dialog",dialog=>dialog.accept());
+      await settings.getByText("저장하기",{exact:true}).click();
+      assert.equal(await timer.inputValue(),"6");
+      assert.match(await settings.textContent(),retry ? /저장했습니다/ : /입력값/);
+    }
+    assert.equal(await page.evaluate(()=>window.optionSave.entry_id),"bedroom");
+    for(const width of [320,360,768,1280]){
+      await page.setViewportSize({width,height:1100});
+      assert.equal(await settings.locator("article").count(),6);
+      assert.ok(await settings.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    }
+    if(process.argv[3]){
+      await page.evaluate(()=>window.scrollTo(0,0));
+      await page.screenshot({path:process.argv[3]+".light.png",fullPage:true,animations:"disabled"});
+      const original=await panel.evaluate(el=>{
+        const style=el.style.cssText;
+        el.style.cssText+=";--primary-background-color:#10151e;--card-background-color:#202020;--primary-text-color:#eee;--secondary-text-color:#bbb;--divider-color:#384252;--secondary-background-color:#292929";
+        el.hass={...el._hass,themes:{darkMode:true}};
+        return style;
+      });
+      await page.screenshot({path:process.argv[3]+".dark.png",fullPage:true,animations:"disabled"});
+      await panel.evaluate((el,style)=>{el.style.cssText=style;el.hass={...el._hass,themes:{darkMode:false}};},original);
+    }
+    await panel.locator("#room").selectOption("living_climate");
+    assert.equal(await timer.inputValue(),"5");
+    await panel.locator("#room").selectOption("bedroom_climate");
+    await panel.locator("#tab-settings").focus();
     await page.keyboard.press("ArrowRight");
     assert.equal(await panel.getByRole("tabpanel").getAttribute("id"), "dashboard");
     await page.keyboard.press("Home");

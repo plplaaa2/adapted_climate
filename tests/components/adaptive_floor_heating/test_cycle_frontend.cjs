@@ -43,6 +43,39 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await dashboard("peak").textContent(),"23.2 °C");
   assert.equal(await dashboard("difference").textContent(),"-0.30 °C");
   assert.equal(await dashboard("residual").textContent(),"0.45 °C");
+  // Rejected runs stay visible without replacing measured accuracy. Related: panel.js, curve_storage.py.
+  await page.evaluate(()=>{
+    window.panel.predictionHistory.cycles.push({
+      accepted:false, quality_reason:"INCOMPLETE_PEAK", end_reason:"NEXT_ON_BEFORE_PEAK",
+      started_at:"2026-12-19T07:53:48Z",off_at:"2026-12-19T08:19:56Z",
+      heating_duration_minutes:26.13,start_temperature:22.7,off_temperature:22.2,
+      analysis:{off_snapshot:{predictions:{curve:23.05}}}
+    });
+    window.panel.drawPredictionHistory();
+  });
+  assert.equal(await dashboard("duration").textContent(),"26.1분");
+  assert.equal(await dashboard("peak").textContent(),"미확정");
+  assert.match(await dashboard("change").textContent(),/22.7 °C → 22.2 °C \(-0.5 °C\)/);
+  assert.match(await dashboard("result").textContent(),/제외 · 최고점 확인 전 재난방/);
+  assert.match(await panel.locator(".prediction-history-rows summary").first().textContent(),/최고점 확인 전 재난방.*예상23.1 °C실제미확정/);
+  assert.match(await panel.locator('[data-cycle-chart="duration"]').textContent(),/26\.1/);
+  // Verify heating colors without changing hit targets. Related: frontend/panel.js.
+  const runtimeChart=panel.locator('[data-cycle-chart="duration"]');
+  for(const [dark,color] of [[true,"rgb(255, 179, 122)"],[false,"rgb(207, 96, 13)"]]){
+    await panel.locator("#dashboard").evaluate((el,on)=>el.classList.toggle("dark",on),dark);
+    assert.deepEqual(await runtimeChart.evaluate(el=>[
+      getComputedStyle(el.querySelector(".series")).stroke,
+      getComputedStyle(el.querySelector("circle:not(.point-hit)")).fill,
+      getComputedStyle(el.querySelector(".point-hit")).fill
+    ]),[color,color,"rgba(0, 0, 0, 0)"]);
+  }
+  await page.evaluate(()=>{
+    window.panel.predictionHistory.cycles.at(-1).analysis={sunrise_peak_excess:{predicted_peak:23.049044}};
+    window.panel.drawPredictionHistory();
+  });
+  assert.equal(await dashboard("forecast").textContent(),"23.0 °C");
+  assert.equal(await dashboard("peak").textContent(),"미확정");
+  await page.evaluate(()=>{window.panel.predictionHistory.cycles.pop();window.panel.drawPredictionHistory();});
   await panel.getByRole("tab",{name:"예측 분석",exact:true}).click();
   // Count prediction rounds separately from the dashboard's 20-cycle learning query; related: loadPredictionHistory.
   assert.equal(await page.evaluate(()=>window.historyQueries.filter(query=>query.accepted!==true).length),1);
@@ -54,8 +87,9 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await panel.locator('dd[data-model-accuracy="residual_coverage"]').textContent(),"예측 3회 · 보류 1회");
   assert.equal(await panel.locator('dd[data-model-accuracy="hybrid"]').textContent(),"0.30 °C · 2회");
   assert.match(await panel.locator('dd[data-model-accuracy="hybrid_summary"]').textContent(),/기존 0.30 · 요약 학습 0.10 °C · 1회/);
-  assert.match(await panel.locator(".prediction-history-rows summary").first().innerText(),/예상 23.5 °C → 실제 23.2 °C · 오차 \+0.30 °C/);
-  assert.match(await panel.locator(".prediction-history-rows summary").nth(1).innerText(),/예상 기록 없음/);
+  const columns=panel.locator(".prediction-history-rows summary").first().locator("span");
+  assert.deepEqual((await columns.allTextContents()).slice(2),["예상23.5 °C","실제23.2 °C","오차+0.30 °C"]);
+  assert.match(await panel.locator(".prediction-history-rows summary").nth(1).textContent(),/예상기록 없음/);
   assert.equal(await panel.locator("#prediction > article:last-child").getAttribute("class"),"box prediction-comparison");
   assert.equal(await panel.locator('[data-prediction="curve-peak"]').count(),0);
   await panel.locator(".prediction-history-rows summary").first().click();
@@ -70,7 +104,9 @@ const assert=require("node:assert/strict"),path=require("node:path");
         planned_minutes:98.9,forecast_available:false}}});
     window.panel.hass={...window.hass};
   });
+  await panel.locator(".previous-stop > summary").click();
   assert.match(await panel.locator('[data-prediction="last-off-decision"]').innerText(),/98\.9분.*기존 OFF 계획에 따라 정지.*잔열 예측 보류/);
+  await panel.locator(".previous-stop > summary").click();
   await page.evaluate(()=>{
     const attributes=window.hass.states["climate.room"].attributes;
     Object.assign(attributes,{heater_confirmed_on:true,active_off_model:"hybrid",
@@ -79,6 +115,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
       hybrid_control_support:{action:"early_off",comparable_cycles:3,forecast_available:true}});
     window.panel.hass={...window.hass};
   });
+  await panel.locator('[data-direction="off"] > details').first().locator("summary").click();
   assert.match(await panel.locator('[data-prediction="planned-end"]').innerText(),/2026/);
   assert.match(await panel.locator('[data-prediction="off-decision"]').innerText(),/예정 시각보다 일찍 정지 · 유사 사례 3회/);
   await page.evaluate(()=>{window.hass.config.unit_system.temperature="°F";window.panel.hass={...window.hass};});

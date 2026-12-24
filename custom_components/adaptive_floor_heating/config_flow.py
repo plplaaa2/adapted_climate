@@ -645,6 +645,59 @@ _OPTIONAL_SENSOR_FIELDS = {
 }
 
 
+# Expose only editable options, using the same units and checks as ControlOptionsFlow.
+# Related: curve_api.py, controller.py, frontend/panel.js.
+def panel_options(hass, entry, changes=None, previous=None):
+    heater = entry.data.get(CONF_HEATER, "")
+    numbers = [*_HEATING_SETTING_FIELDS, *_OPERATING_TIME_FIELDS, *_PRESET_FIELDS]
+    sensors = {CONF_TEMPERATURE_SENSOR: {"domain": "sensor", "device_class": "temperature"},
+               **_OPTIONAL_SENSOR_FIELDS}
+    options = {**vars(Settings()), CONF_TEMPERATURE_SENSOR: entry.data.get(CONF_TEMPERATURE_SENSOR),
+               **entry.options}
+    if heater.startswith("climate."):
+        numbers.extend((key, None, None, 0.1, "°C") for key in _CLIMATE_TARGETS)
+        numbers.append((CONF_CLIMATE_COMMAND_WAIT, 1, MAX_CLIMATE_COMMAND_WAIT, 1, "s"))
+        options = {**_CLIMATE_TARGETS, **options}
+    values = {key: options.get(key) for key in sensors}
+    for key, *_ in numbers:
+        values[key] = _minutes(options[key]) if key in (CONF_MIN_ON, CONF_MIN_OFF) else options[key]
+    if changes is None:
+        return {"values": values, "numbers": numbers, "sensors": sensors}
+    if previous != values:
+        return {"error": "stale"}
+    if not changes or changes.keys() - values.keys():
+        return {"error": "invalid"}
+    for key, value in changes.items():
+        if key in sensors:
+            if value is not None and not isinstance(value, str):
+                return {"error": key}
+        elif type(value) not in (int, float):
+            return {"error": key}
+        else:
+            try:
+                if not isfinite(value):
+                    return {"error": key}
+            except OverflowError:
+                return {"error": key}
+    try:
+        candidate = {**options, **_operating_time_options(changes)}
+        settings = Settings.from_options(candidate)
+    except ValueError as err:
+        return {"error": str(err)}
+    if settings.minimum_off_time < MIN_CONFIG_MIN_OFF and settings.minimum_off_time != options[CONF_MIN_OFF]:
+        return {"error": CONF_MIN_OFF}
+    errors = _validate_optional_sensors(hass, candidate)
+    errors.update(_validate_temperature_entity(hass, candidate[CONF_TEMPERATURE_SENSOR], CONF_TEMPERATURE_SENSOR))
+    if heater.startswith("climate."):
+        errors.update(_validate_climate(hass, heater, candidate))
+    if errors:
+        return {"error": next(iter(errors))}
+    for key in ("supply_temperature_sensor", "return_temperature_sensor"):
+        candidate.pop(key, None)
+    hass.config_entries.async_update_entry(entry, options={**candidate, **vars(settings)})
+    return panel_options(hass, entry)
+
+
 # Convert only the form values, keeping saved timers in seconds. Related: controller.py, translations/*.json.
 def _minutes(seconds):
     return round(seconds / 60, 2)
