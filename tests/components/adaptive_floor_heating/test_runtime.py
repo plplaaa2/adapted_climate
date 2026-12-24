@@ -1756,6 +1756,142 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.runtime.actuator.observed)
         self.assertEqual([call[1] for call in self.calls], ["turn_off", "turn_on"])
 
+    # Branch 1: a reconnect bounce OFF is re-synced to the target after the grace window.
+    async def test_reconnect_off_mismatch_resyncs_instead_of_latching_external_override(self):
+        await self.start_heating()
+        runtime = self.runtime
+        self.confirm_commands = False
+        with patch("custom_components.adaptive_floor_heating.runtime.HEATER_RECOVERY_OVERRIDE_GRACE", 0.05):
+            self.write("switch.heater", "unavailable")
+            # The protective OFF cannot be confirmed while the heater is offline.
+            await asyncio.sleep(0.05)
+            self.write("switch.heater", "on")
+            await self.settle()
+            self.write("switch.heater", "off")
+            await self.settle()
+            self.assertEqual(runtime.controller.mode, "heat")
+            self.assertNotIn("external_override", runtime.controller.faults)
+            self.assertEqual(runtime.decision.state, "WAIT_MIN_OFF")
+            self.assertIn("switch.heater", runtime._recovery_overrides)
+            self.confirm_commands = True
+            await asyncio.sleep(0.08)
+        self.assertEqual(runtime._recovery_overrides, {})
+        self.assertEqual(runtime.controller.mode, "heat")
+        self.assertNotIn("external_override", runtime.controller.faults)
+        self.assertEqual(runtime.decision.state, "WAIT_MIN_OFF")
+        # The remaining minimum OFF wait is still honored before restarting heat.
+        runtime._minimum_off_until = runtime.hass.loop.time()
+        runtime.evaluate()
+        await self.settle()
+        self.assertEqual(runtime.decision.state, "HEATING")
+        self.assertEqual(self.calls[-1][1], "turn_on")
+        self.assertTrue(runtime.actuator.observed)
+
+    # The same re-sync still waits for the configured minimum OFF time.
+    async def test_reconnect_resync_respects_minimum_off_time(self):
+        runtime = self.runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=1800))
+        self.write("sensor.room", "18")
+        await runtime.async_start()
+        runtime.set_mode("heat")
+        await self.settle()
+        self.assertTrue(runtime.actuator.observed)
+        self.confirm_commands = False
+        with patch("custom_components.adaptive_floor_heating.runtime.HEATER_RECOVERY_OVERRIDE_GRACE", 0.05):
+            self.write("switch.heater", "unavailable")
+            await asyncio.sleep(0.05)
+            self.write("switch.heater", "on")
+            await self.settle()
+            self.write("switch.heater", "off")
+            await self.settle()
+            self.confirm_commands = True
+            sent = len(self.calls)
+            await asyncio.sleep(0.08)
+        self.assertNotIn("external_override", runtime.controller.faults)
+        self.assertEqual(runtime.controller.mode, "heat")
+        self.assertEqual(runtime.decision.state, "WAIT_MIN_OFF")
+        self.assertGreater(runtime.decision.deadline, runtime.actuator.changed_at + 1700)
+        self.assertNotIn("turn_on", [call[1] for call in self.calls[sent:]])
+
+    # Branch 2: a genuine override excludes the cycle and reports the stop.
+    async def test_external_override_notifies_and_excludes_cycle_from_learning(self):
+        self.hass.config = SimpleNamespace(language="en", units=SimpleNamespace(temperature_unit="°C"))
+        await self.start_heating()
+        cycle = self.runtime.curve_tracker.cycle
+        self.assertIsNotNone(cycle)
+        self.write("switch.heater", "off")
+        await self.settle()
+        self.assertEqual(self.runtime.controller.mode, "off")
+        self.assertIn("external_override", self.runtime.controller.faults)
+        self.assertEqual(cycle.invalid_reason, "EXTERNAL_OVERRIDE")
+        notice = self.hass.notifications[f"{DOMAIN}_external_override_{self.entry.entry_id}"]
+        self.assertEqual(notice["title"], "External heater override detected")
+        self.assertIn("switch.heater", notice["message"])
+        self.assertIn("Automatic recovery is off", notice["message"])
+        # With 0 minutes the existing manual reset behavior is kept.
+        self.assertIsNone(self.runtime._override_recovery_deadline)
+        self.runtime.evaluate()
+        self.assertEqual(self.runtime.controller.mode, "off")
+        self.runtime.set_mode("heat")
+        self.assertEqual(self.runtime.controller.mode, "heat")
+        self.assertNotIn("external_override", self.runtime.controller.faults)
+
+    # Configured minutes return control to the previous mode after the timeout.
+    async def test_external_override_auto_recovers_previous_mode_after_timeout(self):
+        self.hass.config = SimpleNamespace(language="ko", units=SimpleNamespace(temperature_unit="°C"))
+        runtime = self.runtime = self.make_runtime(Settings(
+            minimum_on_time=0, minimum_off_time=0, external_override_auto_recovery_minutes=15))
+        await runtime.async_start()
+        self.write("sensor.room", "18")
+        runtime.set_mode("auto")
+        await self.settle()
+        self.assertTrue(runtime.actuator.observed)
+        self.write("switch.heater", "off")
+        await self.settle()
+        self.assertEqual(runtime.controller.mode, "off")
+        self.assertIn("external_override", runtime.controller.faults)
+        self.assertEqual(runtime._external_override_resume_mode, "auto")
+        deadline = runtime._override_recovery_deadline
+        self.assertAlmostEqual(deadline, runtime.hass.loop.time() + 900, delta=1)
+        notice = self.hass.notifications[f"{DOMAIN}_external_override_{self.entry.entry_id}"]
+        self.assertEqual(notice["title"], "바닥난방 외부 조작 감지")
+        self.assertIn("15분 뒤 AUTO 모드로 자동 복귀", notice["message"])
+        runtime.evaluate()
+        self.assertEqual(runtime.controller.mode, "off")
+        self.assertIn("external_override", runtime.controller.faults)
+        with patch.object(self.hass.loop, "time", return_value=deadline):
+            runtime.evaluate()
+            await self.settle()
+        self.assertEqual(runtime.controller.mode, "auto")
+        self.assertNotIn("external_override", runtime.controller.faults)
+        self.assertIsNone(runtime._override_recovery_deadline)
+        self.assertIsNone(runtime._external_override_resume_mode)
+        self.assertTrue(runtime.actuator.observed)
+        self.assertEqual(runtime.decision.state, "HEATING")
+
+    # A saved recovery countdown resumes after a restart that kept the fault latch.
+    async def test_persisted_external_override_recovery_resumes_after_restart(self):
+        self.hass.saved["adaptive_floor_heating.one.runtime"] = {
+            "schema_version": 1, "mode": "off", "target": 20, "faults": ["external_override"],
+            "preset": "home", "auto_external_override": True,
+            "external_override_recovery": {
+                "mode": "auto", "deadline": datetime.now(UTC).timestamp() - 5,
+            },
+        }
+        self.write("sensor.room", "18")
+        runtime = self.runtime = self.make_runtime(Settings(
+            minimum_on_time=0, minimum_off_time=0, external_override_auto_recovery_minutes=15))
+        await runtime.async_start()
+        await self.settle()
+        self.assertEqual(runtime.controller.mode, "off")
+        self.assertIn("external_override", runtime.controller.faults)
+        self.assertEqual(runtime._external_override_resume_mode, "auto")
+        with patch.object(self.hass.loop, "time", return_value=runtime._startup_settle_until + 1):
+            runtime.evaluate()
+            await self.settle()
+        self.assertEqual(runtime.controller.mode, "auto")
+        self.assertNotIn("external_override", runtime.controller.faults)
+        self.assertTrue(runtime.actuator.observed)
+
     async def test_restart_confirms_off_and_waits_for_cooldown(self):
         self.hass.saved["adaptive_floor_heating.one.runtime"] = {
             "schema_version": 1, "mode": "heat", "target": 23, "faults": [], "auto_control": True}

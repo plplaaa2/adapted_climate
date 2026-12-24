@@ -33,7 +33,7 @@ If either message names this integration, install a version that includes the fi
 
 Resolve the fault cause first. Confirm a valid sensor, actual heater OFF and the minimum OFF wait before selecting HEAT/AUTO again to release a fault lock. Check other automations and schedules controlling the same device.
 
-If an `external_override` switched AUTO to OFF, you can select AUTO again as soon as the sensor is valid and heater OFF is confirmed. If heat is needed, it starts after the remaining minimum OFF wait.
+If an `external_override` switched AUTO to OFF, you can select AUTO again as soon as the sensor is valid and heater OFF is confirmed. If heat is needed, it starts after the remaining minimum OFF wait. If external override auto recovery is configured, the previous mode returns after the chosen delay and keeps its remaining time across restarts. A temporary mismatch while a connection recovers is excluded from learning and re-synced to the current target after the grace period.
 
 ## Learning and prediction
 

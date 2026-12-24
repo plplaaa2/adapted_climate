@@ -99,6 +99,7 @@ export default {
   "온도 보고 한도와 난방기 통신이 끊겼을 때의 학습 유예 시간을 설정합니다.": "Set the temperature reporting limit and learning grace period for communication loss.",
   "온도 보고 간격 한도": "Reporting timeout",
   "통신 끊김 학습 유예": "Learning grace period",
+  "외부 조작 자동 복귀": "Override auto recovery",
   "기존 온도조절기": "Thermostat",
   "정지와 가동 시 기기에 보낼 온도와 응답 대기시간입니다.": "Set the off and on temperatures and the response timeout.",
   "하한 (OFF)": "Lower (OFF)",
