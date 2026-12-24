@@ -47,7 +47,7 @@ When the heater's state is temporarily unknown, the integration holds temperatur
 
 The **common heating curve** shows cumulative temperature changes for complete five-minute intervals while the heater was confirmed ON. It pools samples across starting and outdoor temperatures. An existing long-term heating curve can contribute one reference value to the average without increasing the observation count. That reference may include residual heat after shutdown. Retained raw intervals from eligible cycles are imported once, and subsequent eligible cycles are accumulated. Deleted observations cannot be reconstructed.
 
-The **observed mean** excludes the long-term reference. **Current run** shows only completed intervals. This curve is for reference only and does not drive prediction or shutdown control.
+The **observed mean** excludes the long-term reference. When evaluating an extension, the controller uses two consecutive intervals with at least three observations each. **Current run** shows only completed intervals. The latest difference can differ from the lag recorded when an extension was granted.
 
 Regular, Predictive ON and Sunrise Saving heating records and their associated cooling records require a confirmed runtime at least as long as the configured minimum heating time. The required number of completed five-minute heating intervals is `max(2, floor(minimum heating minutes / 5) - 1)`. For example, a 15-minute minimum requires two intervals, while 30 and 32 minutes both require five. Learning Analysis shows the recorded values and thresholds.
 
@@ -70,6 +70,8 @@ Three cycles do not guarantee support for every outdoor temperature or runtime. 
 - A smaller allowance does not retract time already granted. Model changes and temporary forecast gaps preserve the reservation. After restart, early stops and extensions resume once the same run, sensor, heater and learning evidence are confirmed. User changes to the target or HOME/AWAY trigger recalculation.
 - Prediction analysis shows initial and extended plans, used and remaining extension time, and the selected outdoor range and sample count. The stop request may precede confirmed heater shutdown.
 - **Outdoor adjustment** looks for five eligible cycles within ±1°C, ±1.5°C and ±2.5°C in order, then three within ±5°C. Cycles more than 5°C away are excluded from the adjustment. If outdoor readings are missing or the selected cycles cannot support a prediction, the model uses shared history across outdoor temperatures.
+- Runtime, residual heat and cooling estimates give greater weight to closer temperatures. Prediction analysis shows the selected runtime radius and sample count. The cooling table retains historical band averages. Seasonal summaries without exact readings remain shared.
+- Shortfall protection retains individual misses within ±5°C. A held miss requires two independent stops. Morning savings use the same neighborhood search and retain the longest rise delay or largest cooling loss among selected records.
 - **Residual observation** continues after shutdown while the room may still warm. It is needed to confirm the Peak and compare the original forecast with the result.
 
 ### Early-stop limits
@@ -95,7 +97,7 @@ Confirmation time differs from Peak time: Peak time is the last real report of t
 
 | Evidence at actual OFF | Observation policy |
 | --- | --- |
-| MAE over up to ten recent comparisons is greater than 0.5°C, or required evidence is missing | Apply the observation limit: six hours by default, adjustable from 1–12 hours in predictive operation settings. |
+| MAE over up to ten recent comparisons is greater than 0.5°C, or required evidence is missing | Apply the observation limit: six hours by default, adjustable from 1–12 hours in Settings → Run times. |
 | MAE is at most 0.5°C and the original forecast and sunrise information exist | Do not apply that time limit. After sunrise, more than 0.5°C above the frozen predicted Peak ends observation and excludes learning. |
 
 The policy is selected from evidence at OFF. Manual interruptions, invalid sensors and other termination rules also remain active.
@@ -113,13 +115,43 @@ Find the summary under **Learning Analysis → Cooling cycle → Sustained cooli
 <details>
 <summary>How sunrise saving works</summary>
 
+## Morning saving on workdays and holidays
+
+Enable Morning saving in operation settings, select a workday sensor and save a local departure time. Midnight disables Morning saving.
+
+On workdays (on), the deadline is departure. On holidays (off), sunny weather, outdoor temperature and local sunrise are required. The latest rise delay among sunny days selected by the outdoor search above from the last 30 accepted records within 90 days determines the deadline. Missing evidence or a detected rise restores normal control.
+
+Only predictive ON in AUTO at HOME can be deferred. The deadline must be closer than the response delay. The projected minimum must clear both the normal start threshold and setpoint minus 0.5°C by at least 0.05°C. Regular starts and HOME/AWAY selection remain unchanged.
+
+### Overlap with sunrise saving
+
+At heating start, the controller subtracts each candidate's remaining runtime from the time to departure or the expected holiday solar rise. It checks comparable runtimes, five-minute steps and the bounds of the measured range. At least three comparable regular runs must cover a candidate. The required peak is the floor plus 0.05°C plus the largest observed cooling loss, rounded up to 0.1°C.
+
+The panel shows the shortest supported candidate meeting that requirement and its required peak. At that runtime the controller checks live temperature and residual heat again. Insufficient live evidence leaves ordinary control in charge. The original cutoff and protection limits remain in effect.
+
+Sunrise saving takes priority during its active window. The holiday solar forecast continues to use actual sunrise.
+
+### Final heating run
+
+The same settings enable evaluation of stopping now, waiting up to five minutes, or keeping the scheduled cutoff. The panel shows supported total runtimes, projected minima and sample counts. Future options are reassessed on the next evaluation.
+
+At least three comparable cycles must cover the candidate runtime. Regular and sunrise-saving runs are matched separately. The lower of the residual and runtime peak estimates must cover the largest observed cooling loss plus a 0.05°C margin above the floor. The integration can then stop early or skip an extension. Existing minimum runtimes and protection rules still apply. Falling indoor temperature or insufficient evidence leaves the original OFF logic in charge.
+
+In AUTO at HOME, observation starts after the room cools below the setpoint with heating off, including during sunrise saving. The first forecast requires at least five minutes remaining and three observations per five-minute interval through departure. The panel distinguishes the predicted minimum from the predicted departure temperature.
+
+The first reading within 150 seconds of departure is compared with the forecast. Heating, gaps and restarts interrupt observation. The mean absolute error covers up to 30 completed comparisons and clears on learning reset.
+
 ## Sunrise saving
+
+> **Important:** Starting with 1.4.0, Sunrise Saving no longer schedules heating between fixed clock times. It adjusts the AUTO stop target during a daylight window based on sunrise and sunset. Previous start and end clock settings no longer apply. Check the new window under **Settings → Sunrise saving**.
+
+Heating and residual rise retain their separate models. Valid post-peak and below-target intervals contribute to shared cooling until the first rebound. A later solar confirmation trims active observations to the original rise onset. Holds already flagged for possible solar gain remain excluded.
 
 Sunrise Saving becomes active after at least ten valid regular heating runtime samples and a supported predictive stop model are available. When a Sunrise Saving cycle stops predictively, ten usable regular heating response delays allow the integration to wait from the last confirmed start until their 75th percentile (the eighth value in ascending order). The configured minimum OFF time and the last confirmed runtime multiplied by the configured factor (default 2) still apply.
 
-Enable Sunrise saving in predictive operation settings and save both start and end times. During the scheduled window and from sunrise to sunset, AUTO lowers its predictive stop target from **target plus upper tolerance** to **target**. During daylight, the lower stop target also applies to basic temperature control.
+Enable Sunrise saving in operation settings to lower the AUTO stop target to the setpoint during the active window. Under **Settings → Sunrise saving**, choose how many minutes after sunrise to start and before sunset to stop (0–180 each, default 60). With sunrise at 07:00 and sunset at 18:00, saving applies from 08:00 until 17:00. Set both values to zero for full daylight. This feature does not schedule heating to start or stop at a fixed clock time.
 
-The schedule follows Home Assistant local time and can cross midnight. Equal start and end times disable the scheduled window. Sunrise-saving cycles contribute their heating intervals to the dedicated **Sunrise saving heating** curve in Learning Analysis. Confirmed peaks near the setpoint contribute separate residual samples, with an initial goal of 10.
+Fixed start and end times are retired. Sunrise-saving cycles contribute to the dedicated Sunrise saving heating curve in Learning Analysis.
 
 Sunrise saving calculates its predictive stop runtime floor from dedicated samples. While those samples are limited, it scales the regular heating average to the temperature rise needed for Sunrise saving. The configured minimum ON time applies to both modes.
 

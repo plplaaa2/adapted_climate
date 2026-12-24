@@ -15,6 +15,18 @@ def profile(rise=0.6):
 
 
 class CurveMemoryTests(unittest.TestCase):
+    # Match panel averages across gaps without changing minima. Related: curve_memory.py.
+    def test_cycle_average_confidence(self):
+        memory = CurveMemory()
+        memory.current = {0: Bucket(0, 0, 8, 100), 1: Bucket(0, 0, 1, 100),
+                          3: Bucket(0, 0, 8, 100)}
+        memory.long_term = {0: Bucket(0, 0, 6, 100)}
+        scores = memory.diagnostics(100 + CURRENT_MAX_AGE / 2)
+        self.assertEqual(scores["current_average_confidence"], .25)
+        self.assertEqual(scores["long_term_average_confidence"], .75)
+        self.assertEqual(scores["current_confidence"], 0)
+        self.assertEqual(scores["long_term_confidence"], 0)
+
     # Exercise independent sample, variability, age and prefix gates; related: curve_memory.py.
     def test_promotion_diagnostics_explain_blockers_without_mutation(self):
         memory = CurveMemory()

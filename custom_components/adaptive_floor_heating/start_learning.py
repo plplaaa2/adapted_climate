@@ -2,12 +2,68 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from copy import deepcopy
 from datetime import datetime
 import json
 from math import exp, isfinite
 from statistics import mean
+from uuid import uuid4
 
-from .peak_prediction import outdoor_neighborhood
+from .outdoor_learning import outdoor_neighborhood, outdoor_weight, valid_outdoor
+from .start_feedback import feedback_summary
+
+
+# Keep diagnostic history independent of training. Related: runtime.py, curve_tracker.py, curve_storage.py.
+class StartTrace:
+    """Bound the history attached to a confirmed AUTO start."""
+
+    def __init__(self):
+        self.context = self.trace_id = None
+        self.last = self.forecast = self.request = None
+        self.transitions = []
+        # Preserve exclusions even after older decisions roll out. Related: start_feedback.py.
+        self.buffered = self.saving_deferred = False
+
+    def observe(self, row):
+        context = (row["preset"], row["target"], row["threshold"], row["enabled"])
+        if context != self.context and row["command"] != "pending":
+            self.context = context
+            self.trace_id = uuid4().hex
+            self.transitions.clear()
+            self.buffered = self.saving_deferred = False
+            self.last = self.forecast = None
+        self.buffered |= row["command"] in ("buffered", "overridden")
+        self.saving_deferred |= row.get("reason") == "morning_saving" or row.get("saving_status") == "deferred"
+        row["trace_id"] = self.trace_id
+        if row["command"] != "pending":
+            self.request = row if row["command"] == "requested" else None
+            if finite(row.get("predicted_minimum")):
+                self.forecast = row
+        # Keep state changes immediately and sample steady decisions every five minutes.
+        fields = ("status", "reason", "command", "decision", "cooling_source", "cooling_basis")
+        # Preserve shadow threshold crossings between snapshots. Related: start_minimum.py.
+        if (self.last and all(row.get(k) == self.last.get(k) for k in fields)
+                and row.get("minimum_estimate", {}).get("threshold_crossed")
+                == self.last.get("minimum_estimate", {}).get("threshold_crossed")
+                and row.get("feedback", {}).get("threshold_crossed")
+                == self.last.get("feedback", {}).get("threshold_crossed")
+                and row["at"] - self.last["at"] < 300):
+            return False
+        self.last = row
+        self.transitions.append(row)
+        self.transitions = self.transitions[-12:]
+        return True
+
+    def confirmed(self, cycle_id, start_reason, at):
+        if self.request is None:
+            return None
+        return deepcopy({
+            "cycle_id": cycle_id, "trace_id": self.trace_id, "start_reason": start_reason,
+            "confirmed_at": at, "request": self.request, "last_forecast": self.forecast,
+            "confirmation_seconds": max(0, at - self.request["at"]),
+            "buffered": self.buffered, "saving_deferred": self.saving_deferred,
+            "decisions": self.transitions,
+        })
 
 
 def finite(value):
@@ -53,15 +109,24 @@ def start_result(baseline, minutes, buckets, request=None, started_at=None):
 def cooling_bins(holds):
     bins = defaultdict(list)
     for hold in holds:
-        if (not hold.get("completed") or hold.get("preset") == "away" or hold.get("sunrise_saving")
+        if (not hold.get("completed") or hold.get("preset") == "away"
                 or hold.get("possible_solar_gain") or hold.get("exclusion_reason")):
             continue
         observation = hold.get("below_target_cooling") or {}
-        if observation.get("end_reason") not in ("LOWER_REACHED", "NEXT_ON", "RELOAD_OR_SHUTDOWN"):
+        if observation.get("end_reason") not in ("LOWER_REACHED", "NEXT_ON", "RELOAD_OR_SHUTDOWN", "COOLING_RISE"):
             continue
         samples = observation.get("samples") or []
         seen = set()
         for left, right in zip(samples, samples[1:]):
+            # Historical saving holds must prove continuity up to the first rise.
+            # Related: curve_tracker.py, curve_storage.py.
+            if hold.get("sunrise_saving") and (
+                    not hold.get("peak_confirmed") or not hold.get("cooling_eligible", True)
+                    or not all(finite(row.get(key)) for row in (left, right) for key in ("seconds", "temperature"))
+                    or abs(left["seconds"] - len(seen) * 300) > 30
+                    or abs(right["seconds"] - left["seconds"] - 300) > 30
+                    or right["temperature"] > left["temperature"] + 1e-6):
+                break
             if not all(finite(row.get(key)) for row in (left, right) for key in ("seconds", "temperature")):
                 continue
             seconds = left["seconds"]
@@ -105,7 +170,9 @@ def below_prediction(bins, elapsed, delay, outdoor, *, peak_delta=None):
         if peers:
             radii.append(selection["outdoor_radius"])
             counts.append(len(peers))
-            local += mean(r[0] for r in peers) * fraction
+            # Match the OFF curve's weather weighting. Related: curve_learning.py.
+            weights = [outdoor_weight(r[1], outdoor) for r in peers]
+            local += sum(r[0] * w for r, w in zip(peers, weights)) / sum(weights) * fraction
             local_low = min(local_low, local)
     supported = len(radii) == len(segments)
     if peak_delta is not None:
@@ -118,19 +185,95 @@ def below_prediction(bins, elapsed, delay, outdoor, *, peak_delta=None):
             "minimum_samples": min(counts) if supported else min(len(rows) for rows, _ in segments)}
 
 
+# Compare observed starts only. No candidate is used to dispatch a command.
+# Related: runtime.py, curve_storage.py, outdoor_learning.py, docs/operation.md.
+def delay_context(target, temperature, threshold, outdoor=None, slope=None, off_minutes=None):
+    if not all(finite(v) for v in (target, temperature, threshold)) or threshold > target:
+        return None
+    # Allow 0.2 C below the lower threshold for small overshoots.
+    gap = round(target - temperature, 4)
+    return {"group": "recovery" if round(threshold - temperature, 4) > .2 else "maintenance",
+            "gap": gap, "outdoor": outdoor if valid_outdoor(outdoor) else None,
+            "slope": slope if finite(slope) else None,
+            "off_minutes": off_minutes if finite(off_minutes) and off_minutes >= 0 else None}
+
+
+def compare_delay(records, now, context, baseline):
+    """Match target gap first, then weather and optional pre-ON measurements."""
+    result = {"mode": "shadow", "baseline_minutes": baseline, "estimated_minutes": baseline,
+              "source": "fallback", "context": context, "sample_count": 0}
+    if context is None:
+        return dict(result, reason="missing_context")
+    candidates = []
+    for stamp, record in records:
+        other = record.get("delay_context")
+        if (stamp < now and other and other["group"] == context["group"]
+                and round(abs(other["gap"] - context["gap"]), 4) <= .5):
+            candidates.append((stamp, record["delay_minutes"], other))
+    result["sample_count"] = len(candidates)
+    if len(candidates) < 3:
+        return dict(result, reason="insufficient_matches")
+    weather = context["outdoor"]
+    selection = {}
+    local = outdoor_neighborhood(candidates, weather, lambda item: item[2]["outdoor"], selection=selection)
+    if local:
+        result.update(selection)
+        candidates = local
+    elif weather is not None and sum(c[2]["outdoor"] is not None for c in candidates) >= 3:
+        return dict(result, reason="insufficient_weather_matches")
+    total = weighted = 0.0
+    slopes = intervals = zeros = 0
+    for stamp, delay, other in candidates:
+        weight = exp(-(now - stamp) / (30 * 86400) - abs(other["gap"] - context["gap"]) / .25)
+        if local:
+            weight *= outdoor_weight(other["outdoor"], weather)
+        if context["slope"] is not None and other["slope"] is not None:
+            slopes += 1
+            weight *= 2 / (1 + abs(context["slope"] - other["slope"]) / .5)
+        if context["off_minutes"] is not None and other["off_minutes"] is not None:
+            intervals += 1
+            a, b = context["off_minutes"], other["off_minutes"]
+            weight *= 2 * (30 + min(a, b)) / (30 + max(a, b))
+        zeros += delay == 0
+        total += weight
+        weighted += weight * delay
+    if not total:
+        return dict(result, reason="no_support")
+    return dict(result, source="weather" if local else "gap", sample_count=len(candidates),
+                slope_samples=slopes, interval_samples=intervals, zero_samples=zeros,
+                estimated_minutes=round(max(5.0, weighted / total), 3))
+
+
+# Restore request-time settings only. Never substitute the current or OFF target.
+# Related: curve_storage.py, curve_tracker.py, runtime.py.
+def _stored_context(request, hold, baseline, outdoor):
+    if all(finite(request.get(k)) for k in ("target", "temperature", "threshold")):
+        return delay_context(request.get("target"), request.get("temperature"), request.get("threshold"),
+                             request.get("outdoor_temperature", outdoor), request.get("temperature_slope"),
+                             request.get("off_minutes"))
+    target, tolerance = hold.get("target_temperature"), hold.get("cold_tolerance")
+    if finite(target) and finite(tolerance):
+        return delay_context(target, baseline, target - tolerance, outdoor)
+    return None
+
+
 # Restore only retained evidence. Never infer ON timing from the legacy +0.2 C lag.
 # Related: curve_storage.py and curve_history_query.py.
 def load_starts(conn, *, backfill=False):
     records = []
     rows = conn.execute("""SELECT id,curve_type,start_temperature,
         COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440),ended_at,
-        json_extract(analysis_json,'$.start_result') FROM cycles
+        json_extract(analysis_json,'$.start_result'),outdoor_temperature,
+        json_extract(analysis_json,'$.start_trace.request'),
+        (SELECT json_object('target_temperature',json_extract(payload,'$.target_temperature'),
+                            'cold_tolerance',json_extract(payload,'$.cold_tolerance'))
+         FROM heating_holds WHERE cycle_id=cycles.id AND json_valid(payload)) FROM cycles
         WHERE accepted=1 AND preset!='away' AND control_learning_hold IS NULL
         AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
         AND peak_at IS NOT NULL AND (analysis_json IS NULL OR json_valid(analysis_json))
         AND COALESCE(json_extract(analysis_json,'$.sunrise_saving'),0)=0
         ORDER BY ended_at DESC,rowid DESC LIMIT 200""").fetchall()
-    for cycle_id, kind, baseline, minutes, ended, payload in rows:
+    for cycle_id, kind, baseline, minutes, ended, payload, outdoor, trace, hold in rows:
         if not payload and backfill:
             buckets = conn.execute("""SELECT bucket_index,delta_c FROM cycle_buckets
                 WHERE cycle_id=? AND curve_type=? ORDER BY bucket_index""", (cycle_id, kind))
@@ -141,8 +284,36 @@ def load_starts(conn, *, backfill=False):
         else:
             record = json.loads(payload) if isinstance(payload, str) and payload.startswith("{") else {}
         if isinstance(record, dict) and finite(record.get("delay_minutes")) and 0 <= record["delay_minutes"] <= 1440:
+            request = json.loads(trace) if isinstance(trace, str) and trace.startswith("{") else record.get("request")
+            record["delay_context"] = _stored_context(
+                request if isinstance(request, dict) else {}, json.loads(hold) if hold else {}, baseline, outdoor)
+            # Load only consecutive observed ON bins, never extrapolate past OFF or raw expiry.
+            # Related: curve_storage.py, start_minimum.py.
+            if record["delay_context"] and finite(minutes) and minutes > 0:
+                deltas = []
+                for index, delta in conn.execute(
+                    """SELECT bucket_index,delta_c FROM cycle_buckets
+                       WHERE cycle_id=? AND curve_type=? AND bucket_index<? ORDER BY bucket_index""",
+                    (cycle_id, kind, int(minutes / 5))):
+                    if index != len(deltas) or not finite(delta):
+                        break
+                    deltas.append(delta)
+                record["_on_deltas"] = tuple(deltas)
             records.append((datetime.fromisoformat(ended).timestamp(), record))
     return records
+
+
+# Compare matched predictions only; fallback copies are not model wins.
+# Related: curve_storage.py, climate.py, runtime.py.
+def delay_errors(request, actual):
+    estimate = request.get("delay_estimate") if isinstance(request, dict) else None
+    if not isinstance(estimate, dict) or estimate.get("source") not in ("weather", "gap"):
+        return None
+    baseline, candidate = estimate.get("baseline_minutes"), estimate.get("estimated_minutes")
+    if all(finite(v) for v in (baseline, candidate, actual)):
+        return {"baseline_error_minutes": round(actual - baseline, 3),
+                "candidate_error_minutes": round(actual - candidate, 3)}
+    return None
 
 
 def start_summary(records):
@@ -153,12 +324,31 @@ def start_summary(records):
         request = row.get("request", {})
         source = request.get("cooling_basis", "peak") + "_" + request.get("cooling_source", "unknown")
         by_source.setdefault(source, []).append(abs(row["minimum_error"]))
-    return {"delay_samples": len(records), "comparisons": len(comparisons),
+    paired = [row["delay_comparison"] for _, row in records
+              if isinstance(row.get("delay_comparison"), dict)
+              and all(finite(row["delay_comparison"].get(key)) for key in
+                      ("baseline_error_minutes", "candidate_error_minutes"))]
+    shadow = {"comparisons": len(paired),
+              "context_samples": sum(bool(row.get("delay_context")) for _, row in records)}
+    if paired:
+        for name in ("baseline", "candidate"):
+            shadow[name + "_mae_minutes"] = mean(abs(row[name + "_error_minutes"]) for row in paired)
+    # Report paired errors only; threshold-only outcomes have no live forecast. Related: climate.py.
+    minima = [row["minimum_comparison"] for _, row in records
+              if isinstance(row.get("minimum_comparison"), dict)
+              and all(finite(row["minimum_comparison"].get(k)) for k in ("baseline_error", "candidate_error"))]
+    minimum_shadow = {"comparisons": len(minima)}
+    if minima:
+        for name in ("baseline", "candidate"):
+            minimum_shadow[name + "_mae"] = mean(abs(row[name + "_error"]) for row in minima)
+    return {"delay_samples": len(records), "comparisons": len(comparisons), "delay_shadow": shadow,
+            "minimum_shadow": minimum_shadow,
+            "feedback_shadow": feedback_summary(records),
             "by_source": {k: {"count": len(v), "mae": mean(v)} for k, v in by_source.items()},
             "delay_mae_minutes": (mean(abs(r["delay_error_minutes"]) for r in comparisons)
                                   if comparisons and all(finite(r.get("delay_error_minutes")) for r in comparisons)
                                   else None),
-            "last": comparisons[0] if comparisons else None,
+            "last": ({k: v for k, v in comparisons[0].items() if k != "_on_deltas"} if comparisons else None),
             "mae": mean(abs(row["minimum_error"]) for row in comparisons) if comparisons else None,
             "below_threshold": sum(row.get("lower_shortfall", 0) > 0 for row in comparisons)}
 

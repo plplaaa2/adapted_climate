@@ -62,6 +62,7 @@ class CurveCycle:
     sunrise_prediction: dict | None = None
     hold_settings: dict | None = None
     hold_crossing: tuple[float, float | None, float] | None = None
+    below_target_started: bool = False
     hold_maximum: tuple[float, float] | None = None
     hold_exclusion: str | None = None
     # Preserve the OFF threshold inputs from runtime.py for curve_storage.py.
@@ -70,6 +71,8 @@ class CurveCycle:
     minimum_heating_seconds: float | None = None
     # Freeze the acknowledged ON request across restart. Related: curve_tracker.py.
     start_request: dict | None = None
+    # Diagnostic evidence only. Related: runtime.py, curve_tracker.py.
+    start_trace: dict | None = None
 
     def heating_learning_checks(self) -> tuple[dict, ...]:
         """Use confirmed ON coverage only; related: runtime.py and curve_storage.py."""
@@ -96,6 +99,8 @@ class BelowTargetCooling:
     lower_temperature: float
     minimum_temperature: float
     samples: list[dict] = field(default_factory=list)
+    # Keep the rise guard across reloads. Related: curve_tracker.py.
+    sunrise_saving: bool = False
 
     def report(self, now: float, temperature: float, outdoor_temperature: float | None) -> bool:
         seconds = now - self.started_at
@@ -116,6 +121,7 @@ class BelowTargetCooling:
             "lower_temperature": self.lower_temperature,
             "minimum_temperature": self.minimum_temperature,
             "samples": [dict(sample) for sample in self.samples],
+            "sunrise_saving": self.sunrise_saving,
         }
 
     @classmethod
@@ -145,6 +151,7 @@ class BelowTargetCooling:
         return cls(
             data["cycle_id"], float(data["started_at"]),
             float(data["lower_temperature"]), float(data["minimum_temperature"]), samples,
+            data.get("sunrise_saving") is True,
         )
 
 
@@ -196,6 +203,8 @@ class CurveResult:
     start_request: dict | None = None
     # Time-weighted weather per complete cooling interval. Related: curve_tracker.py.
     cooling_weather: dict[int, float] = field(default_factory=dict)
+    # Keep threshold starts out of predictive training. Related: curve_storage.py.
+    start_trace: dict | None = None
 
 
 @dataclass(frozen=True)

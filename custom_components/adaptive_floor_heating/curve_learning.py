@@ -8,7 +8,9 @@ import time
 from .curve_memory import Bucket, CurveMemory, CURRENT_MAX_AGE, blended
 from .off_response import MAX_OFF_PROFILES, predict_off, valid_profile
 from .const import DEFAULT_PEAK_OBSERVATION_HOURS
-from .peak_prediction import HEATING_OUTDOOR_GROUPS, heating_outdoor_bucket, outdoor_neighborhood
+# Use measured temperatures for control, retaining legacy keys for storage. Related: curve_storage.py.
+from .peak_prediction import HEATING_OUTDOOR_GROUPS, heating_outdoor_bucket
+from .outdoor_learning import outdoor_neighborhood, outdoor_weight, valid_outdoor
 from .curve_types import BUCKET_SECONDS, CURVE_TYPES, BelowTargetCooling, CurveCycle, CurveResult, StopTargetSample
 from .curve_tracker import MAX_COOLING_SECONDS, CurveTracker, heating_outdoor_mean
 from .solar_observation import (
@@ -346,7 +348,7 @@ class CurveStandards:
             self._prune_runtime_weights()
 
     # Select independently supported measured weather before weighting outcomes; related: peak_prediction.py.
-    def _runtime_outdoor_samples(self, outdoor_temperature):
+    def _runtime_outdoor_samples(self, outdoor_temperature, *, selection=None):
         seen = set()
         samples = []
         for sample in self.runtime_samples:
@@ -356,7 +358,7 @@ class CurveStandards:
                 seen.add(sample[3])
             samples.append(sample)
         return outdoor_neighborhood(samples, outdoor_temperature, self.runtime_sample_weather.get,
-                                    identity=lambda row: row[3])
+                                    identity=lambda row: row[3], selection=selection)
 
     def _runtime_weights(self, outdoor_temperature: float | None = None, now: float | None = None,
                          curve: bool = False) -> list[float]:
@@ -376,7 +378,7 @@ class CurveStandards:
             weather_weight = 1.0
             if local is not None:
                 weather = self.runtime_sample_weather.get(sample)
-                weather_weight = (exp(-.5 * ((weather - outdoor_temperature) / 5) ** 2)
+                weather_weight = (outdoor_weight(weather, outdoor_temperature)
                                   if sample in local else 0.0)
             outcome = self.runtime_outcome_weights.get(sample, 1.0)
             if curve:
@@ -478,15 +480,15 @@ class CurveStandards:
     # Corroborate held misses without changing single-miss relief; related: curve_storage.py, runtime.py.
     def _held_shortfall_minimum(self, start: float, target: float, outdoor: float | None,
                                 started_at: float) -> float:
-        bucket = heating_outdoor_bucket(outdoor)
-        if bucket is None:
+        if not valid_outdoor(outdoor):
             return 0.0
         matches = [
             row for row in self.held_shortfall_samples
             if 0 < started_at - row[5] <= 14 * 86400
             and abs(start - row[2]) <= .5 and abs(target - row[3]) <= .25
-            and heating_outdoor_bucket(row[4]) == bucket
         ]
+        matches = outdoor_neighborhood(matches, outdoor, lambda row: row[4],
+                                       identity=lambda row: row[0], sparse_minimum=2) or []
         # Prioritize temperature similarity, then recency and a stable physical-stop key.
         matches.sort(key=lambda row: (
             abs(start - row[2]) / .5 + abs(target - row[3]) / .25 + abs(outdoor - row[4]) / 5,
@@ -501,23 +503,26 @@ class CurveStandards:
     def shortfall_minimum(self, start: float, target: float, outdoor: float | None, now: float,
                           *, started_at: float | None = None, relax: bool = True) -> float:
         """Keep the shortfall fallback and relax a single extension when later outcomes support it."""
-        bucket = heating_outdoor_bucket(outdoor)
-        matches = [(minutes + 5, ended, weather) for minutes, baseline, goal, weather, ended in self.shortfall_samples
-                   if 0 <= now - ended <= 14 * 86400 and abs(start - baseline) <= .5
-                   and abs(target - goal) <= .25 and heating_outdoor_bucket(weather) in (None, bucket)]
+        # Preserve individual misses and unconditioned safeguards. Related: predictive_off_control.py.
+        candidates = [(minutes + 5, ended, weather) for minutes, baseline, goal, weather, ended in self.shortfall_samples
+                      if 0 <= now - ended <= 14 * 86400 and abs(start - baseline) <= .5
+                      and abs(target - goal) <= .25]
+        matches = outdoor_neighborhood(candidates, outdoor, lambda row: row[2], sparse_minimum=1) or []
+        matches.extend(row for row in candidates if not valid_outdoor(row[2]))
         minimum, failure_at, failure_outdoor = max(matches, key=lambda item: item[0], default=(0.0, 0.0, None))
         held_minimum = self._held_shortfall_minimum(start, target, outdoor, started_at if started_at is not None else now)
-        if (not relax or len(matches) != 1 or bucket is None or heating_outdoor_bucket(failure_outdoor) is None
+        if (not relax or len(matches) != 1 or not valid_outdoor(outdoor) or not valid_outdoor(failure_outdoor)
                 or started_at is None or failure_at >= started_at):
             return max(minimum, held_minimum)
         recent = {}
-        for sample in self.stop_target_samples:
-            if (failure_at < sample.ended < started_at and started_at - sample.ended <= 14 * 86400
-                    and abs(sample.start - start) <= .5 and abs(sample.target - target) <= .25
-                    and sample.outdoor is not None and abs(sample.outdoor - outdoor) <= 5):
-                recent.setdefault(sample.off_at, sample)
-                if len(recent) == 2:
-                    break
+        candidates = [sample for sample in self.stop_target_samples
+                      if failure_at < sample.ended < started_at and started_at - sample.ended <= 14 * 86400
+                      and abs(sample.start - start) <= .5 and abs(sample.target - target) <= .25]
+        for sample in outdoor_neighborhood(candidates, outdoor, lambda item: item.outdoor,
+                                           identity=lambda item: item.off_at, sparse_minimum=2) or []:
+            recent.setdefault(sample.off_at, sample)
+            if len(recent) == 2:
+                break
         if (len(recent) == 2 and all(stop_target_outcome(sample.error) == "overshoot" for sample in recent.values())
                 and any(sample.shortfall_extended for sample in recent.values())):
             minimum -= SHORTFALL_RELIEF_MINUTES
@@ -589,7 +594,11 @@ class CurveStandards:
 
     def assess(self, result: CurveResult) -> tuple[bool, str]:
         """Reject interrupted or strongly divergent cycles before 8:2 learning."""
-        if result.sunrise_saving:
+        # Only share verified post-peak cooling, never the heating response.
+        # Related: curve_tracker.py, curve_storage.py.
+        if result.sunrise_saving and (result.curve_type != "COOLING"
+                or result.peak_at is None or not result.heating_hold
+                or result.heating_hold.get("possible_solar_gain")):
             return False, "SUNRISE_SAVING"
         if result.invalid_reason:
             return False, result.invalid_reason
@@ -600,7 +609,8 @@ class CurveStandards:
             # Related: runtime.py preset handling, curve_storage.py hold diagnostics.
             if result.heating_hold is not None and not result.heating_hold["completed"]:
                 hold_exclusion = result.heating_hold["exclusion_reason"]
-                if hold_exclusion != "MANUAL_PRESET_CHANGE":
+                if hold_exclusion != "MANUAL_PRESET_CHANGE" and not (
+                        result.sunrise_saving and result.end_reason == hold_exclusion == "COOLING_RISE"):
                     return False, hold_exclusion
         if result.preset == "away":
             return False, "AWAY_CYCLE"

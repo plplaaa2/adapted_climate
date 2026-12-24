@@ -14,6 +14,9 @@ DEFAULT_CLIMATE_HIGH = 30.0
 CONF_TEMPERATURE_SENSOR = "temperature_sensor"
 CONF_OUTDOOR_TEMPERATURE_SENSOR = "outdoor_temperature_sensor"
 CONF_SUNRISE_WEATHER_ENTITY = "sunrise_weather_entity"
+# Optional day selection enables predictive start deferral. Related: config_flow.py, runtime.py.
+CONF_WORKDAY = "workday_sensor"
+CONF_TOMORROW = "tomorrow_workday_sensor"
 CONF_ROOM_COUNT = "room_count"
 CONF_ZONES = "zones"
 CONF_ZONE_ID = "zone_id"
