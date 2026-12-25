@@ -2181,6 +2181,28 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.write("switch.heater", "off")
         self.assertNotIn("actuation_fault", self.runtime.controller.faults)
 
+    async def test_heater_recovery_after_exhausted_off_retries_off_again(self):
+        # Reproduce a switch reboot during bounded OFF retries; related: actuator.py, runtime.py.
+        await self.start_heating()
+        runtime = self.runtime
+        self.confirm_commands = False
+        self.write("sensor.room", "24")
+        self.assertTrue(runtime.actuator.busy)
+        self.write("switch.heater", "unavailable")
+        self.assertFalse(await runtime.actuator.wait())
+        self.assertIn("actuation_fault", runtime.controller.faults)
+        self.assertTrue(runtime.actuator.off_exhausted)
+        self.assertEqual([call[1] for call in self.calls], ["turn_on", "turn_off", "turn_off", "turn_off"])
+        # A known state clears the transient fault and must re-arm the exhausted OFF retries.
+        self.confirm_commands = True
+        self.write("switch.heater", "on")
+        await self.settle()
+        self.assertNotIn("actuation_fault", runtime.controller.faults)
+        self.assertFalse(runtime.actuator.off_exhausted)
+        self.assertIs(runtime.actuator.observed, False)
+        self.assertEqual(self.calls[-1][1], "turn_off")
+        self.assertEqual(self.states["switch.heater"].state, "off")
+
     async def test_persistent_heater_unavailable_latches_after_ten_seconds(self):
         await self.runtime.async_start()
         now = self.hass.loop.time()
@@ -4620,3 +4642,16 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertEqual(self.runtime.controller.mode, "auto")
         self.assertTrue(self.runtime.actuator.observed)
+
+    async def test_mode_resume_clears_off_retry_exhaustion_with_fault(self):
+        # A Climate heater can report idle before its OFF setpoint echo is confirmed.
+        await self.runtime.async_start()
+        runtime = self.runtime
+        self.write("sensor.room", "18")
+        runtime.controller.faults.add("actuation_fault")
+        runtime.actuator.off_exhausted = True
+        runtime.set_mode("heat")
+        await self.settle()
+        self.assertNotIn("actuation_fault", runtime.controller.faults)
+        self.assertFalse(runtime.actuator.off_exhausted)
+        self.assertTrue(runtime.actuator.observed)
