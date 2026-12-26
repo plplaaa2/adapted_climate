@@ -1131,8 +1131,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if (generation !== this.generation || request !== this.registryRequest || !this.isConnected) return;
       this.registry = entries.filter((entry) => entry.platform === "adaptive_floor_heating"
         && entry.entity_id.startsWith("climate.") && !entry.disabled_by && !entry.hidden_by);
+      // Include hidden settings while excluding disabled entities. Related: switch.py, time.py, number.py.
       this.settingRegistry = entries.filter(entry => entry.platform === "adaptive_floor_heating"
-        && /^(select|switch|time|number)\./.test(entry.entity_id) && !entry.disabled_by && !entry.hidden_by);
+        && /^(select|switch|time|number)\./.test(entry.entity_id) && !entry.disabled_by);
       this.learningResetRegistry = entries.filter(entry => entry.platform === "adaptive_floor_heating"
         && entry.entity_id.startsWith("button.") && !entry.disabled_by && !entry.hidden_by);
       this.sensorRegistry = entries.filter(entry=>entry.platform==="adaptive_floor_heating"
