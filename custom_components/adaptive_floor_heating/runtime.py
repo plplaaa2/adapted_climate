@@ -20,7 +20,7 @@ from .const import (
     MODE_MULTI_ZONE_INTEGRATED, DEFAULT_PREDICTION_MODE, DOMAIN,
     HEATER_RECOVERY_OVERRIDE_GRACE, HEATER_UNAVAILABLE_DELAY, PREDICTION_MODES, OFF_MODELS,
     MAX_CLOCK_SKEW_SECONDS, MAX_PERSISTED_TIMER_FUTURE, MAX_PERSISTED_TIMER_PAST,
-    OVERHEAT_TEMPERATURE, STARTUP_RETRY_INTERVAL, STARTUP_SETTLE_SECONDS,
+    OVERHEAT_TEMPERATURE, RECOVERY_INTERVAL, STARTUP_RETRY_INTERVAL, STARTUP_SETTLE_SECONDS,
 )
 from .controller import Decision, Settings, ThermostatController, temperature_celsius
 from .curve_learning import (
@@ -187,6 +187,9 @@ class HeatingRuntime(PredictiveOffControl):
         self._off_transition_pending = False
         self._heater_recovery_deadlines: dict[str, float | None] = {}
         self._recovery_overrides: dict[str, tuple[bool, bool]] = {}
+        # Return to the previous mode after a genuine manual override; related: _latch_external_override.
+        self._external_override_resume_mode: str | None = None
+        self._override_recovery_deadline: float | None = None
         self.actuator = SwitchActuator(
             self._send, self._queue_evaluate, self._fault, hass.loop.time,
             confirmed=self._climate_confirmed if self.climate_targets is not None else None,
@@ -383,6 +386,17 @@ class HeatingRuntime(PredictiveOffControl):
         now = self.hass.loop.time()
         wall_now = time.time()
         self._wall_clock_offset = wall_now - now
+        # Resume a persisted external override recovery countdown after restart; related: storage.py.
+        self._external_override_resume_mode = None
+        self._override_recovery_deadline = None
+        recovery = data.get("external_override_recovery")
+        if (isinstance(recovery, dict) and self.controller.mode == "off"
+                and "external_override" in self.controller.faults
+                and self.controller.settings.external_override_auto_recovery_minutes > 0):
+            remaining = recovery["deadline"] - wall_now
+            if remaining <= MAX_PERSISTED_TIMER_FUTURE:
+                self._external_override_resume_mode = recovery["mode"]
+                self._override_recovery_deadline = now + max(0.0, remaining)
         self._startup_started_at = now
         # Begin the recovery deadline at HA started, not at integration setup.
         # Related: const.py, tests/components/adaptive_floor_heating/test_restart_resume.py.
@@ -1700,6 +1714,8 @@ class HeatingRuntime(PredictiveOffControl):
 
     # Keep reconnect and immediate overrides on the same fault path; related: controller.py, storage.py.
     def _latch_external_override(self) -> None:
+        already_latched = "external_override" in self.controller.faults
+        previous_mode = self.controller.mode if self.controller.mode in ("heat", "auto") else None
         if self.controller.mode == "auto":
             self.controller.auto_external_override = True
         self.controller.mode = "off"
@@ -1707,6 +1723,95 @@ class HeatingRuntime(PredictiveOffControl):
         self._fault("external_override")
         if len(self.heaters) > 1 or self.climate_targets is not None:
             self.actuator.request(False, retry=True, force=True)
+        if already_latched and previous_mode is None:
+            return
+        self._external_override_resume_mode = previous_mode
+        minutes = self.controller.settings.external_override_auto_recovery_minutes
+        self._override_recovery_deadline = (
+            self.hass.loop.time() + minutes * 60 if minutes > 0 and previous_mode is not None else None
+        )
+        if not already_latched:
+            self._notify_external_override()
+
+    # Reconnect resync replaces a permanent override lock; related: controller.py, const.py.
+    def _resync_after_heater_recovery(self, heater: str) -> None:
+        """Return to the configured target after a reconnect mismatch within safety guards."""
+        self._recovery_overrides.pop(heater, None)
+        self.controller.faults.discard("actuation_fault")
+        if self.actuator.busy and self.actuator.desired:
+            # Drop the stale ON confirmation without sending OFF to a confirmed-OFF heater.
+            self.actuator.request(False)
+        _LOGGER.info("%s re-syncing to the configured target after heater recovery", self.heater)
+
+    def _clear_external_override_recovery(self, *, dismiss: bool = False) -> None:
+        """Forget a pending manual-override recovery; related: set_mode, _recover_external_override_if_due."""
+        self._external_override_resume_mode = None
+        self._override_recovery_deadline = None
+        if not dismiss:
+            return
+        try:
+            from homeassistant.components import persistent_notification
+
+            dismiss_notification = getattr(persistent_notification, "async_dismiss", None)
+            if dismiss_notification is not None:
+                dismiss_notification(self.hass, f"{DOMAIN}_external_override_{self.entry.entry_id}")
+        except Exception:
+            _LOGGER.debug("Could not dismiss external override notification")
+
+    def _recover_external_override_if_due(self, now: float) -> None:
+        """Restore the previous mode once a genuine override recovery is due."""
+        deadline = self._override_recovery_deadline
+        if deadline is None or now < deadline:
+            return
+        if "external_override" not in self.controller.faults:
+            self._clear_external_override_recovery()
+            return
+        resume = self._external_override_resume_mode
+        if (self.controller.faults != {"external_override"} or resume not in ("heat", "auto")
+                or not self._ha_started or self.in_startup_settle or not self.controller.sensor_ready(now)
+                or self.actuator.observed is None):
+            # Recheck after startup settle or while another fault or the sensor still blocks control.
+            self._override_recovery_deadline = now + RECOVERY_INTERVAL
+            return
+        self.controller.faults.clear()
+        self.controller.auto_external_override = False
+        self.controller.mode = resume
+        self._clear_external_override_recovery(dismiss=True)
+        _LOGGER.info("%s returned to %s after external override recovery", self.heater, resume)
+
+    # Tell the user when control stops for an external operation; related: persistent_notification.
+    def _notify_external_override(self) -> None:
+        try:
+            from homeassistant.components import persistent_notification
+
+            language = str(getattr(getattr(self.hass, "config", None), "language", "en")).lower()
+            room = self.entry.title
+            entities = ", ".join(self.heaters)
+            minutes = self.controller.settings.external_override_auto_recovery_minutes
+            resume = self._external_override_resume_mode
+            if language.startswith("ko"):
+                title = "바닥난방 외부 조작 감지"
+                if minutes > 0 and resume is not None:
+                    next_step = f"{minutes}분 뒤 {resume.upper()} 모드로 자동 복귀합니다."
+                else:
+                    next_step = "자동 복귀가 꺼져 있어 센서·히터 OFF 확인 뒤 직접 모드를 다시 선택해야 합니다."
+                message = (f"{room} 난방기에 외부 조작이 감지되어 제어를 멈추고 OFF로 전환했습니다. "
+                           f"이번 사이클은 학습에서 제외됩니다. {next_step} 대상 엔티티: {entities}")
+            else:
+                title = "External heater override detected"
+                if minutes > 0 and resume is not None:
+                    next_step = f"It will return to {resume.upper()} mode automatically in {minutes} minutes."
+                else:
+                    next_step = ("Automatic recovery is off; select the mode again after confirming a valid "
+                                 "sensor and heater OFF.")
+                message = (f"Control for {room} stopped and switched to OFF because the heater was operated "
+                           f"externally. This cycle was excluded from learning. {next_step} Entities: {entities}")
+            persistent_notification.async_create(
+                self.hass, message, title=title,
+                notification_id=f"{DOMAIN}_external_override_{self.entry.entry_id}",
+            )
+        except Exception:
+            _LOGGER.exception("Could not create external override notification for %s", self.entry.entry_id)
 
     def _queue_evaluate(self) -> None:
         """Coalesce actuator completions without recursively starting commands."""
@@ -1842,7 +1947,14 @@ class HeatingRuntime(PredictiveOffControl):
             if deadline is not None and now >= deadline:
                 del self._heater_recovery_deadlines[heater]
                 if heater in self._recovery_overrides:
-                    self._latch_external_override()
+                    observed_state, explicit_climate_off = self._recovery_overrides[heater]
+                    if observed_state is False and not explicit_climate_off:
+                        # A heater that returned OFF while heat was expected is re-synced to the
+                        # configured target instead of latching a permanent override fault.
+                        self._resync_after_heater_recovery(heater)
+                    else:
+                        self._latch_external_override()
+        self._recover_external_override_if_due(now)
         # Check both boundaries at the same instant. Related: controller.py.
         wall_now = time.time()
         self._sunrise_daylight = self._saving_daylight(wall_now) and self._sunrise_ready(wall_now)
@@ -2102,6 +2214,8 @@ class HeatingRuntime(PredictiveOffControl):
         if self._heater_unavailable_started is not None and not self._startup_heater_waiting(now):
             deadlines.append(self._heater_unavailable_started + HEATER_UNAVAILABLE_DELAY)
         deadlines.extend(deadline for deadline in self._heater_recovery_deadlines.values() if deadline is not None)
+        if self._override_recovery_deadline is not None:
+            deadlines.append(self._override_recovery_deadline)
         if self.curve_store is not None:
             deadlines.append(self._curve_cleanup_at)
         if self._learning_outage_deadline is not None:
@@ -2793,6 +2907,12 @@ class HeatingRuntime(PredictiveOffControl):
             "schema_version": 1, "target": self.controller.target,
             "mode": self.controller.mode, "faults": sorted(self.controller.faults),
             "auto_external_override": self.controller.auto_external_override,
+            "external_override_recovery": (
+                {"mode": self._external_override_resume_mode,
+                 "deadline": self._mono_to_wall(self._override_recovery_deadline)}
+                if self._external_override_resume_mode in ("heat", "auto")
+                and self._override_recovery_deadline is not None else None
+            ),
             "preset": self.preset,
             "prediction_on": self.prediction_on,
             "prediction_mode": self.prediction_mode,
@@ -2952,6 +3072,9 @@ class HeatingRuntime(PredictiveOffControl):
         if had_actuation_fault and "actuation_fault" not in self.controller.faults:
             # Resuming a mode clears the fault; keep OFF retries armed; related: actuator.py.
             self.actuator.clear_off_exhausted()
+        if self._override_recovery_deadline is not None or self._external_override_resume_mode is not None:
+            # An explicit mode choice replaces any pending automatic return; related: _latch_external_override.
+            self._clear_external_override_recovery(dismiss=True)
         if mode != previous_mode:
             # Preserve confirmed OFF forecasts until peak comparison. Related: test_runtime.py, issue #87.
             if self.actuator.observed is not False:

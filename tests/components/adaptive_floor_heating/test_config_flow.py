@@ -151,6 +151,20 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn(key, saved["values"])
             self.assertIn("error", edit(self.hass, entry, {key: .15}, saved["values"]))
 
+    # Verify the manual-override auto-recovery option default and bounds. Related: runtime.py, controller.py.
+    def test_external_override_auto_recovery_option(self):
+        entry = SimpleNamespace(data=self.pair(1), options={})
+        self.hass.config_entries = SimpleNamespace(
+            async_update_entry=lambda target, options: setattr(target, "options", options))
+        edit = self.flow_module.panel_options
+        before = edit(self.hass, entry)["values"]
+        self.assertEqual(before["external_override_auto_recovery_minutes"], 0)
+        for invalid in (-1, 721, 1.5, True):
+            self.assertIn("error", edit(self.hass, entry, {"external_override_auto_recovery_minutes": invalid}, before))
+        saved = edit(self.hass, entry, {"external_override_auto_recovery_minutes": 30}, before)
+        self.assertEqual(saved["values"]["external_override_auto_recovery_minutes"], 30)
+        self.assertEqual(entry.options["external_override_auto_recovery_minutes"], 30)
+
     def new_flow(self, flow_id):
         flow = self.flow_module.ConfigFlow()
         flow.hass, flow.flow_id, flow.context = self.hass, flow_id, {}
@@ -182,6 +196,7 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("cold_tolerance", {str(key) for key in heating["data_schema"].schema})
         self.assertEqual(heating["data_schema"]({})["minimum_off_time"], 60)
         self.assertEqual(heating["data_schema"]({})["minimum_off_multiplier"], 2.0)
+        self.assertEqual(heating["data_schema"]({})["external_override_auto_recovery_minutes"], 0)
         self.assertEqual(heating["data_schema"]({})["minimum_on_time"], 15)
         times = await flow.async_step_operating_times({
             "minimum_on_time": 15, "minimum_off_time": 60, "sensor_timeout": 900,

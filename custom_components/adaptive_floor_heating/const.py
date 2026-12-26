@@ -50,6 +50,10 @@ RECOVERY_INTERVAL = 30.0
 HEATER_UNAVAILABLE_DELAY = 10.0
 # Allow device reports to stabilize after reconnect; related: runtime.py.
 HEATER_RECOVERY_OVERRIDE_GRACE = 10.0
+# Optional return to the previous mode after a genuine manual override; related: runtime.py, controller.py.
+CONF_EXTERNAL_OVERRIDE_AUTO_RECOVERY_MINUTES = "external_override_auto_recovery_minutes"
+DEFAULT_EXTERNAL_OVERRIDE_AUTO_RECOVERY_MINUTES = 0
+MAX_EXTERNAL_OVERRIDE_AUTO_RECOVERY_MINUTES = 720
 # Bounded startup grace and fast entity retries after restart/reload; related: runtime.py, climate.py.
 STARTUP_SETTLE_SECONDS = 60.0
 STARTUP_RETRY_INTERVAL = 5.0

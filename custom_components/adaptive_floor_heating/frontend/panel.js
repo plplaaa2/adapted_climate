@@ -4104,7 +4104,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       ["프리셋 온도", "재실과 외출 시 사용할 목표 온도입니다.",
         {home_temperature:"재실 (HOME)", away_temperature:"외출 (AWAY)"}],
       ["보호 설정", "온도 보고 한도와 난방기 통신이 끊겼을 때의 학습 유예 시간을 설정합니다.",
-        {sensor_timeout:"온도 보고 간격 한도", heater_unavailable_grace:"통신 끊김 학습 유예"}],
+        {sensor_timeout:"온도 보고 간격 한도", heater_unavailable_grace:"통신 끊김 학습 유예", external_override_auto_recovery_minutes:"외부 조작 자동 복귀"}],
       ["기존 온도조절기", "정지와 가동 시 기기에 보낼 온도와 응답 대기시간입니다.",
         {climate_low:"하한 (OFF)", climate_high:"상한 (ON)", climate_command_wait:"명령 확인 대기시간"}],
       ["센서 연결", "실내 온도는 필수입니다. 내일 출근일은 오늘과 다른 센서를 선택하세요.",
