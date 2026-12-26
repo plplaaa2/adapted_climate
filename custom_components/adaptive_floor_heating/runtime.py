@@ -1735,7 +1735,7 @@ class HeatingRuntime(PredictiveOffControl):
     def _resync_after_heater_recovery(self, heater: str) -> None:
         """Return to the configured target after a reconnect mismatch within safety guards."""
         self._recovery_overrides.pop(heater, None)
-        self.controller.faults.discard("actuation_fault")
+        # Preserve faults raised after reconnect. Related: actuator.py, _state_event.
         if self.actuator.busy and self.actuator.desired:
             # Drop the stale ON confirmation without sending OFF to a confirmed-OFF heater.
             self.actuator.request(False)
@@ -1767,13 +1767,12 @@ class HeatingRuntime(PredictiveOffControl):
         resume = self._external_override_resume_mode
         if (self.controller.faults != {"external_override"} or resume not in ("heat", "auto")
                 or not self._ha_started or self.in_startup_settle or not self.controller.sensor_ready(now)
-                or self.actuator.observed is None):
+                or self.actuator.observed is not False or self.actuator.busy):
             # Recheck after startup settle or while another fault or the sensor still blocks control.
             self._override_recovery_deadline = now + RECOVERY_INTERVAL
             return
-        self.controller.faults.clear()
-        self.controller.auto_external_override = False
-        self.controller.mode = resume
+        # Apply manual recovery checks. Related: controller.py, actuator.py.
+        self.controller.set_mode(resume, now, self.actuator.observed, self.actuator.changed_at)
         self._clear_external_override_recovery(dismiss=True)
         _LOGGER.info("%s returned to %s after external override recovery", self.heater, resume)
 
