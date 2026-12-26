@@ -1761,20 +1761,23 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.start_heating()
         runtime = self.runtime
         self.confirm_commands = False
-        with patch("custom_components.adaptive_floor_heating.runtime.HEATER_RECOVERY_OVERRIDE_GRACE", 0.05):
-            self.write("switch.heater", "unavailable")
-            # The protective OFF cannot be confirmed while the heater is offline.
-            await asyncio.sleep(0.05)
-            self.write("switch.heater", "on")
-            await self.settle()
-            self.write("switch.heater", "off")
-            await self.settle()
-            self.assertEqual(runtime.controller.mode, "heat")
-            self.assertNotIn("external_override", runtime.controller.faults)
-            self.assertEqual(runtime.decision.state, "WAIT_MIN_OFF")
-            self.assertIn("switch.heater", runtime._recovery_overrides)
-            self.confirm_commands = True
-            await asyncio.sleep(0.08)
+        self.write("switch.heater", "unavailable")
+        # Wait for retries before reconnecting. Related: actuator.py, runtime.py.
+        await asyncio.wait_for(runtime.actuator.wait(), timeout=2)
+        self.assertTrue(runtime.actuator.off_exhausted)
+        self.write("switch.heater", "on")
+        await self.settle()
+        self.write("switch.heater", "off")
+        await self.settle()
+        self.assertEqual(runtime.controller.mode, "heat")
+        self.assertNotIn("external_override", runtime.controller.faults)
+        self.assertEqual(runtime.decision.state, "WAIT_MIN_OFF")
+        self.assertIn("switch.heater", runtime._recovery_overrides)
+        self.confirm_commands = True
+        # Expire the grace window deterministically. Related: runtime.py.
+        runtime._heater_recovery_deadlines["switch.heater"] = self.hass.loop.time()
+        runtime.evaluate()
+        await self.settle()
         self.assertEqual(runtime._recovery_overrides, {})
         self.assertEqual(runtime.controller.mode, "heat")
         self.assertNotIn("external_override", runtime.controller.faults)
@@ -1796,16 +1799,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertTrue(runtime.actuator.observed)
         self.confirm_commands = False
-        with patch("custom_components.adaptive_floor_heating.runtime.HEATER_RECOVERY_OVERRIDE_GRACE", 0.05):
-            self.write("switch.heater", "unavailable")
-            await asyncio.sleep(0.05)
-            self.write("switch.heater", "on")
-            await self.settle()
-            self.write("switch.heater", "off")
-            await self.settle()
-            self.confirm_commands = True
-            sent = len(self.calls)
-            await asyncio.sleep(0.08)
+        self.write("switch.heater", "unavailable")
+        # Reconnect after retries complete. Related: actuator.py, runtime.py.
+        await asyncio.wait_for(runtime.actuator.wait(), timeout=2)
+        self.assertTrue(runtime.actuator.off_exhausted)
+        self.write("switch.heater", "on")
+        await self.settle()
+        self.write("switch.heater", "off")
+        await self.settle()
+        self.confirm_commands = True
+        sent = len(self.calls)
+        # Expire the grace window deterministically. Related: runtime.py.
+        runtime._heater_recovery_deadlines["switch.heater"] = self.hass.loop.time()
+        runtime.evaluate()
+        await self.settle()
         self.assertNotIn("external_override", runtime.controller.faults)
         self.assertEqual(runtime.controller.mode, "heat")
         self.assertEqual(runtime.decision.state, "WAIT_MIN_OFF")
@@ -1867,6 +1874,33 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(runtime._external_override_resume_mode)
         self.assertTrue(runtime.actuator.observed)
         self.assertEqual(runtime.decision.state, "HEATING")
+
+    # Automatic recovery requires idle and confirmed OFF. Related: runtime.py, controller.py.
+    async def test_override_recovery_waits_for_idle_confirmed_off(self):
+        await self.start_heating()
+        runtime = self.runtime
+        runtime._latch_external_override()
+        now = self.hass.loop.time()
+        for observed, busy in ((True, False), (None, False), (False, True)):
+            runtime._override_recovery_deadline = now
+            with patch.object(runtime.actuator, "observed", observed), patch.object(
+                    type(runtime.actuator), "busy", new_callable=PropertyMock, return_value=busy):
+                runtime._recover_external_override_if_due(now)
+            self.assertIn("external_override", runtime.controller.faults)
+            self.assertEqual(runtime.controller.mode, "off")
+            self.assertGreater(runtime._override_recovery_deadline, now)
+
+    # Preserve actuation faults raised after reconnect. Related: runtime.py, actuator.py.
+    async def test_reconnect_resync_preserves_new_actuation_fault(self):
+        await self.start_heating()
+        runtime = self.runtime
+        runtime._recovery_overrides["switch.heater"] = (False, False)
+        runtime.controller.faults.add("actuation_fault")
+        runtime.actuator.off_exhausted = True
+        runtime._resync_after_heater_recovery("switch.heater")
+        self.assertIn("actuation_fault", runtime.controller.faults)
+        self.assertTrue(runtime.actuator.off_exhausted)
+        self.assertNotIn("switch.heater", runtime._recovery_overrides)
 
     # A saved recovery countdown resumes after a restart that kept the fault latch.
     async def test_persisted_external_override_recovery_resumes_after_restart(self):
