@@ -61,12 +61,17 @@ def _valid_runtime_limits(value) -> bool:
 
 def _valid_off_control(value) -> bool:
     required = {"action", "reason", "comparable_cycles", "planned_minutes", "forecast_available"}
+    # Keep workday and ordinary peak goals together. Related: predictive_off_control.py, frontend/panel.js.
+    goals = {"workday_target", "normal_target"}
     optional = {"runtime_shutdown_limits", "reserved_runtime_shutdown_limits"}
     # Optional for older stop records. Related: predictive_off_control.py.
     extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining",
-                 "peak_deficit", "early_minimum_minutes", "common_gap", "common_extension"}
+                 "peak_deficit", "early_minimum_minutes", "common_gap", "common_extension", "dynamic_extension"}
     return (isinstance(value, dict)
-            and required <= set(value) <= required | optional | extension | {"automatic_saving"}
+            and required <= set(value) <= required | optional | extension | goals | {"automatic_saving"}
+            and (not goals.intersection(value) or (goals <= value.keys()
+                 and all(type(value[k]) in (float, int) and isfinite(value[k]) for k in goals)
+                 and -10 <= value["workday_target"] <= value["normal_target"] <= 50))
             and ("automatic_saving" not in value or _valid_saving_evidence(value["automatic_saving"]))
             and all(type(value[key]) in (int, float) and isfinite(value[key]) and value[key] >= 0
                     for key in extension & value.keys())
@@ -226,11 +231,13 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     # Preserve bounded extension evidence across restarts; related: predictive_off_control.py, runtime.py.
     allowed = {"model", "planned_minutes", "planned_off_at", "off_learning_source",
                "outdoor_temperature", "runtime_shutdown_limits", "original_planned_minutes",
-               "extension_minutes", "extension_check"}
+               "extension_minutes", "extension_check", "workday_deadline"}
     # Validate renewed ON-curve grants separately from the original hybrid cap.
     # Related: predictive_off_control.py, runtime.py.
     common = {"common_report", "common_bucket", "common_gap", "common_extension"}
-    if not set(data).issubset(allowed | common):
+    # Restore inverse grants separately from the ordinary cap. Related: predictive_off_control.py.
+    dynamic = {"dynamic_report", "dynamic_bucket", "dynamic_extension"}
+    if not set(data).issubset(allowed | common | dynamic):
         return None
     if data.get("model") != "runtime":
         return None
@@ -259,6 +266,14 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
                 or not 0 < data["common_extension"] <= min(extension, (data["common_bucket"] - 1) * 5)):
             return None
         renewed = data["common_extension"]
+    if dynamic & data.keys():
+        if (not dynamic <= data.keys() or source != "global" or not _valid_wall_time(data["dynamic_report"])
+                or type(data["dynamic_bucket"]) is not int or not 2 <= data["dynamic_bucket"] <= minutes / 5
+                or type(data["dynamic_extension"]) not in (int, float) or type(extension) not in (int, float)
+                or not 0 < data["dynamic_extension"] <= (data["dynamic_bucket"] - 1) * 5
+                or data["dynamic_extension"] + renewed > extension + 1e-6):
+            return None
+        renewed += data["dynamic_extension"]
     if original is not None or extension is not None or check is not None:
         count = (limits or {}).get("accepted_cycles") or 0
         # Accept prior plans and the maximum deficit allowance; related: predictive_off_control.py.
@@ -277,11 +292,16 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     }
     if limits is not None:
         restored["runtime_shutdown_limits"] = dict(limits)
+    # Do not reopen a capped workday extension after a schedule transition. Related: predictive_off_control.py.
+    if "workday_deadline" in data:
+        if not _valid_wall_time(data["workday_deadline"]) or original is None:
+            return None
+        restored["workday_deadline"] = data["workday_deadline"]
     if original is not None:
         restored.update(original_planned_minutes=float(original), extension_minutes=float(extension),
                         extension_check=check)
         if renewed:
-            restored.update({k: data[k] for k in common})
+            restored.update({k: data[k] for k in (common | dynamic) & data.keys()})
     return restored
 
 

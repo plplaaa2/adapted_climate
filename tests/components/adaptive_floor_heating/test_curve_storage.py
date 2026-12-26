@@ -636,7 +636,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             first, cycle_id="held-second", started_at=5000, off_at=7394, peak_at=8000,
             ended_at=9000, peak_temperature=23.3, target_peak_temperature=23.0,
         )
-        with patch("custom_components.adaptive_floor_heating.curve_storage.control_hold",
+        with patch("custom_components.adaptive_floor_heating.peak_prediction.control_hold",
                    return_value="INCONSISTENT_RESIDUAL"):
             await self.store.save(first)
             await self.store.save(replace(first, cycle_id="held-first-duplicate"))

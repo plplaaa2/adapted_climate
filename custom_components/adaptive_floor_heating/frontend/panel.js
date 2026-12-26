@@ -26,6 +26,10 @@ function afhOffControlText(control, english) {
     (english ? "Residual prediction withheld" : "잔열 예측 보류")));
   // Use the exact budget considered by control; related: predictive_off_control.py.
   const parts = [actions[control.action], comparable, reason].filter(Boolean);
+  // Show both goals for workday extension reviews. Related: predictive_off_control.py, storage.py.
+  if (Number.isFinite(control.workday_target) && Number.isFinite(control.normal_target))
+    parts.push(english ? `Workday peak ${control.workday_target.toFixed(1)}°C · regular ${control.normal_target.toFixed(1)}°C`
+      : `출근 전 목표 ${control.workday_target.toFixed(1)}°C · 일반 목표 ${control.normal_target.toFixed(1)}°C`);
   const countAccepted = control.reserved_runtime_shutdown_limits?.accepted_cycles;
   if (Number.isFinite(control.extension_minutes) && Number.isFinite(control.extension_limit) && Number.isFinite(control.extension_remaining)) {
     const countText = Number.isInteger(countAccepted) ? countAccepted : "—";
@@ -36,6 +40,10 @@ function afhOffControlText(control, english) {
     if (Number.isFinite(control.common_gap)) parts.push(english
       ? `Common curve lag ${control.common_gap.toFixed(2)}°C · extended ${control.common_extension.toFixed(2)} min`
       : `공통곡선 대비 ${control.common_gap.toFixed(2)}°C 부족 · 누적 ${control.common_extension.toFixed(2)}분 연장`);
+    // Separate incremental runtime estimates from ordinary grants. Related: predictive_off_control.py.
+    if (Number.isFinite(control.dynamic_extension)) parts.push(english
+      ? `Dynamic extension ${control.dynamic_extension.toFixed(2)} min`
+      : `동적 역산 누적 연장 ${control.dynamic_extension.toFixed(2)}분`);
     if (Number.isFinite(control.peak_deficit)) parts.push((english ? "Peak deficit " : "예상 미달 ") + control.peak_deficit.toFixed(2) + "°C");
     if (control.extension_minutes > 0) parts.push((english ? "Final plan " : "연장 후 예약 ") + control.planned_minutes.toFixed(2) + (english ? " min" : "분"));
   }
@@ -1508,12 +1516,20 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       if (breakdown.kind === "additive_v1") labels[1] = english ? "Base residual" : "기본 잔열";
       for(const [label,value,absolute] of [[labels[0],breakdown.temperature,true],[labels[1],breakdown.base_residual,false],[labels[2],breakdown.outdoor_correction,false],[labels[3],breakdown.reaction_correction,false],[labels[4],breakdown.error_correction,false],[labels[5],breakdown.limit_correction,false],[labels[6],breakdown.predicted_peak,true]]){
         if (label === labels[4] && !numeric(value)) continue;
+        // Display the signed live adjustment before the final peak. Related: predictive_off_control.py, peak_prediction.py.
+        if (label === labels[6] && numeric(breakdown.common_curve_correction)) {
+          const term=document.createElement("dt"), amount=document.createElement("dd");
+          const minutes=breakdown.common_curve_minutes, delta=breakdown.common_curve_correction;
+          term.textContent=english ? `Common curve correction (${minutes} min)` : `공통 곡선 보정 (${minutes}분)`;
+          amount.textContent=`${delta>0?"+":""}${(fahrenheit ? delta*9/5 : delta).toFixed(3)} ${unit}`;
+          list.append(term,amount);
+        }
         const term=document.createElement("dt"),amount=document.createElement("dd");term.textContent=label;amount.textContent=absolute?temperature(value):error(value);list.append(term,amount);
       }
       const note=document.createElement("p");note.textContent=`정상 완료 ${breakdown.sample_count ?? "—"}회 · 유사 가동시간 ${breakdown.nearby_samples ?? "—"}회 · 외기 근거 ${breakdown.outdoor_samples ?? "—"}회. `+({missing:"외기 입력 없음: 외기 보정 0.",untrained:"외기 학습 부족: 외기 보정 0.",extrapolated:"외기가 학습 범위 밖입니다. 외기 보정은 제한 적용되며 해당 기온의 정확도는 미검증입니다.",learned:"외기는 관측된 학습 범위 안입니다. 보정 효과는 완료 Peak로 검증합니다."}[breakdown.outdoor_status]||"");
       note.textContent += breakdown.calibration_samples < 4 ? " 난방 반응 근거 부족: 반응 보정 0." : "";
-      note.textContent += " 전체 보정 ±0.5°C, 최종 잔열 0~5°C.";
-      if (english) note.textContent = `Completed ${breakdown.sample_count ?? "—"} · Similar duration ${breakdown.nearby_samples ?? "—"} · Outdoor samples ${breakdown.outdoor_samples ?? "—"}. ` + ({missing:"Outdoor input missing: correction is zero.",untrained:"Insufficient outdoor evidence: correction is zero.",learned:"Outdoor correction supported by observations."}[breakdown.outdoor_status] || "") + (breakdown.calibration_samples < 4 ? " Insufficient heating response evidence: correction is zero." : "") + " Total correction ±0.5°C; final residual 0–5°C.";
+      note.textContent += " 공통 곡선 적용 전 보정 ±0.5°C, 잔열 0~5°C.";
+      if (english) note.textContent = `Completed ${breakdown.sample_count ?? "—"} · Similar duration ${breakdown.nearby_samples ?? "—"} · Outdoor samples ${breakdown.outdoor_samples ?? "—"}. ` + ({missing:"Outdoor input missing: correction is zero.",untrained:"Insufficient outdoor evidence: correction is zero.",learned:"Outdoor correction supported by observations."}[breakdown.outdoor_status] || "") + (breakdown.calibration_samples < 4 ? " Insufficient heating response evidence: correction is zero." : "") + " Before common curve adjustment, correction is limited to ±0.5°C and residual rise to 0–5°C.";
       // Show the selected weather band separately from all observations; related: peak_prediction.py.
       if (numeric(breakdown.outdoor_selected_samples)) {
         const radius = numeric(breakdown.outdoor_radius) ? ` ±${breakdown.outdoor_radius}°C` : "";
@@ -3097,6 +3113,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     }
     // Control holds are independent of cycle acceptance. Related: curve_learning.py.
     const holdReason = {UNSUPPORTED_LATE_PEAK:"유사 회차에서 반복되지 않은 늦은 최고점",
+      UNSUPPORTED_EARLY_PEAK:"비슷한 난방 시간에 비해 최고점이 이르고 잔열 상승량이 작음",
+      SUNRISE_PEAK_EXCESS:"일출 이후 예측 최고 온도 초과로 학습 제외",
       INCONSISTENT_RESIDUAL:"유사 회차와 잔열 상승량 또는 최고점 지연이 크게 다름"}[cycle.control_learning_hold];
     if (holdReason) root.append(node("p",`정지 제어 학습 보류 · ${holdReason}`,"cycle-note"));
     if(cycle.accepted===false){

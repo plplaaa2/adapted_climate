@@ -25,7 +25,7 @@ from .start_feedback import feedback_result
 from .start_learning import cooling_bins, delay_errors, finite, load_starts, start_result, start_summary
 from .start_minimum import minimum_errors
 from . import operation_history_storage
-from .peak_prediction import control_hold, heating_outdoor_bucket, long_term_control_supported
+from .peak_prediction import control_holds, heating_outdoor_bucket, long_term_control_supported, solar_excess
 from .peak_prediction import sample as peak_sample
 from .off_response import MAX_OFF_PROFILES, valid_profile
 from .history import PEAK_CONFIRM_DROP, PEAK_CONFIRM_EXTRA_DROP, PEAK_CONFIRM_REPORTS
@@ -353,21 +353,31 @@ class CurveStore:
         rows = conn.execute("""SELECT rowid,start_temperature,off_temperature,peak_temperature,
             COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440),
             outdoor_temperature,CAST(strftime('%s',ended_at) AS REAL),outcome_weight,
-            (julianday(peak_at)-julianday(off_at))*1440, off_at, accepted, outdoor_mean, outdoor_end
+            (julianday(peak_at)-julianday(off_at))*1440, off_at, accepted, outdoor_mean, outdoor_end,
+            unixepoch(started_at), unixepoch(off_at), unixepoch(peak_at),
+            CASE WHEN json_valid(analysis_json) THEN json_extract(analysis_json,'$.sunrise_peak_excess') END
             FROM cycles WHERE preset!='away' AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
             AND quality_reason IN (?,?,?) AND peak_at>=off_at ORDER BY ended_at,rowid""",
             RUNTIME_SAMPLE_QUALITY)
         candidates = {}
-        for rowid, *features, delay, off_at, accepted, mean, end in rows:
+        # Reuse measured sunrises without editing archived observations. Related: peak_prediction.py.
+        sunrises = set()
+        for rowid, *features, delay, off_at, accepted, mean, end, start, off, peak_at, raw in rows:
+            evidence = json.loads(raw) if isinstance(raw, str) and raw.startswith("{") else {}
+            sunrise = evidence.get("sunrise_at")
+            if type(sunrise) in (int, float) and isfinite(sunrise):
+                sunrises.add(sunrise)
             item = peak_sample(*features)
-            if item is not None and delay is not None:
+            if item is not None and delay is not None and off is not None:
                 candidates[rowid] = {**item, "delay": delay, "off_at": off_at,
+                                     "off_timestamp": off,
+                                     "solar_excess": solar_excess(evidence, sunrises, start, peak_at, item["peak"]),
                                      "accepted": bool(accepted), "outdoor_mean": mean, "outdoor_end": end}
         return candidates
 
     def _rebuild_control_learning(self, conn, *, preserve_global=False):
         candidates = self._control_candidates(conn)
-        holds = {rowid: control_hold(item, candidates.values()) for rowid, item in candidates.items()}
+        holds = control_holds(candidates)
         conn.executemany("UPDATE cycles SET control_learning_hold=? WHERE rowid=?",
                          [(hold, rowid) for rowid, hold in holds.items()])
         runtime, peaks, shortfalls, held_shortfalls, stop_targets = self._control_samples(conn)
@@ -499,16 +509,18 @@ class CurveStore:
             # Related: peak_prediction.py, curve_learning.py.
             peak_rows = conn.execute("""SELECT start_temperature, off_temperature, peak_temperature,
 COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440), outdoor_end,
-                CAST(strftime('%s', ended_at) AS REAL), outcome_weight, outdoor_mean FROM cycles
+                CAST(strftime('%s', ended_at) AS REAL), outcome_weight, outdoor_mean,
+                (julianday(peak_at)-julianday(off_at))*1440 FROM cycles
                 WHERE accepted=1 AND preset!='away' AND peak_at IS NOT NULL AND control_learning_hold IS NULL
                 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
                 ORDER BY ended_at,rowid""")
             peak_samples = deque(maxlen=200)
             for row in peak_rows:
-                item = peak_sample(*row[:-1])
+                # Keep measured delay with each live duration sample. Related: history.py, runtime.py.
+                item = peak_sample(*row[:-2])
                 if item is None:
                     continue
-                peak_samples.append({**item, "outdoor_mean": row[-1]})
+                peak_samples.append({**item, "outdoor_mean": row[-2], "delay": row[-1]})
             shortfalls = conn.execute("""SELECT heating_duration_minutes, start_temperature,
                 target_peak_temperature, outdoor_mean, CAST(strftime('%s', ended_at) AS REAL)
                 FROM cycles WHERE off_reason='PREDICTIVE_STOP'

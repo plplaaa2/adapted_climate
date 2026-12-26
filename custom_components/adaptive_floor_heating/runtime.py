@@ -28,7 +28,7 @@ from .curve_learning import (
     CurveCycle, CurveStandards, CurveTracker, SolarGainObservation,
 )
 from .curve_storage import CYCLE_RETENTION_DAYS, FORECAST_HISTORY_BACKFILL, HEATER_HISTORY_BACKFILL, CurveStore
-from .history import ThermalObservation
+from .history import ThermalObservation, peak_profile
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
 from .start_feedback import shadow_feedback
@@ -1349,9 +1349,14 @@ class HeatingRuntime(PredictiveOffControl):
                                      wall_now: float, outdoor: float | None) -> None:
         curve_cycle = self.curve_tracker.cycle
         before = self.curve_tracker._below_target_cooling
-        # Capture outdoor temperature at the same actual report; related: curve_learning.py.
+        # Share the same pre-OFF evidence across both clocks. Related: history.py, curve_tracker.py.
+        profile = None
+        if curve_cycle is not None and curve_cycle.off_at is not None and curve_cycle.peak_at is None:
+            samples = getattr(getattr(self.curve_store, "model", None), "peak_samples", ())
+            profile = peak_profile(samples, (curve_cycle.off_at - curve_cycle.started_at) / 60,
+                                   curve_cycle.off_at)
         self.curve_tracker.report_temperature(
-            temperature, wall_now, outdoor_temperature=outdoor
+            temperature, wall_now, outdoor_temperature=outdoor, peak_profile=profile
         )
         # Keep the sunrise excess exclusion in both observers; related: curve_learning.py, history.py.
         if curve_cycle is not None and (curve_cycle.sunrise_peak_excess or {}).get("first_at") == wall_now:
@@ -1391,7 +1396,10 @@ class HeatingRuntime(PredictiveOffControl):
             self._off_diagnostic_at = None
         completed_cycles = self.observation.completed_cycles
         observed_off_at = self.observation.off_at
-        self.observation.report_temperature(temperature, now)
+        if profile is None:
+            self.observation.report_temperature(temperature, now)
+        else:
+            self.observation.report_temperature(temperature, now, peak_profile=profile)
         if (self.observation.completed_cycles > completed_cycles
                 and not self._learning_reset_pending and not self._sunrise_coast
                 and (curve_cycle is None or all(check["passed"] for check in curve_cycle.heating_learning_checks()))):
@@ -1491,7 +1499,10 @@ class HeatingRuntime(PredictiveOffControl):
 
             today = get_astral_event_date(self.hass, "sunrise", datetime.fromtimestamp(off_at, UTC))
             cycle = self.curve_tracker.cycle
-            if today is not None and cycle is not None and cycle.started_at <= today.timestamp():
+            # Include heating started during the first two hours of daylight.
+            # Related: solar_observation.py, curve_tracker.py. Keep the existing excess threshold.
+            if (today is not None and cycle is not None and today.timestamp() <= off_at
+                    and cycle.started_at <= today.timestamp() + 2 * 3600):
                 sunrise = today
         return {"predicted_peak": peak, "sunrise_at": sunrise.timestamp(), "threshold": 0.5,
                 "ends_observation": True, "mean_absolute_error": mae}
