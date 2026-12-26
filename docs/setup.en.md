@@ -52,6 +52,7 @@ Enter **maximum continuous runtime** in minutes and the other operating and prot
 | Climate command confirmation delay | 1 s | For Climate control, wait this long after an ON or OFF request before checking the latest target temperature. The allowed range is 1–300 seconds. |
 | Base minimum OFF time | 60 min | Default for new installations. The setup form allows 30–60 minutes, and existing saved values are preserved. |
 | Minimum off time multiplier | 2.0× | Choose 0–3 in steps of 0.1. Set it to 0 to disable the extra runtime-based wait. |
+| External override auto recovery | 0 min (off) | After an external operation stops control, return to the previous HEAT/AUTO mode once the configured delay passes. The allowed range is 0–720 minutes; 0 shows a Home Assistant notification and keeps manual reset. |
 | Temperature report interval limit | 900 s / 15 min | An observation-related timing setting, also used for outdoor-value validity. An unchanged indoor number does not by itself define a heating shutdown timer. |
 | HOME temperature | 23°C | Target applied by the HOME preset. |
 | AWAY temperature | 18°C | Target applied by the AWAY preset. |

@@ -48,14 +48,15 @@
       },
       "operating_times": {
         "title": "Operating times and protection",
-        "description": "Wait for the longer of the base minimum and the previous continuous runtime multiplied by this factor. The default is 2. Set it to 0 to use only the base minimum.",
+        "description": "Wait for the longer of the base minimum and the previous continuous runtime multiplied by this factor. The default is 2. Set it to 0 to use only the base minimum. After an external override, heating returns to the previous mode after this delay; 0 disables automatic recovery.",
         "data": {
           "minimum_on_time": "Minimum heating time (minutes)",
           "initial_maximum_on_minutes": "Maximum continuous runtime (minutes)",
           "minimum_off_time": "Minimum off time (minutes)",
           "minimum_off_multiplier": "Minimum off time multiplier",
           "sensor_timeout": "Learning observation report gap limit (seconds)",
-          "heater_unavailable_grace": "Heater outage grace period for learning (seconds)"
+          "heater_unavailable_grace": "Heater outage grace period for learning (seconds)",
+          "external_override_auto_recovery_minutes": "Auto-recover after external override (minutes, 0 = off)"
         }
       },
       "preset_temperatures": {
@@ -78,7 +79,7 @@
       },
       "confirm": {
         "title": "Confirm settings",
-        "description": "Review the settings before saving.\n\nHeating start tolerance: {cold_tolerance} °C\nAUTO stop tolerance: {hot_tolerance} °C\nHEAT stop tolerance: {heat_hot_tolerance} °C\nMinimum heating time: {minimum_on_time} min\nMaximum continuous runtime: {initial_maximum_on_minutes} min\nMinimum off time: {minimum_off_time} min\nMinimum off time multiplier: {minimum_off_multiplier}×\nTemperature report timeout: {sensor_timeout} sec\nHeater unavailable grace period for learning: {heater_unavailable_grace} sec\nHome temperature: {home_temperature} °C\nAway temperature: {away_temperature} °C\nOutdoor sensor: {outdoor_temperature_sensor}\nSunrise learning weather: {sunrise_weather_entity}\nToday’s workday sensor (enables predictive ON and OFF saving): {workday_sensor}\nTomorrow’s workday sensor (before midnight): {tomorrow_workday_sensor}"
+        "description": "Review the settings before saving.\n\nHeating start tolerance: {cold_tolerance} °C\nAUTO stop tolerance: {hot_tolerance} °C\nHEAT stop tolerance: {heat_hot_tolerance} °C\nMinimum heating time: {minimum_on_time} min\nMaximum continuous runtime: {initial_maximum_on_minutes} min\nMinimum off time: {minimum_off_time} min\nMinimum off time multiplier: {minimum_off_multiplier}×\nTemperature report timeout: {sensor_timeout} sec\nHeater unavailable grace period for learning: {heater_unavailable_grace} sec\nExternal override auto recovery: {external_override_auto_recovery_minutes} min\nHome temperature: {home_temperature} °C\nAway temperature: {away_temperature} °C\nOutdoor sensor: {outdoor_temperature_sensor}\nSunrise learning weather: {sunrise_weather_entity}\nToday’s workday sensor (enables predictive ON and OFF saving): {workday_sensor}\nTomorrow’s workday sensor (before midnight): {tomorrow_workday_sensor}"
       }
     },
     "error": {
@@ -116,14 +117,15 @@
       },
       "operating_times": {
         "title": "Operating times and protection",
-        "description": "Wait for the longer of the base minimum and the previous continuous runtime multiplied by this factor. The default is 2. Set it to 0 to use only the base minimum.",
+        "description": "Wait for the longer of the base minimum and the previous continuous runtime multiplied by this factor. The default is 2. Set it to 0 to use only the base minimum. After an external override, heating returns to the previous mode after this delay; 0 disables automatic recovery.",
         "data": {
           "minimum_on_time": "Minimum heating time (minutes)",
           "initial_maximum_on_minutes": "Maximum continuous runtime (minutes)",
           "minimum_off_time": "Minimum off time (minutes)",
           "minimum_off_multiplier": "Minimum off time multiplier",
           "sensor_timeout": "Learning observation report gap limit (seconds)",
-          "heater_unavailable_grace": "Heater outage grace period for learning (seconds)"
+          "heater_unavailable_grace": "Heater outage grace period for learning (seconds)",
+          "external_override_auto_recovery_minutes": "Auto-recover after external override (minutes, 0 = off)"
         }
       },
       "preset_temperatures": {
@@ -147,7 +149,7 @@
       },
       "confirm": {
         "title": "Confirm settings",
-        "description": "Review the settings before saving.\n\nIndoor sensor: {temperature_sensor}\nHeating start tolerance: {cold_tolerance} °C\nAUTO stop tolerance: {hot_tolerance} °C\nHEAT stop tolerance: {heat_hot_tolerance} °C\nMinimum heating time: {minimum_on_time} min\nMaximum continuous runtime: {initial_maximum_on_minutes} min\nMinimum off time: {minimum_off_time} min\nMinimum off time multiplier: {minimum_off_multiplier}×\nTemperature report timeout: {sensor_timeout} sec\nHeater unavailable grace period for learning: {heater_unavailable_grace} sec\nHome temperature: {home_temperature} °C\nAway temperature: {away_temperature} °C\nOutdoor sensor: {outdoor_temperature_sensor}\nSunrise learning weather: {sunrise_weather_entity}\nToday’s workday sensor (enables predictive ON and OFF saving): {workday_sensor}\nTomorrow’s workday sensor (before midnight): {tomorrow_workday_sensor}"
+        "description": "Review the settings before saving.\n\nIndoor sensor: {temperature_sensor}\nHeating start tolerance: {cold_tolerance} °C\nAUTO stop tolerance: {hot_tolerance} °C\nHEAT stop tolerance: {heat_hot_tolerance} °C\nMinimum heating time: {minimum_on_time} min\nMaximum continuous runtime: {initial_maximum_on_minutes} min\nMinimum off time: {minimum_off_time} min\nMinimum off time multiplier: {minimum_off_multiplier}×\nTemperature report timeout: {sensor_timeout} sec\nHeater unavailable grace period for learning: {heater_unavailable_grace} sec\nExternal override auto recovery: {external_override_auto_recovery_minutes} min\nHome temperature: {home_temperature} °C\nAway temperature: {away_temperature} °C\nOutdoor sensor: {outdoor_temperature_sensor}\nSunrise learning weather: {sunrise_weather_entity}\nToday’s workday sensor (enables predictive ON and OFF saving): {workday_sensor}\nTomorrow’s workday sensor (before midnight): {tomorrow_workday_sensor}"
       }
     },
     "error": {"invalid_setting": "Enter a value within the allowed range. Durations must be whole numbers.", "invalid_climate": "Select an external thermostat that supports heat mode and setting and reporting a single target temperature.", "invalid_climate_target": "Enter a target within the thermostat’s supported temperature range.", "invalid_climate_order": "The upper target must be higher than the lower target.", "invalid_entity": "The selected entity does not exist.", "entity_unavailable": "The selected entity is unavailable.", "invalid_temperature": "Select a temperature sensor reporting a finite numeric value.", "invalid_unit": "Select a Celsius (°C) or Fahrenheit (°F) sensor."}

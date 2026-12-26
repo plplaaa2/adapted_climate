@@ -308,6 +308,15 @@ def _decode_predictive_stop(data: Any) -> dict | None:
     }
 
 
+def _decode_external_override_recovery(data: Any) -> dict | None:
+    """Validate optional manual-override auto-recovery schedule; related: runtime.py."""
+    if not isinstance(data, dict) or set(data) != {"mode", "deadline"}:
+        return None
+    if data["mode"] not in ("heat", "auto") or not _valid_wall_time(data["deadline"]):
+        return None
+    return {"mode": data["mode"], "deadline": float(data["deadline"])}
+
+
 def _decode_operating_state(data: Any) -> dict | None:
     """Restore optional wall-clock operating timers; corrupt fields drop cleanly."""
     if not isinstance(data, dict):
@@ -448,6 +457,10 @@ def decode_state(
         # Older snapshots have no recorded AUTO origin; related: runtime.py, controller.py.
         "auto_external_override": (mode == "off" and "external_override" in faults
                                    and data.get("auto_external_override") is True),
+        "external_override_recovery": (
+            _decode_external_override_recovery(data.get("external_override_recovery"))
+            if mode == "off" and "external_override" in faults else None
+        ),
         "faults": faults[:],
     }
 
