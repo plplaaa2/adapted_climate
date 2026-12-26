@@ -57,6 +57,10 @@ class SwitchActuator:
         self._event.set()
         return unexpected
 
+    # Re-arm bounded OFF retries once a transient actuation fault clears; related: runtime.py.
+    def clear_off_exhausted(self) -> None:
+        self.off_exhausted = False
+
     # Wake Climate confirmation without changing the confirmed actuator state; related: runtime.py.
     def observe_raw(self, state: tuple[bool | None, bool | None]) -> None:
         if state != self._raw_state:

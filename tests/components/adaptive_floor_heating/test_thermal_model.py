@@ -54,6 +54,45 @@ class ThermalLearningModelTests(unittest.TestCase):
         self.assertAlmostEqual(migrated.predict_off_response(30, 0.8).rise, 0.6)
         self.assertEqual(migrated.snapshot()["schema_version"], 5)
 
+    # Regression: rounded curve timestamps must not exceed the unrounded duration.
+    # Related: thermal_model.py.
+    def _rounded_curve_model(self, duration=119.48417391618335):
+        model = ThermalLearningModel()
+        sample = cycle(rise=0.5, peak=30)
+        sample.response_curve = ((0, 0), (40, 0.2), (80, 0.4), (duration, 0.6))
+        sample.coast_curve = ((0, 0), (20, 1))
+        sample.heating_duration_minutes = duration
+        sample.slope_at_off = 0.5
+        self.assertTrue(model.add_cycle(sample))
+        return model
+
+    def test_rounded_curve_timestamp_is_clamped_and_restores(self):
+        duration = 119.48417391618335
+        model = self._rounded_curve_model(duration)
+        curve = model.response_curves[0]
+        self.assertLessEqual(curve["points"][-1][0], duration)
+        restored = ThermalLearningModel.from_snapshot(model.snapshot())
+        self.assertEqual(restored.snapshot(), model.snapshot())
+        self.assertEqual(len(restored.response_curves), 1)
+
+    def test_persisted_rounded_curve_overshoot_is_clamped_on_restore(self):
+        duration = 119.48417391618335
+        persisted = self._rounded_curve_model(duration).snapshot()
+        persisted["response_curves"][0]["points"][-1][0] = round(duration, 4)
+        self.assertGreater(persisted["response_curves"][0]["points"][-1][0], duration)
+        restored = ThermalLearningModel.from_snapshot(persisted)
+        self.assertEqual(restored.response_curves[0]["points"][-1][0], duration)
+        self.assertEqual(restored.snapshot()["response_curves"][0]["duration"], duration)
+
+    def test_curve_point_beyond_rounding_tolerance_is_rejected(self):
+        persisted = self._rounded_curve_model().snapshot()
+        persisted["response_curves"][0]["points"][-1][0] = 119.485
+        with self.assertRaises(ValueError):
+            ThermalLearningModel.from_snapshot(persisted)
+        persisted["response_curves"][0]["points"][-1][0] = 125.0
+        with self.assertRaises(ValueError):
+            ThermalLearningModel.from_snapshot(persisted)
+
     def test_ewma_and_confidence_rise_with_repeated_cycles(self):
         model = ThermalLearningModel()
         for _ in range(4):
