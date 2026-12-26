@@ -37,12 +37,14 @@ const fs = require("node:fs");
       window.registry = [
         {platform:"adaptive_floor_heating", entity_id:"climate.custom_living", unique_id:"living_climate",config_entry_id:"living"},
         {platform:"adaptive_floor_heating", entity_id:"climate.custom_bedroom", unique_id:"bedroom_climate",config_entry_id:"bedroom"},
-        {platform:"adaptive_floor_heating",entity_id:"switch.bedroom_policy",unique_id:"bedroom_prediction_on",config_entry_id:"bedroom"},
+        {platform:"adaptive_floor_heating",entity_id:"switch.bedroom_policy",unique_id:"bedroom_prediction_on",config_entry_id:"bedroom",hidden_by:"user"},
         {platform:"adaptive_floor_heating",entity_id:"select.bedroom_prediction_mode",unique_id:"bedroom_prediction_mode",config_entry_id:"bedroom"},
         {platform:"adaptive_floor_heating",entity_id:"select.renamed_off_model",unique_id:"bedroom_off_model",config_entry_id:"bedroom"},
         {platform:"other", entity_id:"climate.other", unique_id:"other"},
         {platform:"adaptive_floor_heating", entity_id:"climate.hidden", unique_id:"hidden",hidden_by:"user"},
-        {platform:"adaptive_floor_heating",entity_id:"switch.bedroom_saving",unique_id:"bedroom_sunrise_saving",config_entry_id:"bedroom"},
+        {platform:"adaptive_floor_heating",entity_id:"switch.bedroom_saving",unique_id:"bedroom_sunrise_saving",config_entry_id:"bedroom",hidden_by:"user"},
+        {platform:"adaptive_floor_heating",entity_id:"number.hidden_setting",unique_id:"bedroom_peak_observation_hours",config_entry_id:"bedroom",hidden_by:"user"},
+        {platform:"adaptive_floor_heating",entity_id:"switch.disabled_setting",unique_id:"bedroom_disabled_setting",config_entry_id:"bedroom",disabled_by:"user",hidden_by:"user"},
         {platform:"adaptive_floor_heating",entity_id:"time.departure",unique_id:"bedroom_departure_time",config_entry_id:"bedroom"},
         {platform:"adaptive_floor_heating",entity_id:"switch.bedroom_morning",unique_id:"bedroom_automatic_saving",config_entry_id:"bedroom"},
       ];
@@ -69,6 +71,11 @@ const fs = require("node:fs");
     });
     const panel = page.locator("adaptive-floor-heating-panel");
     await page.waitForFunction(() => window.panel.registryStatus === "ready");
+    // Hidden settings remain addressable; disabled settings do not. Related: frontend/panel.js.
+    assert.deepEqual(await page.evaluate(() => ({
+      hiddenNumber:window.panel.settingRegistry.some(entry => entry.entity_id === "number.hidden_setting"),
+      disabled:window.panel.settingRegistry.some(entry => entry.entity_id === "switch.disabled_setting"),
+    })), {hiddenNumber:true,disabled:false});
     // Check simultaneous errors, Fahrenheit deltas, and gaps for legacy cycles. Related: frontend/panel.js.
     const errorsByCycle = await page.evaluate(() => {
       const panel = window.panel;
@@ -360,6 +367,8 @@ const fs = require("node:fs");
     const timer = settings.locator('[name="minimum_on_time"]');
     assert.equal(await settings.locator('[name^="hold_"]').count(),0);
     assert.equal(await settings.locator('[name="peak_observation_hours"]').inputValue(),"6");
+    // Save the peak limit with its number entity hidden. Related: panel.js, curve_api.py.
+    await settings.locator('[name="peak_observation_hours"]').fill("7");
     for(const key of ["sunrise_delay_minutes","sunset_advance_minutes"])
       assert.equal(await settings.locator('[name="'+key+'"]').inputValue(),"60");
     await settings.locator("label").filter({has:page.locator('[name="minimum_on_time"]')}).getByText("+",{exact:true}).click();
@@ -377,6 +386,7 @@ const fs = require("node:fs");
       assert.match(await settings.textContent(),retry ? /저장했습니다/ : /입력값/);
     }
     assert.equal(await page.evaluate(()=>window.optionSave.entry_id),"bedroom");
+    assert.equal(await page.evaluate(()=>window.optionSave.changes.peak_observation_hours),7);
     for(const width of [320,360,768,1280]){
       await page.setViewportSize({width,height:1100});
       assert.equal(await settings.locator("article").count(),7);
@@ -404,9 +414,12 @@ const fs = require("node:fs");
     for (const width of [1024,700,360,320]) {
       await page.setViewportSize({width,height:1100});
       assert.equal(await panel.evaluate(element => [...element.shadowRoot.querySelectorAll("header,main,.box")].filter(item => item.getClientRects().length).every(item => item.getBoundingClientRect().right <= innerWidth+1)), true);
-    const [left,right,next] = await Promise.all([policy,saving,morning].map(item=>item.boundingBox()));
-    assert.ok(Math.abs(left.y-right.y)<1 && left.x+left.width<right.x && next.y>left.y);
-    assert.ok(await controls.locator(".prediction-setting-row").evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+      // Verify the prediction controls and saving switches form two separate rows. Related: frontend/panel.js.
+      const [on,mode,am,sunrise] = await Promise.all([policy,modeSelect,morning,saving].map(item=>item.locator("xpath=..").boundingBox()));
+      assert.ok(Math.abs(on.y-mode.y)<1 && on.x+on.width<=mode.x);
+      assert.ok(Math.abs(am.y-sunrise.y)<1 && am.x+am.width<=sunrise.x && am.y>on.y);
+      for (const row of await controls.locator(".prediction-setting-row").all())
+        assert.ok(await row.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
     }
     await page.evaluate(async () => {window.registry=[];await window.registryUpdated();});
     assert.equal(await value("current"), "—");
