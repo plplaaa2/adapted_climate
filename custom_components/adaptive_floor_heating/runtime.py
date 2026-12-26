@@ -808,9 +808,11 @@ class HeatingRuntime(PredictiveOffControl):
                 self._heater_unavailable_started = None
                 self.controller.faults.discard("heater_unavailable")
                 # Recover a transient command fault only after the source switch reports
-                # a known state again; related: actuator.py, controller.py.
+                # a known state again; re-arm the exhausted OFF retries with it.
+                # Related: actuator.py, controller.py.
                 if previous_member is None:
                     self.controller.faults.discard("actuation_fault")
+                    self.actuator.clear_off_exhausted()
             external = self.actuator.observe(aggregate)
             if (climate_confirmed and aggregate is not previous
                     and data.get("confirmed_since") is not None):
@@ -2945,7 +2947,11 @@ class HeatingRuntime(PredictiveOffControl):
         confirmed_heater = self.actuator.observed
         if self.climate_targets is not None and self.actuator.busy and self.controller.faults:
             confirmed_heater = None
+        had_actuation_fault = "actuation_fault" in self.controller.faults
         self.controller.set_mode(mode, self.hass.loop.time(), confirmed_heater, self.actuator.changed_at)
+        if had_actuation_fault and "actuation_fault" not in self.controller.faults:
+            # Resuming a mode clears the fault; keep OFF retries armed; related: actuator.py.
+            self.actuator.clear_off_exhausted()
         if mode != previous_mode:
             # Preserve confirmed OFF forecasts until peak comparison. Related: test_runtime.py, issue #87.
             if self.actuator.observed is not False:
