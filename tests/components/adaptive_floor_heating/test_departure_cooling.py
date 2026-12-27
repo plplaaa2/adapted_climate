@@ -19,6 +19,43 @@ def hold(reason="LOWER_REACHED"):
 
 
 class DepartureCoolingTests(unittest.TestCase):
+    # Resume the exact diagnostic forecast, keep real reports, and isolate corrupt state. Related: storage.py, runtime.py.
+    def test_observation_state_roundtrip_reasons_and_bounds(self):
+        from copy import deepcopy
+        from custom_components.adaptive_floor_heating.storage import decode_state
+        observer = DepartureObserver()
+        bins = cooling_bins([hold() for _ in range(3)])
+        below = SimpleNamespace(cycle_id="first", started_at=0)
+        observer.report(0, 23, below, bins, time(0, 10), UTC, 23)
+        saved = observer.snapshot()
+        self.assertEqual(saved["events"][0]["reason"], "ISSUED")
+        restored = DepartureObserver(observer.history, state=saved)
+        restored.report(300, 22.6, below, {}, time(0, 10), UTC, 23)
+        self.assertEqual(restored.pending["issued"], 0)
+        restored.report(600, 22.9, below, {}, time(0, 10), UTC, 23)
+        self.assertEqual([row["reason"] for row in restored.events], ["ISSUED", "REPORT", "COMPARED"])
+        self.assertAlmostEqual(restored.summary(include_history=True)["history"][0]["actual"], 22.9)
+        self.assertAlmostEqual(restored.summary()["mae"], .1)
+        interrupted = DepartureObserver(state=saved)
+        interrupted.report(400, 22.8, below, {}, time(0, 10), UTC, 23)
+        self.assertEqual(interrupted.events[-1]["reason"], "REPORT_GAP")
+        self.assertIsNone(interrupted.pending)
+        state = dict(schema_version=1, target=23, mode="auto", faults=[], departure_state=saved,
+                     departure_history=restored.history, operating_state=dict(maximum_on_deadline=4000))
+        self.assertEqual(decode_state(state)["departure_state"], saved)
+        corrupt = deepcopy(saved)
+        corrupt["pending"]["last"] = float("nan")
+        decoded = decode_state(dict(state, departure_state=corrupt))
+        self.assertIsNone(decoded["departure_state"])
+        self.assertEqual(decoded["departure_history"], restored.history)
+        self.assertEqual(decoded["operating_state"]["maximum_on_deadline"], 4000)
+        self.assertEqual(decoded["mode"], "auto")
+        for index in range(40):
+            restored._record(1000+index, "REPORT")
+        self.assertEqual(len(restored.events), 30)
+        self.assertEqual(restored.dropped, 13)
+        self.assertEqual(DepartureObserver(state=restored.snapshot()).snapshot(), restored.snapshot())
+
     # Guard against future-data leakage and censored readings. Related: tests/morning_replay.py.
     def test_walk_forward_comparison(self):
         from tests.morning_replay import replay

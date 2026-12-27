@@ -10,6 +10,7 @@ from .controller import Decision
 from .departure_cooling import last_run
 from .curve_learning import MIN_RUNTIME_SAMPLES, CurveCycle, CurveStandards
 from .peak_prediction import forecast_with_sunrise, heating_outdoor_bucket
+from .extension_history import copy_evidence
 
 _LOGGER = logging.getLogger(f"{__package__}.runtime")
 
@@ -23,29 +24,43 @@ class PredictiveOffControl:
         return round(deadline - now, 2)
 
     # Reconcile each fresh measured ON rise with the common curve; related: peak_prediction.py, storage.py.
-    def _common_curve_evidence(self, cycle):
+    def _common_curve_evidence(self, cycle, *, evidence=None):
+        # Explain exclusion gates while keeping the measured-curve contract. Related: extension_history.py, runtime.py.
+        def reject(reason):
+            if evidence is not None:
+                evidence["reason"] = reason
+            return None
         if (cycle.baseline is None or cycle.invalid_reason or cycle.off_at is not None
                 or self.temperature_last_reported is None):
-            return None
+            return reject("BASELINE_UNAVAILABLE" if cycle.baseline is None else
+                          "INVALID_CYCLE" if cycle.invalid_reason else
+                          "OFF_PHASE" if cycle.off_at is not None else "REPORT_UNAVAILABLE")
         report = self.temperature_last_reported.timestamp()
         wall = time.time()
         buckets = cycle.heating_buckets
         n = len(buckets)
-        if (n < 2 or not 0 <= round(wall - report, 3) < 300
-                or report <= cycle.started_at + (n - 1) * 300
-                or not 0 <= wall - (cycle.started_at + n * 300) <= 300
-                or any(i not in buckets for i in range(n))):
-            return None
+        if evidence is not None:
+            evidence.update(report_at=report, intervals=n)
+        if n < 2:
+            return reject("TOO_FEW_INTERVALS")
+        if not 0 <= round(wall - report, 3) < 300:
+            return reject("STALE_REPORT")
+        if report <= cycle.started_at + (n - 1) * 300:
+            return reject("REPORT_BEFORE_INTERVAL")
+        if not 0 <= wall - (cycle.started_at + n * 300) <= 300:
+            return reject("STALE_INTERVAL")
+        if any(i not in buckets for i in range(n)):
+            return reject("MISSING_INTERVAL")
         means = {p["index"]: p for p in getattr(self.curve_store, "common_on_curve", ())
                  if type(p.get("samples")) is int and p["samples"] >= 3
                  and type(p.get("observed_mean")) in (int, float) and isfinite(p["observed_mean"])}
         if n - 1 not in means or n - 2 not in means:
-            return None
+            return reject("TOO_FEW_COMMON_SAMPLES")
         actual = sum(buckets[i] for i in range(n))
         previous = sum(buckets[i] for i in range(n - 1))
         current = actual
         point = means[n - 1]
-        return {
+        result = {
             "report": report,
             "bucket": n,
             "expected_rise": point["observed_mean"],
@@ -57,15 +72,30 @@ class PredictiveOffControl:
             "current": current,
             "previous": previous,
         }
+        if evidence is not None:
+            evidence.update(reason="ELIGIBLE", **result)
+        return result
 
     # Compare two completed ON intervals with measured means, excluding legacy seeds.
     # Related: curve_tracker.py, curve_storage.py, runtime.py.
-    def _common_lag(self, cycle, temperature):
+    def _common_lag(self, cycle, temperature, *, evidence=None):
+        details = evidence
         if temperature >= self.controller.target or self._maximum_on_deadline is None:
+            if evidence is not None:
+                evidence["lag_reason"] = "AT_TARGET" if temperature >= self.controller.target else "MAX_RUNTIME_UNAVAILABLE"
             return None
         evidence = self._common_curve_evidence(cycle)
         if evidence is None:
+            if details is not None:
+                details["lag_reason"] = "COMMON_EVIDENCE_UNAVAILABLE"
             return None
+        if details is not None:
+            details.update(evidence)
+            details["lag_reason"] = ("NONFINITE_GAP" if not all(isfinite(v) for v in
+                (evidence["gap"], evidence["previous"], evidence["previous_gap"])) else
+                "GAP_TOO_SMALL" if min(evidence["previous_gap"], evidence["gap"]) < .2 - 1e-8 else
+                "RISE_RECOVERING" if evidence["current"] > evidence["previous"] else
+                "TEMPERATURE_NOT_ALIGNED" if temperature > cycle.baseline + evidence["current"] + 1e-6 else "ELIGIBLE")
         if (all(isfinite(v) for v in (evidence["gap"], evidence["previous"], evidence["previous_gap"]))
                 and min(evidence["previous_gap"], evidence["gap"]) >= .2 - 1e-8
                 and evidence["current"] <= evidence["previous"]
@@ -266,6 +296,8 @@ class PredictiveOffControl:
                     if rise is not None and delay is not None and cycle.off_temperature is not None:
                         until_peak = cycle.off_at + delay * 60 - time.time()
                         if until_peak > 0 and cycle.off_temperature + rise >= target:
+                            self._note_residual_wait("curve_average", "WAITING", now,
+                                cycle.off_temperature + rise, now + until_peak, cycle.off_temperature)
                             return Decision(False, "PREDICTIVE_WAIT", now + until_peak)
             return self._predictive_start(decision, now)
         if decision.state != "HEATING" or self.actuator.observed is not True:
@@ -289,7 +321,8 @@ class PredictiveOffControl:
         # Related: storage.py, runtime.py, frontend/panel.js.
         evidence = {}
         forecast, comparable = self._hybrid_peak(now, evidence=evidence)
-        common_curve = self._common_curve_evidence(cycle)
+        common_details = {}
+        common_curve = self._common_curve_evidence(cycle, evidence=common_details)
         if forecast is not None and common_curve is not None:
             # Recompute from the raw forecast each pass so a later rise can undo the live correction.
             adjusted_peak = max(temperature, forecast["predicted_peak"] + common_curve["correction"])
@@ -341,6 +374,7 @@ class PredictiveOffControl:
             "previous_plan": plan.get("planned_minutes") if plan else None,
             "deadline_before": plan.get("planned_off_at") if plan else None,
             "candidate_minutes": 0.0, "granted_minutes": 0.0,
+            "forecast": copy_evidence(forecast), "common": common_details,
         }
         if common_curve is not None:
             review.update(report_at=common_curve["report"], bucket=common_curve["bucket"],
@@ -370,7 +404,7 @@ class PredictiveOffControl:
                 review["reason"] = review["dynamic_reason"]
             if (due and morning_target is None and not dynamic and "dynamic_extension" not in plan
                     and (extension_target is None or deficit)):
-                lag = self._common_lag(cycle, temperature)
+                lag = self._common_lag(cycle, temperature, evidence=common_details)
             if lag and (lag[0] <= plan.get("common_report", 0) or lag[1] <= plan.get("common_bucket", 0)):
                 lag = None
             remaining = self._extension_budget(plan, deficit)[1] if deficit else 0
@@ -800,8 +834,10 @@ class PredictiveOffControl:
             decision, now, required, limits["applied_minimum"], False, source="long_term",
         )
 
-    def _clear_runtime_off_schedule(self, *, completed: bool = False) -> None:
+    def _clear_runtime_off_schedule(self, *, completed: bool = False, reason="RESERVATION_CLEARED") -> None:
         """Discard a pending runtime cutoff after an external control change."""
+        # Preserve cancelled reservations independently of their replacement. Related: runtime.py, extension_history.py.
+        self._note_plan_change(self.runtime_off_plan, None, "OFF_CONFIRMED" if completed else reason)
         if self._runtime_off_planned_at is not None and not completed:
             self.heating_prediction_info = {"model": None}
         self._runtime_off_started_at = None
@@ -822,7 +858,7 @@ class PredictiveOffControl:
             self._clear_runtime_off_schedule()
         if runtime_extrapolated or (self._runtime_off_planned_at is not None
                 and self._runtime_off_planned_at < self.actuator.changed_at + minimum_minutes * 60 - 1e-6):
-            self._clear_runtime_off_schedule()
+            self._clear_runtime_off_schedule(reason="RUNTIME_OUTSIDE_SUPPORT" if runtime_extrapolated else "MINIMUM_RUNTIME_CHANGED")
             return decision
 
         if self._runtime_off_planned_at is None:
@@ -839,6 +875,7 @@ class PredictiveOffControl:
             if self._reprice_extension_spent:
                 self.runtime_off_plan.update(sunrise_no_extension=True,
                                              sunrise_prior_extension=self._reprice_extension_spent)
+            self._note_plan_change(None, self.runtime_off_plan, "RESERVATION_CREATED")
         if source is not None:
             self.runtime_off_plan["off_learning_source"] = source
         self.heating_prediction_info = dict(self.runtime_off_plan)
@@ -916,6 +953,7 @@ class PredictiveOffControl:
     def _wait_after_off(self, now: float, model: str) -> Decision | None:
         """Reuse the OFF-baseline prediction without adding already observed rise twice."""
         if self.observation.off_at is None:
+            self._note_residual_wait(model, "OFF_BASELINE_UNAVAILABLE", now)
             return None
         deadline = self._off_peak_deadlines.get(model)
         peak = self._off_predictions.get(model)
@@ -923,8 +961,13 @@ class PredictiveOffControl:
         # Related: history.py sustained Peak confirmation; sensor/actuator safety still takes precedence.
         baseline, temperature = self.observation.off_temperature, self.controller.temperature
         if baseline is not None and temperature is not None and temperature < baseline - 0.5:
+            self._note_residual_wait(model, "MEASURED_COOLING", now, peak, deadline, baseline)
             return None
         target = self.controller.stop_target("auto")
         if deadline is not None and peak is not None and now < deadline and peak >= target:
+            self._note_residual_wait(model, "WAITING", now, peak, deadline, baseline)
             return Decision(False, "PREDICTIVE_WAIT", deadline)
+        self._note_residual_wait(model, "FORECAST_UNAVAILABLE" if peak is None or deadline is None else
+                                 "DEADLINE_EXPIRED" if now >= deadline else "BELOW_TARGET",
+                                 now, peak, deadline, baseline)
         return None

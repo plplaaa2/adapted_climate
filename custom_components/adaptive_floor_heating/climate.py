@@ -38,6 +38,7 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
         "curve_phase", "operation_history_available",
         "heating_curve_preview", "curve_memory", "learning_summary",
         "off_prediction", "last_cooling_prediction",
+        "departure_observation_history",
     })
     _attr_name = None
     _attr_icon = "mdi:heating-coil"
@@ -140,6 +141,8 @@ class AdaptiveFloorHeatingClimate(ClimateEntity):
             "off_prediction": runtime.off_prediction,
             "start_prediction": runtime.start_prediction,
             "departure_observation": runtime.departure.summary(),
+            # Export full observations without multiplying Recorder attribute storage. Related: departure_cooling.py, panel.js.
+            "departure_observation_history": runtime.departure.summary(include_history=True),
             "morning_saving": dict(runtime.morning_plan),
             # Completed predictive ON diagnostics. Related: start_learning.py, curve_storage.py.
             "start_learning": getattr(getattr(runtime, "curve_store", None), "start_summary", None),

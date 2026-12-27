@@ -20,6 +20,31 @@ def example_history():
 
 
 class ExtensionHistoryTests(unittest.TestCase):
+    # Optional nested evidence never changes valid intent or the legacy history format. Related: storage.py.
+    def test_nested_diagnostics_and_pending_plan_validation(self):
+        from custom_components.adaptive_floor_heating.extension_history import restored_plan_changes
+        change = dict(at=100, reason="SUNRISE_REPRICED", cycle_id="cycle-1",
+                      before=dict(planned_minutes=65), after=dict(planned_minutes=30))
+        history = ExtensionHistory(example_history())
+        row = dict(history.snapshot()["reviews"][0], interval=10,
+                   forecast=dict(outdoor_correction=.1, reaction_correction=-.05),
+                   saving=dict(candidates=[dict(minutes=35, required_peak=23.1)]),
+                   common=dict(reason="STALE_REPORT"), plan_changes=[change])
+        self.assertTrue(history.append(row))
+        self.assertTrue(valid_extension_history(history.snapshot()))
+        self.assertFalse(history.append(dict(row)))
+        drift = deepcopy(row)
+        drift["forecast"]["outdoor_correction"] += .0000001
+        self.assertFalse(history.append(drift))
+        self.assertEqual(history.snapshot()["reviews"][-1]["forecast"]["outdoor_correction"], .1)
+        self.assertEqual(restored_plan_changes([change]), [change])
+        self.assertIsNone(restored_plan_changes([dict(change, before=[]) ]))
+        self.assertIsNone(restored_plan_changes([change] * 33))
+        self.assertIsNone(restored_plan_changes([dict(change, at=10**1000)]))
+        row["forecast"]["outdoor_correction"] = float("nan")
+        with self.assertRaises(ValueError):
+            history.append(row)
+
     def test_dedup_restore_bounds_and_cycle_isolation(self):
         saved = example_history()
         history = ExtensionHistory(saved)

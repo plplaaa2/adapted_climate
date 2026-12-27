@@ -308,39 +308,100 @@ def last_run(holds, *, elapsed, planned, remaining, temperature, start, outdoor,
 
 
 # Freeze one forecast per local deadline. Related: runtime.py, storage.py, climate.py.
+# Persist optional observation state without affecting any heating command. Related: runtime.py, storage.py, panel.js.
+def restored_departure_state(state):
+    from .extension_history import copy_evidence
+    state = copy_evidence(state)
+    if (not isinstance(state, dict) or set(state) != {"status", "pending", "events", "sequence", "dropped"}
+            or state["status"] not in ("waiting", "observing", "interrupted", "missed", "insufficient", "compared")
+            or type(state["sequence"]) is not int or state["sequence"] < 0
+            or type(state["dropped"]) is not int or state["dropped"] < 0
+            or not isinstance(state["events"], list) or len(state["events"]) > 30
+            or state["sequence"] != state["dropped"] + len(state["events"])
+            or any(not isinstance(row, dict) or type(row.get("sequence")) is not int
+                   or not 0 < row["sequence"] <= state["sequence"]
+                   or not finite(row.get("at")) or not isinstance(row.get("reason"), str)
+                   for row in state["events"])):
+        return None
+    if any(row["sequence"] != state["dropped"]+index+1 for index, row in enumerate(state["events"])):
+        return None
+    pending = state["pending"]
+    if pending is not None:
+        numbers = {"issued", "last", "deadline", "target", "actual_minimum", "minimum", "predicted", "samples"}
+        if (not isinstance(pending, dict) or set(pending) != numbers | {"cycle"}
+                or not isinstance(pending["cycle"], str) or not pending["cycle"]
+                or not all(finite(pending[k]) for k in numbers)
+                or not 0 <= pending["issued"] <= pending["last"] <= pending["deadline"] + 330
+                or pending["deadline"] < pending["issued"] or pending["samples"] < 1):
+            return None
+    return state
+
+
 class DepartureObserver:
     """Compare real cooling samples without scheduling heater commands."""
 
-    def __init__(self, history=None):
+    def __init__(self, history=None, *, state=None):
         self.pending = None
         self.status = "waiting"
         self.history = []
+        self.events = []
+        self.sequence = self.dropped = 0
         fields = ("deadline", "issued", "minimum", "predicted", "actual_minimum", "actual", "measured_at")
         if isinstance(history, list):
             for row in history[-30:]:
                 if isinstance(row, dict) and all(finite(row.get(k)) for k in fields):
                     self.history.append({k: row[k] for k in fields})
+        restored = restored_departure_state(state)
+        if restored is not None:
+            self.status, self.pending = restored["status"], restored["pending"]
+            self.events, self.sequence, self.dropped = restored["events"], restored["sequence"], restored["dropped"]
 
-    def cancel(self):
+    # Record observation edges and real reports with bounded evidence. Related: operation_history_storage.py.
+    def _record(self, now, reason, forecast=None, comparison=None):
+        from .extension_history import copy_evidence
+        self.sequence += 1
+        self.events.append(dict(at=now, sequence=self.sequence, reason=reason, status=self.status,
+                                forecast=copy_evidence(forecast), comparison=copy_evidence(comparison)))
+        if len(self.events) > 30:
+            self.events.pop(0)
+            self.dropped += 1
+
+    def snapshot(self):
+        from copy import deepcopy
+        return deepcopy(dict(status=self.status, pending=self.pending, events=self.events,
+                             sequence=self.sequence, dropped=self.dropped))
+
+    def events_since(self, sequence):
+        from copy import deepcopy
+        return deepcopy([row for row in self.events if row["sequence"] > sequence])
+
+    def cancel(self, reason="CANCELLED", *, at=None):
         if self.pending:
+            import time
+            forecast = self.pending
             self.status = "interrupted"
             self.pending = None
+            self._record(time.time() if at is None else at, reason, forecast)
 
-    def summary(self):
+    def summary(self, *, include_history=False):
         errors = [abs(r["actual"] - r["predicted"]) for r in self.history]
-        return dict(status=self.status, count=len(errors), last=self.history[-1] if errors else None,
-                    mae=round(mean(errors), 3) if errors else None,
-                    forecast=dict(self.pending) if self.pending else None)
+        result = dict(status=self.status, count=len(errors), last=self.history[-1] if errors else None,
+                      mae=round(mean(errors), 3) if errors else None,
+                      forecast=dict(self.pending) if self.pending else None)
+        if include_history:
+            result.update(history=[dict(row) for row in self.history], events=self.events_since(0), dropped=self.dropped)
+        return result
 
     def report(self, now, temperature, below, bins, clock, zone, target, *, planned_at=None):
         if not finite(temperature) or below is None:
-            self.cancel()
+            self.cancel("TEMPERATURE_UNAVAILABLE" if not finite(temperature) else "COOLING_HOLD_ENDED", at=now)
             return
         p = self.pending
         if p:
             if (p["cycle"] != below.cycle_id or p["target"] != target
                     or not 0 <= now - p["last"] <= 330):
-                self.cancel()
+                self.cancel("CYCLE_CHANGED" if p["cycle"] != below.cycle_id else
+                            "TARGET_CHANGED" if p["target"] != target else "REPORT_GAP", at=now)
                 return
             p["last"] = now
             p["actual_minimum"] = min(p["actual_minimum"], temperature)
@@ -349,10 +410,14 @@ class DepartureObserver:
                 self.pending = None
                 if now - p["deadline"] > 150:
                     self.status = "missed"
+                    self._record(now, "DEADLINE_MISSED", p)
                     return
                 result = {k: p[k] for k in ("issued", "deadline", "minimum", "predicted", "actual_minimum")}
                 self.history = self.history[-29:] + [dict(result, actual=temperature, measured_at=now)]
                 self.status = "compared"
+                self._record(now, "COMPARED", p, self.history[-1])
+            else:
+                self._record(now, "REPORT", p)
             return
         local = datetime.fromtimestamp(now, zone)
         deadline = datetime.combine(local.date(), clock, zone)
@@ -363,13 +428,20 @@ class DepartureObserver:
             return
         remaining = (stamp - now) / 60
         if remaining < 5 or remaining > 5 * len(bins):
+            if self.status != "insufficient":
+                self.status = "insufficient"
+                self._record(now, "HORIZON_UNSUPPORTED")
             self.status = "insufficient"
             return
         result = forecast_remaining(bins, temperature, (now - below.started_at) / 60, remaining)
         if result is None:
+            if self.status != "insufficient":
+                self.status = "insufficient"
+                self._record(now, "COOLING_EVIDENCE_UNAVAILABLE")
             self.status = "insufficient"
             return
         self.pending = dict(issued=now, last=now, deadline=stamp, cycle=below.cycle_id,
                             target=target, actual_minimum=temperature, minimum=result.minimum,
                             predicted=result.at_deadline, samples=result.minimum_samples)
         self.status = "observing"
+        self._record(now, "ISSUED", self.pending)

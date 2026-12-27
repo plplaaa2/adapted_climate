@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from .outdoor_learning import outdoor_neighborhood, outdoor_weight, valid_outdoor
 from .start_feedback import feedback_summary
+from .extension_history import evidence_signature
 
 
 # Keep diagnostic history independent of training. Related: runtime.py, curve_tracker.py, curve_storage.py.
@@ -43,6 +44,9 @@ class StartTrace:
         fields = ("status", "reason", "command", "decision", "cooling_source", "cooling_basis")
         # Preserve shadow threshold crossings between snapshots. Related: start_minimum.py.
         if (self.last and all(row.get(k) == self.last.get(k) for k in fields)
+                # Keep wait/defer transitions even between periodic samples. Related: runtime.py, departure_cooling.py.
+                and row.get("residual_wait") == self.last.get("residual_wait")
+                and evidence_signature(row.get("saving_evidence")) == evidence_signature(self.last.get("saving_evidence"))
                 and row.get("minimum_estimate", {}).get("threshold_crossed")
                 == self.last.get("minimum_estimate", {}).get("threshold_crossed")
                 and row.get("feedback", {}).get("threshold_crossed")

@@ -5,7 +5,8 @@ import logging
 from math import isfinite
 from typing import Any
 from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, valid_forecast
-from .extension_history import restored_extension_history, valid_extension_history
+from .extension_history import restored_plan_changes, restored_extension_history, valid_extension_history
+from .departure_cooling import restored_departure_state
 
 from .const import (
     DEFAULT_HOME_TEMPERATURE, DEFAULT_PREDICTION_MODE, DOMAIN, LATCHED_FAULTS,
@@ -404,6 +405,9 @@ def _decode_operating_state(data: Any) -> dict | None:
         "runtime_off_planned_at": wall("runtime_off_planned_at"),
         "runtime_off_plan": _decode_runtime_off_plan(data.get("runtime_off_plan")),
         "extension_history": restored_extension_history(data.get("extension_history")),
+        "plan_changes": restored_plan_changes(data.get("plan_changes")),
+        "plan_change_dropped": (data["plan_change_dropped"] if type(data.get("plan_change_dropped")) is int
+                                and 0 <= data["plan_change_dropped"] <= 2147483647 else 0),
         "off_transition_pending": data.get("off_transition_pending") is True,
         "held_on": data.get("held_on") is True,
         "predictive_stop": _decode_predictive_stop(data.get("predictive_stop")),
@@ -524,6 +528,7 @@ def decode_state(
         # Only completed comparisons survive reload. Related: departure_cooling.py.
         "departure_time": _decode_sunrise_time(data.get("departure_time")) or "00:00:00",
         "departure_history": data.get("departure_history"),
+        "departure_state": restored_departure_state(data.get("departure_state")),
         # Older snapshots have no recorded AUTO origin; related: runtime.py, controller.py.
         "auto_external_override": (mode == "off" and "external_override" in faults
                                    and data.get("auto_external_override") is True),
