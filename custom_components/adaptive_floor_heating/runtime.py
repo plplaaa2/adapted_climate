@@ -29,6 +29,7 @@ from .curve_learning import (
 )
 from .curve_storage import CYCLE_RETENTION_DAYS, FORECAST_HISTORY_BACKFILL, HEATER_HISTORY_BACKFILL, CurveStore
 from .history import ThermalObservation, peak_profile
+from .extension_history import ExtensionHistory
 from . import operation_history_backfill
 from .predictive_off_control import PredictiveOffControl
 from .start_feedback import shadow_feedback
@@ -175,6 +176,9 @@ class HeatingRuntime(PredictiveOffControl):
         self.additive_feedback = {"bias": 0.0, "errors": []}
         self.hybrid_feedback = {"bias": 0.0, "errors": []}
         self._hybrid_calibration = ForecastCalibration()
+        # Keep optional review evidence separate from control. Related: extension_history.py, storage.py.
+        self._extension_history = ExtensionHistory()
+        self._extension_review_context = None
         self._off_peak_forecast = None
         # Retain confirmed OFF diagnostics after control forecasts expire; related: sensor.py, storage.py.
         self._off_prediction_confidences: dict = {}
@@ -353,6 +357,7 @@ class HeatingRuntime(PredictiveOffControl):
         )
         self.curve_tracker.preset = self.preset
         self.last_peak_comparison = data.get("last_peak_comparison")
+        self._extension_history = ExtensionHistory((data.get("operating_state") or {}).get("extension_history"))
         self.last_cooling_prediction = data.get("last_cooling_prediction")
         self.prediction_bias = data["prediction_bias"]
         self.additive_feedback = data.get("additive_feedback", {"bias": 0.0, "errors": []})
@@ -1010,6 +1015,10 @@ class HeatingRuntime(PredictiveOffControl):
                                         "source": "off_confirmation",
                                     }
                             self.last_off_prediction["off_control"] = dict(control)
+                            # Prefer the frozen request over later reports. Related: extension_history.py, curve_storage.py.
+                            history = self._extension_history.snapshot(cycle.id) if cycle is not None else None
+                            if history is not None and "extension_history" not in control:
+                                self.last_off_prediction["off_control"]["extension_history"] = history
                             # Carry the command snapshot across delayed confirmations. Related: storage.py, panel.js.
                             saving = (live_forecast.get("automatic_saving") if predictive_stop
                                       else self._saving_evidence(False))
@@ -1454,6 +1463,47 @@ class HeatingRuntime(PredictiveOffControl):
     def _queue_operation(self, kind, stamp, payload):
         if isinstance(self.curve_store, CurveStore) and not self._learning_reset_pending:
             self._track_operation(self.curve_store.save_operation_history([(kind, stamp, deepcopy(payload))]))
+
+    # Capture final decisions without feeding evidence into control. Related: extension_history.py, storage.py.
+    def _record_extension_review(self, decision, now, wall_now, buffered=False):
+        cycle = self.curve_tracker.cycle
+        if (self.controller.mode != "auto" or self.actuator.observed is not True
+                or cycle is None or cycle.off_at is not None or self._predictive_stop is not None):
+            return
+        try:
+            self._extension_history.ensure(cycle.id, cycle.started_at)
+            elapsed = max(0.0, (now - self.actuator.changed_at) / 60)
+            plan = self.runtime_off_plan or {}
+            row = dict(self._extension_review_context or {
+                "status": "not_evaluated", "reason": "PREDICTION_NOT_REVIEWED", "path": "none",
+                "target": self._predictive_off_target(), "previous_plan": plan.get("planned_minutes"),
+                "candidate_minutes": 0.0, "granted_minutes": 0.0,
+            })
+            row.update(at=wall_now, elapsed_minutes=elapsed, interval=int(elapsed // 5),
+                       temperature_report_at=(self.temperature_last_reported.timestamp()
+                                              if isinstance(self.temperature_last_reported, datetime) else None),
+                       temperature=self.controller.temperature, decision=decision.state,
+                       outdoor_temperature=plan.get("outdoor_temperature"),
+                       command="buffered" if buffered else ("on" if decision.heating else "off"),
+                       planned_minutes=plan.get("planned_minutes"),
+                       extension_minutes=plan.get("extension_minutes", 0.0),
+                       dynamic_extension_minutes=plan.get("dynamic_extension", 0.0),
+                       common_extension_minutes=plan.get("common_extension", 0.0),
+                       original_planned_minutes=plan.get("original_planned_minutes", plan.get("planned_minutes")),
+                       deadline_after=plan.get("planned_off_at"),
+                       maximum_remaining_minutes=(max(0.0, (self._maximum_on_deadline - now) / 60)
+                                                  if self._maximum_on_deadline is not None else None))
+            appended = self._extension_history.append(row)
+            history = self._extension_history.snapshot(cycle.id)
+            for control in (self.hybrid_control_support, (self.off_prediction or {}).get("off_control")):
+                if isinstance(control, dict):
+                    control["extension_history"] = deepcopy(history)
+            if appended:
+                self._queue_operation("off_extension_review", wall_now, {
+                    "cycle_id": cycle.id, "started_at": cycle.started_at, "review": row,
+                })
+        except Exception as err:
+            _LOGGER.warning("Extension review evidence unavailable (%s)", type(err).__name__)
 
     # Backfill historical observations without blocking actuation; related: operation_history_backfill.py.
     async def _backfill_forecast_history(self, store, last_off, last_cooling):
@@ -1912,6 +1962,7 @@ class HeatingRuntime(PredictiveOffControl):
         """Perform an atomic decision and schedule the next relevant deadline."""
         if not self.started or self._closed:
             return
+        self._extension_review_context = None
         now = self.hass.loop.time()
         self._refresh_startup_heaters(now)
         # Honor the earliest persisted safety cutoff while the heater reconnects; related: storage.py.
@@ -2175,6 +2226,7 @@ class HeatingRuntime(PredictiveOffControl):
                         prior_support = deepcopy(self.hybrid_control_support)
                         prior_morning = deepcopy(self.morning_plan)
                         prior_review = self._saving_review_reason
+                        prior_extension_review = deepcopy(self._extension_review_context)
                         self._clear_runtime_off_schedule()
                         self._sunrise_anticipated = not self.sunrise_saving_active
                         adjusted = self._safe_model_prediction("curve", base_decision, now)
@@ -2198,6 +2250,7 @@ class HeatingRuntime(PredictiveOffControl):
                             self.hybrid_control_support = prior_support
                             self.morning_plan = prior_morning
                             self._saving_review_reason = prior_review
+                            self._extension_review_context = prior_extension_review
         # A retained deadline still drives control without an interpolated peak; related: predictive_off_control.py.
         if self.runtime_off_plan and self._reprice_extension_spent:
             self.runtime_off_plan.update(sunrise_no_extension=True,
@@ -2228,6 +2281,8 @@ class HeatingRuntime(PredictiveOffControl):
         if self.controller.mode != "auto" and self._start_trace.context is not None:
             self._start_trace = StartTrace()
         target_buffered = self.climate_targets is not None and self._climate_target_timer is not None
+        self._record_extension_review(decision, now, wall_now,
+                                      target_buffered or (self.climate_targets is not None and self.actuator.busy))
         # Persist the reservation's published forecast for restart-time cutoff diagnostics; related: storage.py.
         if self.runtime_off_plan and self.off_prediction:
             self.runtime_off_plan["stop_forecast"] = deepcopy(self.off_prediction)
@@ -2256,6 +2311,9 @@ class HeatingRuntime(PredictiveOffControl):
                     if forecast is not None:
                         frozen["diagnostic_forecast"] = {"predicted_peak": forecast["predicted_peak"],
                             "generated_at": wall_now, "target": stop_target, "source": "stop_decision"}
+                history = self._extension_history.snapshot(cycle.id)
+                if history is not None:
+                    frozen["off_control"]["extension_history"] = history
                 self._predictive_stop = PredictiveStop(
                     cycle.id, frozen.get("decision_target", stop_target),
                     frozen, sunrise_learning_exclusion,
@@ -3065,6 +3123,7 @@ class HeatingRuntime(PredictiveOffControl):
             "runtime_off_started_at": self._mono_to_wall(self._runtime_off_started_at),
             "runtime_off_planned_at": self._mono_to_wall(self._runtime_off_planned_at),
             "runtime_off_plan": deepcopy(self.runtime_off_plan) if self.runtime_off_plan else None,
+            "extension_history": self._extension_history.snapshot(),
             "off_transition_pending": self._off_transition_pending,
             "held_on": self._heater_held_on,
             "predictive_stop": ({
@@ -3177,6 +3236,8 @@ class HeatingRuntime(PredictiveOffControl):
         self.additive_feedback = {"bias": 0.0, "errors": []}
         self.hybrid_feedback = {"bias": 0.0, "errors": []}
         self.last_peak_comparison = self.last_cooling_prediction = self.last_off_prediction = None
+        self._extension_history = ExtensionHistory()
+        self._extension_review_context = None
         self._saving_wait = self._saving_start = None
         self._off_predictions.clear()
         self._off_peak_deadlines.clear()

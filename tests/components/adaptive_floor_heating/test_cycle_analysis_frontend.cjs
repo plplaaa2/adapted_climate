@@ -81,6 +81,11 @@ const assert=require("node:assert/strict"),path=require("node:path");
       const [first,second]=window.exportCycles;
       first.id="hold-1";
       first.analysis={...first.analysis,prediction_comparison:{off_control:{automatic_saving:saving}}};
+      // Optional extension evidence must survive both exports unchanged. Related: extension_history.py, runtime.py.
+      window.extensionHistory={version:1,cycle_id:first.id,started_at:100,dropped:0,reviews:[
+        {at:2860,elapsed_minutes:46,interval:9,status:"applied",reason:"DYNAMIC_EXTENSION",
+          path:"dynamic",decision:"HEATING",previous_plan:46,planned_minutes:51,granted_minutes:5}]};
+      first.analysis.prediction_comparison.off_control.extension_history=window.extensionHistory;
       const trace={cycle_id:first.id,trace_id:"trace-1",start_reason:"THRESHOLD_START",
         last_forecast:{predicted_minimum:22.6},request:{threshold:22.5}};
       first.analysis.start_trace=trace;
@@ -96,9 +101,11 @@ const assert=require("node:assert/strict"),path=require("node:path");
         delay_comparison:{baseline_error_minutes:12,candidate_error_minutes:5}};
       window.onEvents=[{kind:"on_decision",at:100,data:{trace_id:"trace-1",command:"buffered"}},
         {kind:"on_prediction",at:101,data:trace},
-        {kind:"on_result",at:900,data:{cycle_id:first.id,start_result:first.analysis.start_result}}];
+        {kind:"on_result",at:900,data:{cycle_id:first.id,start_result:first.analysis.start_result}},
+        {kind:"off_extension_review",at:2860,data:{cycle_id:first.id,review:window.extensionHistory.reviews[0]}}];
       window.hass.states["climate.living"].attributes.operation_history_available=true;
       second.analysis={...second.analysis,off_snapshot:{off_control:{automatic_saving:{applied:false}}}};
+      second.analysis.off_snapshot.off_control.extension_history=window.extensionHistory;
     });
     await panel.locator(".room-actions .learning-download").click();
     await page.waitForFunction(()=>window.exports.length===1);
@@ -118,6 +125,16 @@ const assert=require("node:assert/strict"),path=require("node:path");
     assert.equal(events[1].data.cycle_id,cycle.id);
     assert.deepEqual(events[1].data,cycle.analysis.start_trace);
     assert.deepEqual(events[2].data.start_result,cycle.analysis.start_result);
+    const extension=await page.evaluate(()=>window.extensionHistory);
+    assert.deepEqual(cycle.analysis.prediction_comparison.off_control.extension_history,extension);
+    assert.deepEqual(await page.evaluate(()=>window.exports[0].data.cycles.rows[1].analysis.off_snapshot
+      .off_control.extension_history),extension);
+    assert.deepEqual(events[3].data.review,extension.reviews[0]);
+    assert.deepEqual(await page.evaluate(()=>window.panel.compactPredictionHistory({"climate.living":[
+      {s:"auto",lu:2860,a:{off_prediction:{off_control:{extension_history:window.extensionHistory}},
+        last_off_prediction:{off_control:{extension_history:window.extensionHistory}},
+        hybrid_control_support:{extension_history:window.extensionHistory}}}
+    ]},"climate.living")["climate.living"][0].a.off_prediction.off_control.extension_history),extension);
     assert.equal(events[1].data.request.delay_estimate.estimated_minutes,25);
     assert.equal(events[2].data.start_result.delay_comparison.candidate_error_minutes,5);
     assert.equal(events[1].data.request.minimum_estimate.predicted_minimum,22.4);

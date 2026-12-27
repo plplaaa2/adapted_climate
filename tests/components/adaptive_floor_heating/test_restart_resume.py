@@ -89,9 +89,10 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
             if id(runtime) in seen:
                 continue
             seen.add(id(runtime))
+            # Stop timer-driven evidence before draining SQLite writes on Windows. Related: runtime.py, extension_history.py.
+            await runtime._close()
             if runtime._curve_tasks:
                 await asyncio.gather(*tuple(runtime._curve_tasks), return_exceptions=True)
-            await runtime._close()
         self.tmpdir.cleanup()
 
     def new_entry(self, entry_id: str, *, options: dict | None = None, data: dict | None = None):
