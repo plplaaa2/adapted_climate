@@ -49,6 +49,8 @@ The **common heating curve** shows cumulative temperature changes for complete f
 
 The **observed mean** excludes the long-term reference. When evaluating an extension, the controller uses two consecutive intervals with at least three observations each. **Current run** shows only completed intervals. The latest difference can differ from the lag recorded when an extension was granted.
 
+The **common cooling curve** compares the learned common curve, observed mean, current cooling and previous cooling as cumulative temperature changes over time since the Peak. The common curve uses the current shared cooling model; the observed mean uses contiguous five-minute raw intervals from retained, accepted cycles and shows the sample count per interval. Current cooling appears after Peak confirmation and completed intervals. The panel identifies an excluded previous cycle or missing raw observations. Cycles whose raw observations have expired do not contribute to the observed mean. This chart does not change cooling prediction or heating control.
+
 Regular, Predictive ON and Sunrise Saving heating records and their associated cooling records require a confirmed runtime at least as long as the configured minimum heating time. The required number of completed five-minute heating intervals is `max(2, floor(minimum heating minutes / 5) - 1)`. For example, a 15-minute minimum requires two intervals, while 30 and 32 minutes both require five. Learning Analysis shows the recorded values and thresholds.
 
 After installation or reset, normal operation collects data without a forced training procedure. Runtime-based predictive OFF needs at least **three qualifying heating cycles** with measured runtime and a confirmed residual Peak. Switch operation counts alone do not meet this requirement.
@@ -102,13 +104,15 @@ Confirmation time differs from Peak time: Peak time is the last real report of t
 
 The policy is selected from evidence at OFF. Manual interruptions, invalid sensors and other termination rules also remain active.
 
+When the next heating run starts after Peak confirmation, cooling observation ends. The completed cooling samples can still be learned if they satisfy the runtime, interval-count and other quality checks. A restart before Peak confirmation is handled separately. Past records excluded as `NEXT_ON` are not automatically relearned.
+
 ## Sustained cooling observations
 
 When a new cooling cycle qualifies for learning, the integration checks its five-minute readings from the confirmed peak. It records the start of the first continuous 15-minute window in which the temperature never rises and drops by at least **0.1°C** in total.
 
 Each subsequent complete 15-minute window records the **cooling rate (°C/h)** and **cooling acceleration (°C/h²)**. Positive acceleration indicates faster cooling than in the previous window. The first window has no acceleration value because there is no preceding window to compare. A gap in the readings ends the calculation.
 
-Find the summary under **Learning Analysis → Cooling cycle → Sustained cooling observations** or in the cycle's `analysis.cooling_decline` field in the learning JSON export. The summary remains available for the lifetime of the cycle record after the raw five-minute data expires. These diagnostics are collected for analysis. Cooling forecasts and heating control continue to use their existing calculations.
+Find the summary under **Learning Analysis → Cooling cycle → Sustained cooling observations** or in the cycle's `analysis.cooling_decline` field in the learning JSON export. For older cycles whose raw data expired under an earlier retention policy, the summary remains available while the detailed cycle is retained. These diagnostics are collected for analysis. Cooling forecasts and heating control continue to use their existing calculations.
 
 </details>
 
@@ -142,6 +146,14 @@ In AUTO at HOME, observation starts after the room cools below the setpoint with
 The first reading within 150 seconds of departure is compared with the forecast. Heating, gaps and restarts interrupt observation. The mean absolute error covers up to 30 completed comparisons and clears on learning reset.
 
 ## Sunrise saving
+
+When the ordinary runtime forecast overlaps the sunrise saving window, the reservation is recalculated using the saving target. The recalculated cutoff may occur before the actual window begins. Anticipated saving and actual daylight are recorded separately. Minimum and maximum runtime limits still apply.
+
+Reservations and their forecasts survive restart. Repricing subtracts previously consumed extension minutes from the available allowance. Thermostat stops retain their applied target and saving classification for learning. Diagnostic peak estimates are displayed separately and do not enter control-forecast error correction.
+
+Disabling sunrise saving reevaluates extended reservations and restored saving reservations against the regular target. If evidence cannot support a new reservation, ordinary temperature control applies. Consumed extension minutes survive periods without a reservation and restarts, and reduce the next reservation's extension allowance. When a failed reprice retains the existing reservation, its forecast and displayed diagnostics are restored together.
+
+Thermostat stops do not reuse an old reservation forecast as their control prediction. Prediction Analysis distinguishes diagnostics calculated at the stop decision from those calculated at OFF confirmation. Missing evidence leaves the peak estimate unavailable. Forecasts that earlier versions never saved cannot be recovered.
 
 > **Important:** Starting with 1.4.0, Sunrise Saving no longer schedules heating between fixed clock times. It adjusts the AUTO stop target during a daylight window based on sunrise and sunset. Previous start and end clock settings no longer apply. Check the new window under **Settings → Sunrise saving**.
 
@@ -177,7 +189,7 @@ The integration's device page in Home Assistant includes three diagnostic binary
 | View | What to check |
 | --- | --- |
 | Dashboard | Selected room, temperature, control state, heating information and recent results |
-| Prediction Analysis | Initial schedule, active model, predicted/measured Peak and forecast errors |
+| Prediction Analysis | Initial schedule, active model, predicted/measured Peak, forecast errors and common cooling comparison |
 | Learning Analysis | Acceptance/exclusion reasons, Current/Long-term evidence and observations |
 
 Heating and Cooling are separate records even within one run. Active cycles appear after completion. Sample count and internal model confidence do not equal measured accuracy; check stored forecast-to-outcome comparisons as well.

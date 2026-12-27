@@ -61,12 +61,17 @@ def _valid_runtime_limits(value) -> bool:
 
 def _valid_off_control(value) -> bool:
     required = {"action", "reason", "comparable_cycles", "planned_minutes", "forecast_available"}
+    # Keep workday and ordinary peak goals together. Related: predictive_off_control.py, frontend/panel.js.
+    goals = {"workday_target", "normal_target"}
     optional = {"runtime_shutdown_limits", "reserved_runtime_shutdown_limits"}
     # Optional for older stop records. Related: predictive_off_control.py.
     extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining",
-                 "peak_deficit", "early_minimum_minutes", "common_gap", "common_extension"}
+                 "peak_deficit", "early_minimum_minutes", "common_gap", "common_extension", "dynamic_extension"}
     return (isinstance(value, dict)
-            and required <= set(value) <= required | optional | extension | {"automatic_saving"}
+            and required <= set(value) <= required | optional | extension | goals | {"automatic_saving"}
+            and (not goals.intersection(value) or (goals <= value.keys()
+                 and all(type(value[k]) in (float, int) and isfinite(value[k]) for k in goals)
+                 and -10 <= value["workday_target"] <= value["normal_target"] <= 50))
             and ("automatic_saving" not in value or _valid_saving_evidence(value["automatic_saving"]))
             and all(type(value[key]) in (int, float) and isfinite(value[key]) and value[key] >= 0
                     for key in extension & value.keys())
@@ -118,6 +123,14 @@ def _decode_prediction_errors(data: Any) -> dict[str, list[float]]:
     return {model: [float(value) for value in data[model]] for model in PERSISTED_LEARNING_MODELS}
 
 
+# Validate confirmation-only estimates independently of control forecasts; related: runtime.py, panel.js.
+def _valid_diagnostic_forecast(value: Any) -> bool:
+    return (isinstance(value, dict) and set(value) == {"predicted_peak", "generated_at", "target", "source"}
+            and value["source"] in ("off_confirmation", "stop_decision") and _valid_wall_time(value["generated_at"])
+            and all(type(value[k]) in (int, float) and isfinite(value[k]) and abs(value[k]) <= 100
+                    for k in ("predicted_peak", "target")))
+
+
 def _decode_off_prediction(data: Any) -> dict | None:
     """Discard corrupt historical diagnostics without resetting valid heating intent."""
     if data is None:
@@ -138,7 +151,11 @@ def _decode_off_prediction(data: Any) -> dict | None:
                                     "runtime_extrapolated", "peak_forecast", "decision_forecast", "off_model",
                                     "hybrid_summary_peak", "off_learning_source", "sunrise_saving",
                                     "decision_target", "outdoor_conditioned", "advance_minutes", "off_control",
-                                    "residual_preview"})
+                                    "residual_preview", "diagnostic_forecast", "sunrise_anticipated",
+                                    "sunrise_daylight_at_decision"})
+            and ("diagnostic_forecast" not in data or _valid_diagnostic_forecast(data["diagnostic_forecast"]))
+            and all(key not in data or type(data[key]) is bool
+                    for key in ("sunrise_anticipated", "sunrise_daylight_at_decision"))
             and ("off_control" not in data or _valid_off_control(data["off_control"]))
             and ("residual_preview" not in data or valid_forecast(data["residual_preview"]))
             and ("advance_minutes" not in data or (
@@ -226,14 +243,24 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     # Preserve bounded extension evidence across restarts; related: predictive_off_control.py, runtime.py.
     allowed = {"model", "planned_minutes", "planned_off_at", "off_learning_source",
                "outdoor_temperature", "runtime_shutdown_limits", "original_planned_minutes",
-               "extension_minutes", "extension_check"}
+               "extension_minutes", "extension_check", "workday_deadline", "sunrise_anticipated",
+               "sunrise_no_extension", "sunrise_prior_extension", "stop_forecast"}
     # Validate renewed ON-curve grants separately from the original hybrid cap.
     # Related: predictive_off_control.py, runtime.py.
     common = {"common_report", "common_bucket", "common_gap", "common_extension"}
-    if not set(data).issubset(allowed | common):
+    # Restore inverse grants separately from the ordinary cap. Related: predictive_off_control.py.
+    dynamic = {"dynamic_report", "dynamic_bucket", "dynamic_extension"}
+    if not set(data).issubset(allowed | common | dynamic):
         return None
-    if data.get("model") != "runtime":
+    if data.get("model") != "runtime" or ("sunrise_anticipated" in data and type(data["sunrise_anticipated"]) is not bool):
         return None
+    if "stop_forecast" in data and not isinstance(data["stop_forecast"], dict):
+        return None
+    if "sunrise_no_extension" in data or "sunrise_prior_extension" in data:
+        prior = data.get("sunrise_prior_extension")
+        if (data.get("sunrise_no_extension") is not True
+                or type(prior) not in (int, float) or not isfinite(prior) or not 0 < prior <= 720):
+            return None
     minutes = data.get("planned_minutes")
     planned_off_at = data.get("planned_off_at")
     source = data.get("off_learning_source")
@@ -259,6 +286,14 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
                 or not 0 < data["common_extension"] <= min(extension, (data["common_bucket"] - 1) * 5)):
             return None
         renewed = data["common_extension"]
+    if dynamic & data.keys():
+        if (not dynamic <= data.keys() or source != "global" or not _valid_wall_time(data["dynamic_report"])
+                or type(data["dynamic_bucket"]) is not int or not 2 <= data["dynamic_bucket"] <= minutes / 5
+                or type(data["dynamic_extension"]) not in (int, float) or type(extension) not in (int, float)
+                or not 0 < data["dynamic_extension"] <= (data["dynamic_bucket"] - 1) * 5
+                or data["dynamic_extension"] + renewed > extension + 1e-6):
+            return None
+        renewed += data["dynamic_extension"]
     if original is not None or extension is not None or check is not None:
         count = (limits or {}).get("accepted_cycles") or 0
         # Accept prior plans and the maximum deficit allowance; related: predictive_off_control.py.
@@ -277,11 +312,23 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     }
     if limits is not None:
         restored["runtime_shutdown_limits"] = dict(limits)
+    if "stop_forecast" in data:
+        restored["stop_forecast"] = dict(data["stop_forecast"])
+    if data.get("sunrise_anticipated") is True:
+        restored["sunrise_anticipated"] = True
+    if data.get("sunrise_no_extension") is True:
+        restored["sunrise_no_extension"] = True
+        restored["sunrise_prior_extension"] = float(data["sunrise_prior_extension"])
+    # Do not reopen a capped workday extension after a schedule transition. Related: predictive_off_control.py.
+    if "workday_deadline" in data:
+        if not _valid_wall_time(data["workday_deadline"]) or original is None:
+            return None
+        restored["workday_deadline"] = data["workday_deadline"]
     if original is not None:
         restored.update(original_planned_minutes=float(original), extension_minutes=float(extension),
                         extension_check=check)
         if renewed:
-            restored.update({k: data[k] for k in common})
+            restored.update({k: data[k] for k in (common | dynamic) & data.keys()})
     return restored
 
 
@@ -325,10 +372,12 @@ def _decode_operating_state(data: Any) -> dict | None:
         value = data.get(key)
         return float(value) if _valid_wall_time(value) else None
     observed = data.get("actuator_observed")
+    spent = data.get("reprice_extension_spent", 0.0)
     return {
         "minimum_off_until": wall("minimum_off_until"),
         "actuator_changed_at": wall("actuator_changed_at"),
         "actuator_observed": observed if type(observed) is bool else None,
+        "reprice_extension_spent": spent if type(spent) in (int, float) and isfinite(spent) and 0 <= spent <= 720 else 0.0,
         "confirmed_on_since": wall("confirmed_on_since"),
         "maximum_on_deadline": wall("maximum_on_deadline"),
         "runtime_limit_stop_pending": data.get("runtime_limit_stop_pending") is True,
@@ -370,7 +419,8 @@ def decode_state(
                 or not set(comparison).issubset({"actual_peak", "predictions", "errors", "confidences",
                                                  "comparison_counts", "off_at", "peak_at", "completed_at", "off_model",
                                                  "hybrid_summary_peak", "off_learning_source", "sunrise_saving",
-                                                 "off_control", "forecast_kind"})
+                                                 "off_control", "forecast_kind", "diagnostic_forecast"})
+                or ("diagnostic_forecast" in comparison and not _valid_diagnostic_forecast(comparison["diagnostic_forecast"]))
                 or ("off_control" in comparison and not _valid_off_control(comparison["off_control"]))
                 or ("forecast_kind" in comparison and comparison["forecast_kind"] not in (WEIGHTED_VERSION, HYBRID_VERSION))
                 or ("off_model" in comparison and comparison["off_model"] not in OFF_MODELS)

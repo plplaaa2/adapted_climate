@@ -25,7 +25,7 @@ from .start_feedback import feedback_result
 from .start_learning import cooling_bins, delay_errors, finite, load_starts, start_result, start_summary
 from .start_minimum import minimum_errors
 from . import operation_history_storage
-from .peak_prediction import control_hold, heating_outdoor_bucket, long_term_control_supported
+from .peak_prediction import control_holds, heating_outdoor_bucket, long_term_control_supported, solar_excess
 from .peak_prediction import sample as peak_sample
 from .off_response import MAX_OFF_PROFILES, valid_profile
 from .history import PEAK_CONFIRM_DROP, PEAK_CONFIRM_EXTRA_DROP, PEAK_CONFIRM_REPORTS
@@ -34,9 +34,9 @@ from .const import DEFAULT_PEAK_OBSERVATION_HOURS, OFF_MODELS
 _LOGGER = logging.getLogger(__name__)
 # Keep databases opened by the manual exclusion branch readable. Related: test_curve_storage.py.
 SCHEMA_VERSION = 21
-# Preserve raw five-minute evidence for analysis; related: curve_api.py and panel.js.
-RAW_RETENTION_DAYS = 14
-CYCLE_RETENTION_DAYS = 30
+# Retain raw evidence and its owning cycle together; related: curve_api.py and panel.js.
+RAW_RETENTION_DAYS = 120
+CYCLE_RETENTION_DAYS = 120
 HEATER_HISTORY_BACKFILL = "operation_history_backfill"
 FORECAST_HISTORY_BACKFILL = "operation_forecast_backfill"
 OUTDOOR_COOLING_MEMORY = "outdoor_cooling"
@@ -353,21 +353,31 @@ class CurveStore:
         rows = conn.execute("""SELECT rowid,start_temperature,off_temperature,peak_temperature,
             COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440),
             outdoor_temperature,CAST(strftime('%s',ended_at) AS REAL),outcome_weight,
-            (julianday(peak_at)-julianday(off_at))*1440, off_at, accepted, outdoor_mean, outdoor_end
+            (julianday(peak_at)-julianday(off_at))*1440, off_at, accepted, outdoor_mean, outdoor_end,
+            unixepoch(started_at), unixepoch(off_at), unixepoch(peak_at),
+            CASE WHEN json_valid(analysis_json) THEN json_extract(analysis_json,'$.sunrise_peak_excess') END
             FROM cycles WHERE preset!='away' AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
             AND quality_reason IN (?,?,?) AND peak_at>=off_at ORDER BY ended_at,rowid""",
             RUNTIME_SAMPLE_QUALITY)
         candidates = {}
-        for rowid, *features, delay, off_at, accepted, mean, end in rows:
+        # Reuse measured sunrises without editing archived observations. Related: peak_prediction.py.
+        sunrises = set()
+        for rowid, *features, delay, off_at, accepted, mean, end, start, off, peak_at, raw in rows:
+            evidence = json.loads(raw) if isinstance(raw, str) and raw.startswith("{") else {}
+            sunrise = evidence.get("sunrise_at")
+            if type(sunrise) in (int, float) and isfinite(sunrise):
+                sunrises.add(sunrise)
             item = peak_sample(*features)
-            if item is not None and delay is not None:
+            if item is not None and delay is not None and off is not None:
                 candidates[rowid] = {**item, "delay": delay, "off_at": off_at,
+                                     "off_timestamp": off,
+                                     "solar_excess": solar_excess(evidence, sunrises, start, peak_at, item["peak"]),
                                      "accepted": bool(accepted), "outdoor_mean": mean, "outdoor_end": end}
         return candidates
 
     def _rebuild_control_learning(self, conn, *, preserve_global=False):
         candidates = self._control_candidates(conn)
-        holds = {rowid: control_hold(item, candidates.values()) for rowid, item in candidates.items()}
+        holds = control_holds(candidates)
         conn.executemany("UPDATE cycles SET control_learning_hold=? WHERE rowid=?",
                          [(hold, rowid) for rowid, hold in holds.items()])
         runtime, peaks, shortfalls, held_shortfalls, stop_targets = self._control_samples(conn)
@@ -499,16 +509,18 @@ class CurveStore:
             # Related: peak_prediction.py, curve_learning.py.
             peak_rows = conn.execute("""SELECT start_temperature, off_temperature, peak_temperature,
 COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440), outdoor_end,
-                CAST(strftime('%s', ended_at) AS REAL), outcome_weight, outdoor_mean FROM cycles
+                CAST(strftime('%s', ended_at) AS REAL), outcome_weight, outdoor_mean,
+                (julianday(peak_at)-julianday(off_at))*1440 FROM cycles
                 WHERE accepted=1 AND preset!='away' AND peak_at IS NOT NULL AND control_learning_hold IS NULL
                 AND curve_type IN ('WARM_HEATING','PREDICTIVE_WARM_HEATING')
                 ORDER BY ended_at,rowid""")
             peak_samples = deque(maxlen=200)
             for row in peak_rows:
-                item = peak_sample(*row[:-1])
+                # Keep measured delay with each live duration sample. Related: history.py, runtime.py.
+                item = peak_sample(*row[:-2])
                 if item is None:
                     continue
-                peak_samples.append({**item, "outdoor_mean": row[-1]})
+                peak_samples.append({**item, "outdoor_mean": row[-2], "delay": row[-1]})
             shortfalls = conn.execute("""SELECT heating_duration_minutes, start_temperature,
                 target_peak_temperature, outdoor_mean, CAST(strftime('%s', ended_at) AS REAL)
                 FROM cycles WHERE off_reason='PREDICTIVE_STOP'
@@ -1197,6 +1209,42 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             safe_evidence=_safe_evidence, raw_retention_days=RAW_RETENTION_DAYS,
             cycle_retention_days=CYCLE_RETENTION_DAYS,
         )
+
+    # Calculate observed cumulative cooling from retained, accepted raw cycles.
+    # Related: curve_api.py, curve_history_query.py, frontend/panel.js.
+    def _read_cooling_chart_sync(self, active_id):
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute("""SELECT c.id,c.accepted,c.raw_pruned,c.bucket_count,
+                b.bucket_index,b.delta_c FROM cycles c LEFT JOIN cycle_buckets b
+                ON b.cycle_id=c.id AND b.curve_type=c.curve_type
+                WHERE c.curve_type='COOLING' AND c.peak_at IS NOT NULL
+                ORDER BY c.ended_at DESC,c.rowid DESC,b.bucket_index""").fetchall()
+        cycles = {}
+        for cycle_id, accepted, pruned, count, index, delta in rows:
+            cycle = cycles.setdefault(cycle_id, {"id": cycle_id, "accepted": bool(accepted),
+                "raw_status": "expired" if pruned else "empty" if count == 0 else "unavailable", "values": []})
+            if index is None:
+                continue
+            cycle["raw_status"] = "available"
+            values = cycle["values"]
+            if index == len(values) and type(delta) in (int, float) and isfinite(delta):
+                values.append((values[-1] if values else 0.0) + delta)
+        sums, counts = {}, {}
+        for cycle in cycles.values():
+            if cycle["accepted"] and cycle["id"] != active_id:
+                for index, value in enumerate(cycle["values"]):
+                    sums[index] = sums.get(index, 0.0) + value
+                    counts[index] = counts.get(index, 0) + 1
+        previous = next((row for row in cycles.values() if row["id"] != active_id), None)
+        return {"mean": [{"index": index, "value": sums[index] / counts[index], "samples": counts[index]}
+                         for index in sorted(sums)], "previous": previous,
+                "raw_retention_days": RAW_RETENTION_DAYS}
+
+    async def read_cooling_chart(self, active_id=None):
+        async with self.lock:
+            return await asyncio.to_thread(self._read_cooling_chart_sync, active_id)
 
     # Store independent, idempotent observations. Related: runtime.py and curve_api.py.
     def _write_operation_history(self, events, migration=None):

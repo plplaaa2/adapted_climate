@@ -86,7 +86,7 @@ class CurveTracker:
 
     # Capture the crossing from actual reports; related: runtime.py, curve_storage.py.
     def report_temperature(self, temperature: float | None, now: float, *,
-                           outdoor_temperature: float | None = None) -> None:
+                           outdoor_temperature: float | None = None, peak_profile=None) -> None:
         """Advance held state to event time, then apply the actual new sensor state."""
         if self._skip_until_report:
             self._skip_until_report = False
@@ -167,7 +167,9 @@ class CurveTracker:
                 cycle.invalid_reason = "OBSERVATION_OVERFLOW"
             # Shared confirmation avoids ending learning on an initial dip or one noisy decline.
             # Related: history.py PeakTracker and runtime.py measured Peak comparisons.
-            confirmed = cycle.peak_tracker is not None and cycle.peak_tracker.report(self.temperature, now)
+            confirmed = cycle.peak_tracker is not None and cycle.peak_tracker.report(
+                self.temperature, now, profile=peak_profile,
+                off_temperature=cycle.off_temperature)
             if (cycle.hold_crossing is not None and cycle.peak_tracker is not None
                     and cycle.peak_tracker.peak_at > cycle.hold_crossing[0]):
                 cycle.hold_crossing = None

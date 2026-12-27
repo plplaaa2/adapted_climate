@@ -20,6 +20,41 @@ def predict(rows=None, **changes):
 
 
 class HybridPeakTests(unittest.TestCase):
+    # Check archived evidence and live corrections. Related: peak_prediction.py, history.py.
+    def test_early_hold_and_restore(self):
+        row = dict(sample(21, 22, 22.1, 69, -6, 100), delay=13)
+        profile = peak_prediction.peak_profile(
+            [dict(row, completed=i, delay=80, peak=23) for i in range(3)], 69, 100)
+        self.assertIsNone(peak_prediction.control_hold(row, [row]))
+        self.assertEqual(peak_prediction.control_hold(row, [row], profile=profile), "UNSUPPORTED_EARLY_PEAK")
+        self.assertIsNone(peak_prediction.control_hold(row, [dict(row, completed=i) for i in (1, 2)],
+                                                        profile=profile))
+        value = predict()
+        value.update(common_curve_minutes=45, common_curve_expected_rise=.3,
+                     common_curve_actual_rise=.1, common_curve_correction=-.2, common_curve_samples=5)
+        self.assertFalse(valid_forecast(value))
+        value["predicted_peak"] -= .2
+        self.assertTrue(valid_forecast(value))
+
+    # Ignore tomorrow's sunrise and preserve exact threshold equality. Related: curve_storage.py.
+    def test_archived_morning_excess(self):
+        evidence = dict(ends_observation=True, mean_absolute_error=.3, predicted_peak=24,
+                        threshold=.5, sunrise_at=90000)
+        check = peak_prediction.solar_excess
+        self.assertFalse(check(evidence, [90000], 5000, 9000, 25))
+        self.assertFalse(check(evidence, [1000], 5000, 9000, 24.5))
+        self.assertTrue(check(evidence, [1000], 5000, 9000, 24.51))
+        self.assertFalse(check(dict(evidence, mean_absolute_error=.51), [1000], 5000, 9000, 25))
+
+    # A sparse cold neighborhood must not manufacture a weather coefficient. Related: outdoor_learning.py.
+    def test_sparse_weather_resists_single_duration_outlier(self):
+        rows = [sample(20, 21, peak, minutes, 5, i) for i, (minutes, peak) in
+                enumerate([(50, 22), (55, 22), (60, 24), (65, 22), (70, 22)])]
+        result = predict(rows, outdoor=-10)
+        self.assertEqual(result["outdoor_status"], "untrained")
+        self.assertEqual(result["outdoor_correction"], 0)
+        self.assertAlmostEqual(result["base_residual"], 2.7)
+
     # Preserve ordinary control and reject future or unbracketed peaks. Related: peak_prediction.py.
     def test_short_sunrise_fallback(self):
         rows = [sample(22.7, 22.2, 22.8, m, 1, i + 10) for i, m in enumerate((30.42, 35, 40))]

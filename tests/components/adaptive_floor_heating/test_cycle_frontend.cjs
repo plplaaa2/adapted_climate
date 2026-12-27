@@ -43,6 +43,29 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await dashboard("peak").textContent(),"23.2 °C");
   assert.equal(await dashboard("difference").textContent(),"-0.30 °C");
   assert.equal(await dashboard("residual").textContent(),"0.45 °C");
+  // Display an OFF-confirmation estimate without presenting it as a control prediction.
+  // Related: runtime.py, storage.py, panel.js.
+  await page.evaluate(()=>{
+    const record=window.panel.predictionHistory.cycles[0].analysis.prediction_comparison;
+    window.savedPrediction=record.predictions;
+    record.predictions={};
+    record.diagnostic_forecast={predicted_peak:23.6,generated_at:1790000000,target:23,source:"off_confirmation"};
+    window.panel.drawPredictionHistory();
+  });
+  assert.equal(await dashboard("forecast").textContent(),"23.6 °C · 진단용");
+  assert.match(await panel.locator(".prediction-history-rows details").first().textContent(),/OFF 확인 시 진단용/);
+  await page.evaluate(()=>{
+    window.panel.predictionHistory.cycles[0].analysis.prediction_comparison.diagnostic_forecast.source="stop_decision";
+    window.panel.drawPredictionHistory();
+  });
+  assert.match(await panel.locator(".prediction-history-rows details").first().textContent(),/종료 판단 시 진단용/);
+  assert.equal(await dashboard("accuracy").textContent(),"123회 · 평균 절대오차 0.25 °C");
+  await page.evaluate(()=>{
+    const record=window.panel.predictionHistory.cycles[0].analysis.prediction_comparison;
+    record.predictions=window.savedPrediction;
+    delete record.diagnostic_forecast;
+    window.panel.drawPredictionHistory();
+  });
   // Rejected runs stay visible without replacing measured accuracy. Related: panel.js, curve_storage.py.
   await page.evaluate(()=>{
     window.panel.predictionHistory.cycles.push({
@@ -105,7 +128,14 @@ const assert=require("node:assert/strict"),path=require("node:path");
     window.panel.hass={...window.hass};
   });
   await panel.locator(".previous-stop > summary").click();
-  assert.match(await panel.locator('[data-prediction="last-off-decision"]').innerText(),/98\.9분.*기존 OFF 계획에 따라 정지.*잔열 예측 보류/);
+  assert.match(await panel.locator('[data-prediction="last-off-decision"]').innerText(),/98\.9분[\s\S]*기존 OFF 계획에 따라 정지[\s\S]*잔열 예측 보류/);
+  await page.evaluate(()=>{
+    window.savedOff=window.hass.states["climate.room"].attributes.last_off_prediction;
+    window.hass.states["climate.room"].attributes.last_off_prediction={predictions:{},diagnostic_forecast:{predicted_peak:23.6,target:23,source:"stop_decision"}};
+    window.panel.hass={...window.hass};
+  });
+  assert.match(await panel.locator('[data-prediction="last-off-decision"]').innerText(),/진단용 예상 최고 23.6 °C.*목표 23.0 °C/);
+  await page.evaluate(()=>{window.hass.states["climate.room"].attributes.last_off_prediction=window.savedOff;window.panel.hass={...window.hass};});
   await panel.locator(".previous-stop > summary").click();
   await page.evaluate(()=>{
     const attributes=window.hass.states["climate.room"].attributes;

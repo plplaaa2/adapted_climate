@@ -28,24 +28,28 @@ In **Settings → Sunrise saving**, set the delay after sunrise and the advance 
 4. Update through HACS or replace the integration files manually, then restart Home Assistant.
 5. Check the indoor sensor, actual OFF state, faults and learned records before selecting HEAT/AUTO.
 
-Completed learning is restored from storage. Interrupted observations are not resumed. A routine update does not require a learning reset.
+Completed learning is restored from storage. At restart, saved operating state, timers, stop reservations and forecasts are validated before restoration. Observation can resume when the same heating cycle and sensor/heater continuity are confirmed. Gaps or a confirmed stop can close or exclude the previous observation, so continuation is not guaranteed across every update or reload. A routine update does not require a learning reset.
+
+After restart, check the reservation and the previous run's applied target and forecast in Prediction Analysis. Anticipated saving and actual daylight can differ. An ordinary forecast that overlaps the saving window can lead to a saving-target cutoff before daylight. Disabling the feature reevaluates the regular target. If evidence cannot support a new reservation, ordinary temperature control applies.
+
+Read diagnostic peak estimates separately from forecasts used for control. The panel identifies whether an estimate was calculated at the stop decision or at OFF confirmation. Missing forecasts in historical cycles are not reconstructed. Repricing and restart do not reset consumed extension allowance.
 
 ## Backups and retention
 
 Runtime intent and basic learning use Home Assistant `.storage`; curve/cycle data uses `.storage/adaptive_floor_heating_<entry_id>_curves.sqlite3`. Check that recovery backups include configuration, `.storage` and the Recorder database when needed. Use a Home Assistant backup or a consistent backup while stopped rather than copying a single live SQLite file.
 
-Confirmed heater states and saved stop and cooling forecasts are retained in the same SQLite database for up to 30 days. The upgrade preserves existing learning and curves and imports the last saved forecasts and available heater history from Recorder once per entry. A successful import is marked complete even when it finds no records. A failed read or write is retried on the next startup. Home Assistant Recorder continues to supply indoor and target temperature history.
+Confirmed heater states and saved stop and cooling forecasts are retained in the same SQLite database for up to 120 days. The upgrade preserves existing learning and curves and imports the last saved forecasts and available heater history from Recorder once per entry. A successful import is marked complete even when it finds no records. A failed read or write is retried on the next startup. Home Assistant Recorder continues to supply indoor and target temperature history.
 
 JSON downloads are diagnostic exports. The panel currently has no import feature for restoring learning from them; they do not replace a recovery backup.
 
 | Data | Retention |
 | --- | --- |
-| Per-cycle five-minute raw buckets | Fourteen days |
-| Detailed cycle records | Thirty days |
+| Per-cycle five-minute raw buckets | 120 days |
+| Detailed cycle records | 120 days |
 | Learning summaries, accumulated forecast comparisons and eligible runtime average | Stored separately from details and restored after restart |
 | HA Recorder history | Controlled by HA recording filters and retention policy |
 
-Expired details do not mean all learning has been reset. Export data before expiration when longer analysis is needed.
+Extending retention does not restore raw data that was already deleted. Expired details do not mean all learning has been reset. Export data before expiration when longer analysis is needed.
 
 ## Learning reset
 

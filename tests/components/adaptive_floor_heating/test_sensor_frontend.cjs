@@ -37,6 +37,32 @@ const assert=require("node:assert/strict"),path=require("node:path");
   const panel=page.locator("adaptive-floor-heating-panel");
   await page.waitForFunction(()=>window.panel.registryStatus==="ready");
   await panel.getByRole("tab",{name:"예측 분석",exact:true}).click();
+  // Replay a scheduled stop independently of unrelated dashboard controls. Related: panel.js, runtime.py.
+  if(process.argv.includes("--common-curve")){
+    const sum=panel.locator(".prediction-additive");
+    for(const unit of ["°C","°F"]){
+      await page.evaluate(unit=>{
+        window.hass.config.unit_system.temperature=unit;
+        const attrs=window.hass.states["climate.room"].attributes;
+        const forecast={kind:"hybrid_v1",temperature:22.6,base_residual:.806,outdoor_correction:0,
+          reaction_correction:-.048,limit_correction:0,predicted_peak:23.153,common_curve_minutes:45,
+          common_curve_correction:-.205,common_curve_samples:21,common_curve_actual_rise:0,common_curve_expected_rise:.205};
+        Object.assign(attrs,{heater_confirmed_on:false,control_state:"IDLE",off_prediction:null,
+          last_off_prediction:{off_at:Date.now()/1000,off_model:"hybrid",predictions:{curve:23.153},
+            peak_forecast:forecast,off_control:{action:"plan_off",reason:"EXTENSION_LIMIT",comparable_cycles:18,
+              workday_target:23.2,normal_target:23.5,
+              extension_minutes:10.33,extension_limit:10.33,extension_remaining:0,planned_minutes:51.35,dynamic_extension:5}}});
+        window.panel.hass={...window.hass};
+      },unit);
+      assert.match(await sum.textContent(),unit==="°C"?/공통 곡선 보정 \(45분\)-0\.205 °C/:/-0\.369 °F/);
+    }
+    // Confirm the incremental grant is distinct from the full extension. Related: panel.js.
+    assert.match(await panel.locator('[data-prediction="last-off-decision"]').textContent(),/동적 역산 누적 연장 5\.00분/);
+    assert.match(await panel.locator('[data-prediction="last-off-decision"]').textContent(),/출근 전 목표 23\.2°C · 일반 목표 23\.5°C/);
+    assert.deepEqual(errors,[]);
+    console.log("PASS scheduled Hybrid correction in C and F and dynamic grant");
+    return;
+  }
   assert.equal(await panel.locator("#dashboard [data-value=initialLearning]").count(),0);
   assert.equal(await panel.locator("#dashboard [data-value=learning]").textContent(),"난방 곡선 관측 중");
   assert.equal(await panel.locator("#dashboard [data-value=observation]").count(),0);
@@ -49,7 +75,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await panel.locator(".sensor-choice").count(),0);
   assert.equal(await panel.locator(".sensor-period,.sensor-observation,.sensor-chart").count(),0);
   assert.equal(await panel.locator(".forecast-status").textContent(),"예측 가능");
-  assert.equal(await panel.locator('input[role="switch"][aria-label="온도 유지"]').count(),1);
+  assert.equal(await panel.locator('input[role="switch"][aria-label="온도 유지"]').count(),0);
   // Dashboard counts use the same accepted records as learning analysis. Related: panel.js.
   await page.evaluate(()=>{
     window.panel.learningData={curves:{WARM_HEATING:{accepted:6,rejected:99},COOLING:{accepted:0,rejected:20}}};
@@ -167,7 +193,17 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.doesNotMatch(await sum.textContent(),/최근 오차 보정/);
   assert.match(await sum.textContent(),/최종 예상 Peak23\.9 °C/);
   assert.match(await sum.textContent(),/해당 기온의 정확도는 미검증/);
+  // Preserve legacy records and convert signed common curve deltas. Related: panel.js.
+  assert.doesNotMatch(await sum.textContent(),/공통 곡선 보정/);
+  await page.evaluate(()=>{
+    const forecast=window.hass.states["climate.room"].attributes.off_prediction.peak_forecast;
+    Object.assign(forecast,{base_residual:1.205,common_curve_minutes:45,common_curve_correction:-.205,
+      common_curve_samples:21,common_curve_actual_rise:0,common_curve_expected_rise:.205});
+    window.panel.hass={...window.hass};
+  });
+  assert.match(await sum.textContent(),/공통 곡선 보정 \(45분\)-0\.205 °C/);
   await page.evaluate(()=>{window.hass.config.unit_system.temperature="°F";window.panel.hass={...window.hass};});
+  assert.match(await sum.textContent(),/-0\.369 °F/);
   assert.match(await sum.textContent(),/75\.0 °F/);
   assert.match(await sum.textContent(),/-0\.4 °F/);
   await page.evaluate(()=>{window.hass.config.unit_system.temperature="°C";window.panel.hass={...window.hass};});
