@@ -182,7 +182,9 @@ const path = require("node:path");
     assert.match(await graph.locator(".graph-detail").textContent(),/이전 회차 확정 예상 Peak 23\.20 °C \(가동합산 모델\)/);
     const info=panel.locator(".prediction-evidence");
     assert.equal(await info.locator("h2").textContent(),"마지막 난방 예약");
-    assert.doesNotMatch(await info.textContent(),/재확인|연장/);
+    // Missing legacy evidence must never appear as a measured zero grant. Related: panel.js.
+    assert.match(await info.textContent(),/기록 없음/);
+    assert.doesNotMatch(await info.textContent(),/재확인|이번 \d|누적 \d/);
     assert.match(await info.textContent(),/40.0분/);
     const frozen=await graph.locator('[data-series="cooling-prediction"]').getAttribute("d");
     // A live ON assessment must not redraw the saved cooling trajectory. Related: panel.js.

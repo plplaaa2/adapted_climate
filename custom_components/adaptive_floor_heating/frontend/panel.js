@@ -1556,11 +1556,16 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     details.replaceChildren();
     const minutes = value => numeric(value) ? `${value.toFixed(1)}${english?" min":"분"}` : "해당 없음";
     const shownReservation = heating ? activeReservation : reservation;
-    details.parentElement.hidden = !shownReservation;
+    const decisionHistory=this.reservationEvidence(support);
+    details.parentElement.hidden = !shownReservation && !decisionHistory.available;
     for (const [label,value] of shownReservation ? [["예상 총 가동시간",minutes(shownReservation.planned_minutes)],["예정 종료",formatTimestamp(shownReservation.planned_off_at)]] : []) {
       const term=document.createElement("dt"),valueNode=document.createElement("dd");term.textContent=label;valueNode.textContent=value;details.append(term,valueNode);
     }
     // Reuse analysis values without recalculating a forecast. Related: predictive_off_control.py, panel.en.js.
+    for(const [label,value] of decisionHistory.rows){
+      const dt=document.createElement("dt"),dd=document.createElement("dd");
+      dt.textContent=label;dd.textContent=value;details.append(dt,dd);
+    }
     const dashboard = this.shadowRoot.querySelector("#dashboard");
     // Mirror both analysis fields, including unavailable states. Related: sensor.py, test_sensor_frontend.cjs.
     dashboard.querySelector(".forecast-status").textContent = root.querySelector('[data-prediction="status"]').textContent;
@@ -1582,6 +1587,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     } else if (heating && numeric(plannedMinutes)) {
       appendRow("예상 총 가동시간",root.querySelector('[data-prediction="live-runtime"]').textContent);
     }
+    if(!unavailable && (shownReservation || decisionHistory.available))appendRow(english?"Latest reservation change":"최근 예약 변경",decisionHistory.latest);
     if (currentBreakdown) {
       for (const term of sumBox.querySelectorAll("dt")) appendRow(term.textContent,term.nextElementSibling.textContent);
     } else if (!unavailable) {
@@ -1740,6 +1746,45 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     }
   }
 
+  // Render only recorded cycle evidence; never infer missing grants or join unrelated rounds.
+  // Related: runtime.py, extension_history.py, test_cycle_analysis_frontend.cjs.
+  reservationEvidence(control) {
+    const en=/^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
+    const tr=(ko,eng)=>en?eng:ko, missing=tr("기록 없음","No record");
+    const minutes=value=>Number.isFinite(value)?`${value.toFixed(1)}${en?" min":"분"}`:missing;
+    const labels={SUNRISE_REPRICED:["일출 절약 재산정","Sunrise savings reprice"],SUNRISE_REPRICE_REJECTED:["재산정 보류","Reprice rejected"],
+      RESERVATION_CREATED:["예약 생성","Reservation created"],TARGET_CHANGED:["목표온도 변경","Target changed"],MODE_CHANGED:["운전 모드 변경","Mode changed"],
+      PRESET_CHANGED:["프리셋 변경","Preset changed"],DYNAMIC_EXTENSION:["동적 역산 연장","Dynamic extension"],COMMON_LAG_EXTENSION:["공통곡선 지연 연장","Common curve extension"],
+      BUDGET_EXTENSION:["예측 미달 연장","Forecast shortfall extension"],NOT_DUE:["재검토 시각 전","Not due"],NO_NEW_INTERVAL:["새 측정 구간 없음","No new interval"],
+      NO_NEW_REPORT:["새 측정값 없음","No new report"],NO_DEFICIT:["예상 온도 부족 없음","No peak deficit"],STALE_REPORT:["온도 측정값 오래됨","Stale temperature report"],
+      MISSING_INTERVAL:["측정 구간 누락","Missing interval"],TOO_FEW_COMMON_SAMPLES:["공통곡선 표본 부족","Insufficient common samples"],
+      COMMON_EVIDENCE_UNAVAILABLE:["공통곡선 근거 부족","Common evidence unavailable"],OUTSIDE_REVIEW_WINDOW:["연장 검토 구간 전후","Outside review window"],
+      PREDICTION_NOT_REVIEWED:["예측 검토 미실시","Prediction not reviewed"],MAXIMUM_RUNTIME_LIMIT:["최대 가동시간 제한","Maximum runtime limit"]};
+    const reason=value=>typeof value==="string"?(labels[value]?tr(...labels[value]):`${tr("기타 사유","Other reason")} (${value})`):missing;
+    const history=control?.extension_history, reviews=Array.isArray(history?.reviews)?history.reviews.filter(row=>row && typeof row==="object"):[];
+    const changes=reviews.flatMap(row=>Array.isArray(row.plan_changes)?row.plan_changes:[]);
+    if(history?.cycle_id)for(const event of this.operationEvents || []){
+      if(event.kind==="off_plan_change" && Array.isArray(event.data?.changes))for(const change of event.data.changes){
+        if(change?.cycle_id===history.cycle_id && Number.isFinite(change.at) && change.at>=history.started_at)changes.push(change);
+      }
+    }
+    const unique=[...new Map(changes.filter(row=>row && typeof row==="object").map(row=>[JSON.stringify(row),row])).values()]
+      .sort((a,b)=>(a.at??0)-(b.at??0));
+    const planText=value=>value===null?tr("예약 없음","No reservation"):minutes(value?.planned_minutes);
+    const changeText=row=>`${planText(row.before)} → ${planText(row.after)} · ${reason(row.reason)}`;
+    const latest=unique.length?changeText(unique.at(-1)):missing;
+    const rows=[[tr("최근 예약 변경","Latest reservation change"),latest]];
+    const stamp=value=>Number.isFinite(value)?new Date(value*1000).toLocaleString(this._hass?.locale?.language || (en?"en":"ko"),
+      {timeZone:this._hass?.config?.time_zone}):missing;
+    for(const change of unique.slice(-12))rows.push([`${tr("예약 변경","Reservation change")} · ${stamp(change.at)}`,changeText(change)]);
+    for(const review of reviews.slice(-12))rows.push([`${tr("연장 검토","Extension review")} · ${stamp(review.at)}`,
+      `${reason(review.reason)} · ${tr("이번","This review")} ${minutes(review.granted_minutes)} / ${tr("누적","Total")} ${minutes(review.extension_minutes)} · ${minutes(review.previous_plan)} → ${minutes(review.planned_minutes)}`]);
+    if(!reviews.length)rows.push([tr("연장 검토 이력","Extension reviews"),missing]);
+    if(reviews.length>12 || unique.length>12 || history?.dropped)rows.push([tr("표시 범위","Displayed history"),
+      `${tr("각 최근 12건","Latest 12 of each")} · ${tr("이전 요약 제외","Older reviews dropped")} ${history?.dropped ?? 0}`]);
+    return {available:reviews.length>0 || unique.length>0,latest,rows};
+  }
+
   // Build saved stop fields for every cycle view. Related: runtime.py, storage.py, test_cycle_frontend.cjs.
   predictionStopRows(record, unit) {
     const english=/^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
@@ -1781,6 +1826,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       row("공통곡선 대비 부족","Common curve lag",delta(control.common_gap));
       row("공통곡선 누적 연장","Common curve extension",minutes(control.common_extension));
       row("동적 역산 누적 연장","Dynamic extension",minutes(control.dynamic_extension));
+      for(const [label,value] of this.reservationEvidence(control).rows)list.push([null,label,value]);
       row("예상 미달","Peak deficit",delta(control.peak_deficit));
       if(numeric(control.workday_target))row("출근 전 목표","Workday peak",temperature(control.workday_target));
       if(numeric(control.normal_target))row("일반 목표","Regular peak",temperature(control.normal_target));
@@ -3452,6 +3498,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       this.historyStart = start;
       this.historyEnd = end;
       this.operationEvents = operationHistory?.events || [];
+      // Refresh reservation evidence after its cycle-matched events arrive. Related: reservationEvidence().
+      const selected=this.selectedState();
+      this.renderPrediction(selected,!selected || ["unavailable","unknown"].includes(selected.state),this._hass?.config?.unit_system?.temperature || "°C");
       this.historyRows = this.decodeHistory(response?.[entry.entity_id] || [], start, end,
         heaterIds.map(id => response?.[id] || []), this.operationEvents);
       this.historyStatus = this.historyRows.length ? "ready" : "empty";

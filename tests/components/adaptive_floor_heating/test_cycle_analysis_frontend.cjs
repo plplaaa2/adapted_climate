@@ -134,6 +134,30 @@ const assert=require("node:assert/strict"),path=require("node:path");
     assert.deepEqual(events[1].data,cycle.analysis.start_trace);
     assert.deepEqual(events[2].data.start_result,cycle.analysis.start_result);
     const extension=await page.evaluate(()=>window.extensionHistory);
+    // Render recorded grants, missing legacy values and cycle-matched changes. Related: panel.js reservationEvidence.
+    const evidence=await page.evaluate(()=>{
+      const control={extension_history:window.extensionHistory};
+      const saved=window.panel.operationEvents;
+      window.panel.operationEvents=[{kind:"off_plan_change",data:{changes:[
+        {cycle_id:"unrelated",at:3000,reason:"TARGET_CHANGED",before:{planned_minutes:99},after:null},
+        {cycle_id:window.extensionHistory.cycle_id,at:3001,reason:"TARGET_CHANGED",before:{planned_minutes:51},after:null}
+      ]}}];
+      const result=window.panel.reservationEvidence(control);
+      const integrated=window.panel.predictionStopRows({off_control:control},"°C");
+      const empty=window.panel.reservationEvidence({});
+      const language=window.panel._hass.language;
+      window.panel._hass.language="en";
+      const english=window.panel.reservationEvidence(control);
+      window.panel._hass.language=language;
+      window.panel.operationEvents=saved;
+      return {result,integrated,empty,english};
+    });
+    assert.match(evidence.result.latest,/51\.0분 → 예약 없음/);
+    assert.ok(!JSON.stringify(evidence.result).includes("99.0"));
+    assert.ok(evidence.integrated.some(row=>String(row[1]).includes("연장 검토")));
+    assert.ok(JSON.stringify(evidence.result).includes("이번 5.0분"));
+    assert.equal(evidence.empty.latest,"기록 없음");
+    assert.match(evidence.english.latest,/No reservation/);
     assert.equal(await page.evaluate(()=>window.exports[0].data.climate.attributes.departure_observation_history.history.length),30);
     assert.equal(await page.evaluate(()=>window.exports[1].data.climate.attributes.departure_observation_history.history.length),30);
     // Do not drop past saving/observation values already supplied by Recorder. Related: runtime.py, panel.js.
