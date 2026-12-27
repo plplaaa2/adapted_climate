@@ -18,6 +18,43 @@ from custom_components.adaptive_floor_heating.curve_storage import (
 
 
 class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
+    # Retain review evidence through SQLite reopen and raw expiry. Related: extension_history.py, runtime.py.
+    @patch("custom_components.adaptive_floor_heating.curve_storage.RAW_RETENTION_DAYS", 14)
+    async def test_extension_reviews_survive_reopen_and_raw_expiry(self):
+        from test_extension_history import example_history
+
+        start = datetime.now(UTC).timestamp() - 7200
+        history = example_history()
+        history.update(cycle_id="extension-cycle", started_at=start)
+        result = CurveResult(
+            "extension-cycle", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+            "PEAK_CONFIRMED", "AUTO", start, start+3060, start+3600, start+3900,
+            {0: .1, 1: .1}, .2, None, start_temperature=22.6,
+            off_temperature=22.9, peak_temperature=23.5, target_peak_temperature=23.5)
+        comparison = dict(off_at=result.off_at, actual_peak=23.5, predictions={"curve": 23.4},
+                          errors={"curve": -.1}, off_model="hybrid",
+                          off_control=dict(action="extend_plan", extension_history=history))
+        await self.store.save(result, comparison)
+        interrupted = replace(result, cycle_id="interrupted-extension", invalid_reason="INCOMPLETE_PEAK",
+                              end_reason="NEXT_ON_BEFORE_PEAK", peak_at=None, peak_temperature=None)
+        await self.store.save(interrupted, dict(off_at=result.off_at, off_snapshot=comparison))
+        event = dict(cycle_id=history["cycle_id"], started_at=start, review=history["reviews"][0])
+        await self.store.save_operation_history([("off_extension_review", result.off_at, event)])
+        await self.store.open()
+        events = await self.store.read_operation_history(start, start+4000)
+        self.assertEqual(events[0]["data"], event)
+        for expired in (False, True):
+            if expired:
+                await self.store.cleanup(now=datetime.fromtimestamp(start+4000, UTC) + timedelta(days=15))
+                await self.store.open()
+            rows = {row["id"]: row for row in (await self.store.read_cycles())["cycles"]}
+            self.assertEqual(rows[result.cycle_id]["analysis"]["prediction_comparison"]["off_control"]
+                             ["extension_history"], history)
+            self.assertEqual(rows[interrupted.cycle_id]["analysis"]["off_snapshot"]["off_control"]
+                             ["extension_history"], history)
+            if expired:
+                self.assertEqual(rows[result.cycle_id]["raw_status"], "expired")
+
     # Pair a real OFF with the same cooling record and restore only accepted data.
     # Related: curve_storage.py, departure_cooling.py.
     async def test_morning_holds_reload_and_reset(self):

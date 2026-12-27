@@ -1006,7 +1006,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             r.evaluate()
         self.assertEqual(r.runtime_off_plan["planned_minutes"],60)
         self.assertEqual(r.heating_prediction_info,{"model":"runtime"})
-        self.assertEqual(r.hybrid_control_support,{"action":"keep_plan"})
+        self.assertEqual({key: value for key, value in r.hybrid_control_support.items()
+                          if key != "extension_history"}, {"action":"keep_plan"})
+        self.assertNotEqual(r.hybrid_control_support["extension_history"]["reviews"][-1]["status"], "applied")
         self.assertNotEqual(r.morning_plan.get("status"),"broken")
 
     # Preserve general-stop diagnostics without using them for feedback. Related: storage.py, panel.js.
@@ -3456,21 +3458,113 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r._maximum_on_deadline = now + 90
         self.assertAlmostEqual(grant(), 1.5)
         r._maximum_on_deadline = now + 900
-        with patch.object(r, "_hybrid_peak", return_value=(forecast, 6)), patch("time.time") as clock:
+        r.controller.mode = "auto"
+        with patch.object(r, "_hybrid_peak", return_value=(forecast, 6)), patch("time.time") as clock, \
+                patch.object(r, "_queue_operation") as queue:
             for step, minutes in enumerate((51, 53, 53)):
-                offset = (0, 300, 420)[step]
+                offset = (0, 300, 421)[step]
                 clock.return_value = wall + offset
                 r.temperature_last_reported = datetime.fromtimestamp(wall + offset, UTC)
                 if step == 1:
                     cycle.heating_buckets[9] = 0
                     forecast["predicted_peak"] = 23.64
                 result = r._apply_curve_prediction(Decision(True, "HEATING"), now+offset)
+                r._record_extension_review(result, now+offset, wall+offset)
+                r._record_extension_review(result, now+offset+.01, wall+offset+.01)
                 self.assertAlmostEqual(plan["planned_minutes"], minutes)
                 self.assertEqual(result.state, "PREDICTIVE_OFF" if step == 2 else "HEATING")
                 self.assertTrue(_valid_off_control(r.hybrid_control_support))
                 self.assertAlmostEqual(_decode_runtime_off_plan(plan)["dynamic_extension"], minutes-46)
                 self.assertIsNone(_decode_runtime_off_plan(dict(plan, dynamic_extension=100)))
+            rows = r.hybrid_control_support["extension_history"]["reviews"]
+            self.assertEqual(len(rows), 3)
+            for key, expected in (("granted_minutes", [5, 2, 0]),
+                                  ("dynamic_extension_minutes", [5, 7, 7]), ("planned_minutes", [51, 53, 53])):
+                for row, number in zip(rows, expected):
+                    self.assertAlmostEqual(row[key], number)
+            self.assertEqual([row["reason"] for row in rows], ["DYNAMIC_EXTENSION", "DYNAMIC_EXTENSION", "NO_NEW_INTERVAL"])
+            self.assertAlmostEqual(rows[0]["required_rise"], rows[0]["curve_rise"] + rows[0]["deficit"])
+            self.assertTrue(rows[0]["curve_points"])
+            self.assertEqual([call.args[0] for call in queue.call_args_list], ["off_extension_review"] * 3)
+            # A restored diagnostic history deduplicates the same review without affecting the reservation.
+            from custom_components.adaptive_floor_heating.extension_history import ExtensionHistory
+            from custom_components.adaptive_floor_heating.storage import decode_state
+            restored = decode_state(r.snapshot())["operating_state"]
+            r._extension_history = ExtensionHistory(restored["extension_history"])
+            r._record_extension_review(result, now+421, wall+421)
+            self.assertEqual(queue.call_count, 3)
+            self.assertAlmostEqual(restored["runtime_off_plan"]["dynamic_extension"], 7)
+            result = r._apply_curve_prediction(Decision(True, "HEATING"), now+422)
+            r._record_extension_review(result, now+422, wall+422)
+            blocked = r._extension_history.snapshot()["reviews"][-1]
+            self.assertEqual(blocked["status"], "blocked")
+            self.assertEqual(blocked["dynamic_reason"], "NO_NEW_INTERVAL")
+            self.assertEqual(blocked["granted_minutes"], 0)
         r.curve_store = None
+
+    # Exercise final command freezing and delayed confirmation with virtual switches. Related: runtime.py, storage.py.
+    async def test_extension_evidence_final_stop_and_write_failure(self):
+        import time
+        from copy import deepcopy
+        from custom_components.adaptive_floor_heating.storage import decode_state
+
+        await self.start_heating()
+        r = self.runtime
+        r.controller.mode = "auto"
+        with patch.object(r, "_queue_operation", side_effect=OSError("test write failure")), \
+                self.assertLogs("custom_components.adaptive_floor_heating.runtime", level="WARNING"):
+            r.evaluate()
+        self.assertTrue(r.decision.heating)
+        self.assertFalse(r.controller.faults)
+        self.assertTrue(r.actuator.desired)
+        async def failed_write():
+            raise OSError("test asynchronous write failure")
+        with self.assertLogs("custom_components.adaptive_floor_heating.runtime", level="WARNING"):
+            r._track_operation(failed_write())
+            await self.settle()
+        self.assertTrue(r.decision.heating)
+        self.assertFalse(r.controller.faults)
+        with patch.object(r._extension_history, "append", side_effect=ValueError("test damaged evidence")), \
+                self.assertLogs("custom_components.adaptive_floor_heating.runtime", level="WARNING"):
+            r.evaluate()
+        self.assertTrue(r.decision.heating)
+        self.assertFalse(r.controller.faults)
+        self.confirm_commands = False
+        r.controller.temperature = r.controller.stop_target() + .1
+        r._next_sensor_check = self.hass.loop.time() + 300
+        r.evaluate()
+        self.assertEqual(r.decision.state, "IDLE")
+        frozen = deepcopy(r._predictive_stop.forecast["off_control"]["extension_history"])
+        self.assertEqual(frozen["reviews"][-1]["decision"], "IDLE")
+        self.assertEqual(frozen["reviews"][-1]["command"], "off")
+        self.assertEqual(decode_state(r.snapshot())["operating_state"]["predictive_stop"]
+                         ["forecast"]["off_control"]["extension_history"], frozen)
+        await self.settle()
+        r.evaluate()
+        self.assertEqual(r._extension_history.snapshot(), frozen)
+        self.write("switch.heater", "off")
+        await self.settle()
+        self.assertEqual(r.last_off_prediction["off_control"]["extension_history"], frozen)
+        self.assertEqual(decode_state(r.snapshot())["last_off_prediction"]["off_control"]["extension_history"], frozen)
+        off_at = r.last_off_prediction["off_at"]
+        r._record_peak_comparison(23.5, off_at, off_at+300, completed_at=time.time()+600)
+        self.assertEqual(r.last_peak_comparison["off_control"]["extension_history"], frozen)
+
+    # Restore evidence independently of startup heater reconciliation. Related: extension_history.py, storage.py.
+    async def test_extension_evidence_restarts_and_clears_on_reset(self):
+        from test_extension_history import example_history
+        from custom_components.adaptive_floor_heating.extension_history import ExtensionHistory
+
+        await self.start_heating()
+        history = example_history()
+        self.runtime._extension_history = ExtensionHistory(history)
+        await self.runtime._persist()
+        await self.runtime._close()
+        self.runtime = self.make_runtime()
+        await self.runtime.async_start()
+        self.assertEqual(self.runtime._extension_history.snapshot(), history)
+        await self.runtime._finish_learning_reset()
+        self.assertIsNone(self.runtime._extension_history.snapshot())
 
     # Keep the scheduled action while freezing the corrected forecast. Related: predictive_off_control.py, runtime.py.
     async def test_corrected_hybrid_at_runtime_cutoff(self):

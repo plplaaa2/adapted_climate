@@ -5,6 +5,7 @@ import logging
 from math import isfinite
 from typing import Any
 from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, valid_forecast
+from .extension_history import restored_extension_history, valid_extension_history
 
 from .const import (
     DEFAULT_HOME_TEMPERATURE, DEFAULT_PREDICTION_MODE, DOMAIN, LATCHED_FAULTS,
@@ -68,7 +69,8 @@ def _valid_off_control(value) -> bool:
     extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining",
                  "peak_deficit", "early_minimum_minutes", "common_gap", "common_extension", "dynamic_extension"}
     return (isinstance(value, dict)
-            and required <= set(value) <= required | optional | extension | goals | {"automatic_saving"}
+            and required <= set(value) <= required | optional | extension | goals | {"automatic_saving", "extension_history"}
+            and ("extension_history" not in value or valid_extension_history(value["extension_history"]))
             and (not goals.intersection(value) or (goals <= value.keys()
                  and all(type(value[k]) in (float, int) and isfinite(value[k]) for k in goals)
                  and -10 <= value["workday_target"] <= value["normal_target"] <= 50))
@@ -85,6 +87,18 @@ def _valid_off_control(value) -> bool:
             and (value["planned_minutes"] is None or (
                 type(value["planned_minutes"]) in (int, float)
                 and isfinite(value["planned_minutes"]) and value["planned_minutes"] > 0)))
+
+
+# Corrupt optional evidence must not invalidate intent or reservations. Related: extension_history.py, runtime.py.
+def _restore_extension_evidence(record):
+    if not isinstance(record, dict) or not isinstance(record.get("off_control"), dict):
+        return record
+    control = record["off_control"]
+    if "extension_history" not in control or valid_extension_history(control["extension_history"]):
+        return record
+    restored = dict(record)
+    restored["off_control"] = {key: value for key, value in control.items() if key != "extension_history"}
+    return restored
 
 
 def _restore_hybrid_summary(record: dict) -> None:
@@ -133,6 +147,7 @@ def _valid_diagnostic_forecast(value: Any) -> bool:
 
 def _decode_off_prediction(data: Any) -> dict | None:
     """Discard corrupt historical diagnostics without resetting valid heating intent."""
+    data = _restore_extension_evidence(data)
     if data is None:
         return None
     if (isinstance(data, dict)
@@ -317,7 +332,7 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     if limits is not None:
         restored["runtime_shutdown_limits"] = dict(limits)
     if "stop_forecast" in data:
-        restored["stop_forecast"] = dict(data["stop_forecast"])
+        restored["stop_forecast"] = dict(_restore_extension_evidence(data["stop_forecast"]))
     if data.get("sunrise_anticipated") is True:
         restored["sunrise_anticipated"] = True
     if data.get("sunrise_no_extension") is True:
@@ -353,7 +368,7 @@ def _decode_predictive_stop(data: Any) -> dict | None:
                                           or not isfinite(response) or not 0 < response <= 720))):
         return None
     return {
-        "cycle_id": cycle_id, "target": float(target), "forecast": dict(forecast),
+        "cycle_id": cycle_id, "target": float(target), "forecast": dict(_restore_extension_evidence(forecast)),
         "sunrise_saving": sunrise_saving,
         "sunrise_response_minutes": float(response) if response is not None else None,
     }
@@ -388,6 +403,7 @@ def _decode_operating_state(data: Any) -> dict | None:
         "runtime_off_started_at": wall("runtime_off_started_at"),
         "runtime_off_planned_at": wall("runtime_off_planned_at"),
         "runtime_off_plan": _decode_runtime_off_plan(data.get("runtime_off_plan")),
+        "extension_history": restored_extension_history(data.get("extension_history")),
         "off_transition_pending": data.get("off_transition_pending") is True,
         "held_on": data.get("held_on") is True,
         "predictive_stop": _decode_predictive_stop(data.get("predictive_stop")),
@@ -416,7 +432,7 @@ def decode_state(
     prediction_on = data.get("prediction_on")
     if prediction_on is None:
         prediction_on = prediction_mode != "eco"
-    comparison = data.get("last_peak_comparison")
+    comparison = _restore_extension_evidence(data.get("last_peak_comparison"))
     if comparison is not None:
         if (not isinstance(comparison, dict)
                 or not {"actual_peak", "predictions", "errors"}.issubset(comparison)
