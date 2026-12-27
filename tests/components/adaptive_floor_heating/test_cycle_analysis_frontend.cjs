@@ -58,6 +58,8 @@ const assert=require("node:assert/strict"),path=require("node:path");
           // Exercise both exports without dispatching commands. Related: runtime.py, frontend/panel.js.
           if(query.type==="adaptive_floor_heating/operation_history")return {status:"ready",events:window.onEvents};
           if(query.type==="adaptive_floor_heating/curve_memory")return {status:"ready",curves};
+          // Keep the independent cooling chart outside full cycle-query assertions. Related: panel.js.
+          if(query.type==="adaptive_floor_heating/cooling_chart")return {status:"unavailable"};
           window.calls.push(query);
           if(window.fail)throw Error("unauthorized");if(window.unavailable)return {status:"unavailable",cycles:[]};
           if(window.hold)return new Promise(resolve=>window.pending.push({query,resolve}));

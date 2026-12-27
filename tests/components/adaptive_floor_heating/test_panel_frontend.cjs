@@ -428,7 +428,8 @@ const fs = require("node:fs");
     assert.match(await panel.locator(".notice").textContent(), /불러올 수 없습니다/);
     await page.evaluate(() => window.panel.remove());
     assert.equal(await page.evaluate(() => window.unsubscribed), 2);
-    assert.equal(await page.evaluate(() => window.commands.every(command => ["config/entity_registry/list","history/history_during_period","adaptive_floor_heating/curve_memory","adaptive_floor_heating/curve_cycles"].includes(command))), true);
+    // Include the existing independent read-only cooling chart endpoint. Related: panel.js.
+    assert.equal(await page.evaluate(() => window.commands.every(command => ["config/entity_registry/list","history/history_during_period","adaptive_floor_heating/curve_memory","adaptive_floor_heating/curve_cycles","adaptive_floor_heating/cooling_chart"].includes(command))), true);
     assert.deepEqual(errors, []);
     console.log("PASS: room selection/state/rename, pending semantics, unit display, Climate service targets, draft preservation, range/empty validation, busy/double-click guard, rejection recovery, dashboard controls, unavailable guard, reconnect, cleanup, tabs and responsive layout.");
   } finally { await browser.close(); }

@@ -987,6 +987,9 @@ class HeatingRuntime(PredictiveOffControl):
                             "runtime_curve_range": live_forecast.get("runtime_curve_range"),
                             "runtime_extrapolated": live_forecast.get("runtime_extrapolated"),
                         }
+                        # Freeze the measured ON baseline with this OFF record. Related: storage.py, frontend/panel.js.
+                        if cycle is not None and cycle.baseline is not None:
+                            self.last_off_prediction["heating_start_temperature"] = cycle.baseline
                         if self.controller.mode == "auto":
                             control = live_forecast.get("off_control")
                             if control is None:

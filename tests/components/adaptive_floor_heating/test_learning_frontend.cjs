@@ -41,6 +41,8 @@ const assert=require("node:assert/strict");const path=require("node:path");
         ];
         if(request.type==="history/history_during_period")return {};
         if(request.type==="adaptive_floor_heating/curve_cycles")return {status:"ready",cycles:[],total:0};
+        // Isolate curve-memory refresh promises from the independent cooling read. Related: panel.js.
+        if(request.type==="adaptive_floor_heating/cooling_chart")return {status:"unavailable"};
         window.requests.push(request);
         if(window.failApi)throw Error("unauthorized");
         if(window.holdApi)return await new Promise(resolve=>window.pending.push(resolve));
