@@ -698,6 +698,7 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         plan_end = wall_now + 1200.0
         self.hass.saved["adaptive_floor_heating.room2.runtime"] = {
             "schema_version": 1, "mode": "auto", "target": 23.0, "faults": [], "preset": "home",
+            "sunrise_enabled": True,
             "operating_state": {
                 "actuator_observed": True,
                 "actuator_changed_at": plan_start,
@@ -715,6 +716,12 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
                     "planned_off_at": plan_end,
                     "off_learning_source": "global",
                     "outdoor_temperature": 5.0,
+                    "sunrise_anticipated": True,
+                    "sunrise_no_extension": True,
+                    "sunrise_prior_extension": 2.0,
+                    "stop_forecast": {"model":"curve", "predicted_peak":23.2,
+                        "generated_at":wall_now-10, "off_control":{"action":"plan_off",
+                            "comparable_cycles":0,"planned_minutes":30.0,"forecast_available":False}},
                 },
                 "off_transition_pending": False,
                 "predictive_stop": None,
@@ -733,6 +740,10 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(on_resumed.runtime_off_plan["original_planned_minutes"], 27.0)
         self.assertEqual(on_resumed.runtime_off_plan["extension_minutes"], 3.0)
         self.assertEqual(on_resumed.runtime_off_plan["extension_check"], wall_now - 10)
+        self.assertTrue(on_resumed.runtime_off_plan["sunrise_anticipated"])
+        self.assertTrue(on_resumed.runtime_off_plan["sunrise_no_extension"])
+        self.assertEqual(on_resumed.runtime_off_plan["sunrise_prior_extension"], 2.0)
+        self.assertTrue(on_resumed.sunrise_control_active)
         self.assertTrue(on_resumed.controller.startup_off_seen)
         # Advancing to planned_off_at triggers PREDICTIVE_OFF and stops heating.
         cutoff_mono = on_resumed._runtime_off_planned_at + 1.0
@@ -741,6 +752,8 @@ class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(on_resumed.decision.state, "PREDICTIVE_OFF")
         await self.settle()
         self.assertFalse(on_resumed.actuator.observed)
+        self.assertEqual(on_resumed.last_off_prediction["predictions"]["curve"], 23.2)
+        self.assertEqual(on_resumed.last_off_prediction["off_control"]["action"], "plan_off")
         self.assertEqual(on_resumed.decision.state, "WAIT_MIN_OFF")
         await on_resumed._close()
 

@@ -162,6 +162,27 @@ def boundary_modules():
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    # Distinguish morning starts from afternoon heating. Related: runtime.py, curve_tracker.py.
+    async def test_post_sunrise_heating_uses_same_day(self):
+        from custom_components.adaptive_floor_heating.curve_storage import CurveStore
+        store = object.__new__(CurveStore)
+        store.heating_metrics = {"mean_absolute_peak_error": .3}
+        self.runtime.curve_store = store
+        self.runtime._off_predictions = {"curve": 24}
+        rise = datetime(2026, 12, 25, 7, tzinfo=UTC)
+        tomorrow = rise + timedelta(days=1)
+        self.states["sun.sun"] = SimpleNamespace(state="above_horizon", attributes={
+            "next_rising": tomorrow.isoformat()})
+        solar = SimpleNamespace(get_astral_event_date=lambda *_: rise)
+        with patch.dict(sys.modules, {"homeassistant.helpers.sun": solar}):
+            for hours, expected in [(1, rise), (4, tomorrow)]:
+                start = rise.timestamp() + hours * 3600
+                self.runtime.curve_tracker.cycle = SimpleNamespace(started_at=start)
+                self.assertEqual(self.runtime._sunrise_peak_baseline(start + 3000)["sunrise_at"],
+                                 expected.timestamp())
+        self.runtime.curve_tracker.cycle = None
+        self.runtime.curve_store = None
+
     # Freeze the same recent MAE displayed in diagnostics; related: curve_storage.py.
     async def test_sunrise_observation_policy_mae_boundary_and_missing_evidence(self):
         from custom_components.adaptive_floor_heating.curve_storage import CurveStore
@@ -848,6 +869,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(saving.is_on)
         self.assertEqual(self.runtime._morning_plan(0)["status"], "disabled")
 
+    # Report simultaneous learning failures across readiness sensors. Related: runtime.py.
+    async def test_readiness_reports_independent_learning_failures(self):
+        runtime = self.runtime
+        runtime._learning_reset_pending = True
+        runtime._curve_storage_failed = True
+        for key in ("predictive_on_ready", "predictive_off_ready", "sunrise_saving_ready"):
+            with self.subTest(key=key):
+                ready, attributes = runtime.prediction_readiness(key)
+                self.assertFalse(ready)
+                self.assertEqual(attributes["reason"], "learning_unavailable")
+                self.assertIn("learning_reset_pending", attributes["learning_problems"])
+                self.assertIn("learning_storage_failed", attributes["learning_problems"])
+
     # Validate the inclusive start and exclusive end. Related: runtime.py, controller.py.
     async def test_saving_daylight_offsets(self):
         r = self.runtime
@@ -864,6 +898,222 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(r._saving_daylight(rise.timestamp() + 34800))
             events["sunset"] = None
             self.assertFalse(r._saving_daylight(rise.timestamp() + 7200))
+
+    # Check future saving boundaries independently of current sun state; related: runtime.py.
+    async def test_future_saving_window_overlap(self):
+        r = self.runtime
+        r.sunrise_enabled = True
+        r.controller.settings = replace(r.controller.settings, sunrise_delay_minutes=10, sunset_advance_minutes=20)
+        rise = datetime(2026, 1, 1, 7, tzinfo=UTC)
+        solar = SimpleNamespace(get_astral_event_date=lambda _, event, day: (
+            datetime.combine(day, rise.time(), tzinfo=UTC) + timedelta(hours=10 if event == "sunset" else 0)))
+        with patch.dict(sys.modules, {"homeassistant.helpers.sun": solar}):
+            start = rise.timestamp()
+            self.assertFalse(r._saving_window_overlaps(start, start + 599))
+            self.assertTrue(r._saving_window_overlaps(start, start + 600))
+            self.assertFalse(r._saving_window_overlaps(start + 34800, start + 36000))
+            r.sunrise_enabled = False
+            self.assertFalse(r._saving_window_overlaps(start, start + 3600))
+
+    # Reprice before the actual daylight boundary and preserve the plan across decoding.
+    # Related: runtime.py, predictive_off_control.py, storage.py.
+    async def test_anticipated_sunrise_reprices_and_restores_reservation(self):
+        import time
+        from custom_components.adaptive_floor_heating.storage import _decode_runtime_off_plan
+
+        await self.start_heating()
+        r = self.runtime
+        r.controller.mode = "auto"
+        r.sunrise_enabled = True
+        decisions = []
+        def forecast(model, decision, now):
+            decisions.append(r.sunrise_control_active)
+            minutes = 30 if r.sunrise_control_active else 60
+            if r.runtime_off_plan is None:
+                r._runtime_off_started_at = r.actuator.changed_at
+                r._runtime_off_planned_at = now + minutes * 60
+                r.runtime_off_plan = {"model": "runtime", "planned_minutes": minutes,
+                                      "planned_off_at": time.time() + minutes * 60,
+                                      "off_learning_source": "global", "outdoor_temperature": None}
+            return decision
+        with patch.object(r, "_sunrise_ready", return_value=True), \
+             patch.object(r, "_saving_daylight", return_value=False), \
+             patch.object(r, "_saving_window_overlaps", return_value=True), \
+             patch.object(r, "_safe_model_prediction", side_effect=forecast):
+            r.evaluate()
+        self.assertEqual(decisions, [False, True])
+        self.assertFalse(r.sunrise_saving_active)
+        self.assertTrue(r.sunrise_control_active)
+        self.assertEqual(r.runtime_off_plan["planned_minutes"], 30)
+        self.assertTrue(_decode_runtime_off_plan(r.runtime_off_plan)["sunrise_anticipated"])
+        # An extension consumed before the overlap remains consumed after repricing.
+        r.runtime_off_plan = {"model": "runtime", "planned_minutes": 65,
+                              "planned_off_at": time.time() + 3600, "off_learning_source": "global",
+                              "outdoor_temperature": None, "original_planned_minutes": 60,
+                              "extension_minutes": 5}
+        r._runtime_off_started_at = r.actuator.changed_at
+        r._runtime_off_planned_at = self.hass.loop.time() + 3600
+        decisions.clear()
+        with patch.object(r, "_sunrise_ready", return_value=True), \
+             patch.object(r, "_saving_daylight", return_value=False), \
+             patch.object(r, "_saving_window_overlaps", return_value=True), \
+             patch.object(r, "_safe_model_prediction", side_effect=forecast):
+            r.evaluate()
+        self.assertEqual(decisions, [False, True])
+        self.assertTrue(r.runtime_off_plan["sunrise_no_extension"])
+        self.assertEqual(r.runtime_off_plan["sunrise_prior_extension"], 5)
+        self.assertTrue(_decode_runtime_off_plan(r.runtime_off_plan)["sunrise_no_extension"])
+        # If daylight begins before anticipation was possible, the same cap remains closed.
+        r.runtime_off_plan = {"model": "runtime", "planned_minutes": 65,
+                              "planned_off_at": time.time() + 3600, "off_learning_source": "global",
+                              "outdoor_temperature": None, "original_planned_minutes": 60,
+                              "extension_minutes": 5, "runtime_shutdown_limits": {"mode": "regular"}}
+        r._runtime_off_started_at = r.actuator.changed_at
+        r._runtime_off_planned_at = self.hass.loop.time() + 3600
+        with patch.object(r, "_sunrise_ready", return_value=True), \
+             patch.object(r, "_saving_daylight", return_value=True), \
+             patch.object(r, "_safe_model_prediction", side_effect=forecast):
+            r.evaluate()
+        self.assertTrue(r.sunrise_saving_active)
+        self.assertTrue(r.runtime_off_plan["sunrise_no_extension"])
+        self.assertNotIn("sunrise_anticipated", r.runtime_off_plan)
+        self.assertTrue(_decode_runtime_off_plan(r.runtime_off_plan)["sunrise_no_extension"])
+
+    # Restore displayed state as well as the reservation when repricing fails; related: runtime.py.
+    async def test_failed_sunrise_reprice_restores_diagnostics(self):
+        import time
+        await self.start_heating()
+        r = self.runtime
+        r.controller.mode, r.sunrise_enabled = "auto", True
+        def calculate(model, decision, now):
+            if r.sunrise_control_active:
+                r.heating_prediction_info = {"model":"broken"}
+                r.hybrid_control_support = {"action":"broken"}
+                r.morning_plan = {"status":"broken"}
+                return None
+            r._runtime_off_started_at = r.actuator.changed_at
+            r._runtime_off_planned_at = now + 3600
+            r.runtime_off_plan = {"model":"runtime", "planned_minutes":60, "planned_off_at":time.time()+3600}
+            r.heating_prediction_info = {"model":"runtime"}
+            r.hybrid_control_support = {"action":"keep_plan"}
+            return decision
+        with patch.object(r, "_sunrise_ready", return_value=True), \
+             patch.object(r, "_saving_daylight", return_value=False), \
+             patch.object(r, "_saving_window_overlaps", return_value=True), \
+             patch.object(r, "_safe_model_prediction", side_effect=calculate):
+            r.evaluate()
+        self.assertEqual(r.runtime_off_plan["planned_minutes"],60)
+        self.assertEqual(r.heating_prediction_info,{"model":"runtime"})
+        self.assertEqual(r.hybrid_control_support,{"action":"keep_plan"})
+        self.assertNotEqual(r.morning_plan.get("status"),"broken")
+
+    # Preserve general-stop diagnostics without using them for feedback. Related: storage.py, panel.js.
+    async def test_base_stop_diagnostic_is_retained_without_feedback(self):
+        from custom_components.adaptive_floor_heating.storage import decode_state
+        await self.start_heating()
+        r = self.runtime
+        r.controller.mode = "auto"
+        r.controller.settings = replace(r.controller.settings, minimum_on_time=0)
+        self.write("sensor.room", "21", sample=False)
+        r._next_sensor_check = 0
+        before = dict(r.prediction_bias)
+        # A stale reservation must not become the thermostat stop's control prediction.
+        import time
+        r.runtime_off_plan = {"planned_minutes":60, "planned_off_at":time.time()+3600,
+            "stop_forecast":{"model":"curve", "predicted_peak":20.2, "generated_at":time.time()-600,
+                "off_control":{"action":"plan_off", "comparable_cycles":12,
+                    "planned_minutes":60,"forecast_available":True}}}
+        r._runtime_off_started_at = r.actuator.changed_at
+        r._runtime_off_planned_at = self.hass.loop.time()+3600
+        with patch.object(r, "_hybrid_peak", return_value=({"predicted_peak": 21.4}, 12)):
+            r.evaluate()
+            await self.settle()
+        record = r.last_off_prediction
+        self.assertEqual(record["predictions"], {})
+        self.assertEqual(record["off_control"]["action"], "base_control")
+        self.assertEqual(record["diagnostic_forecast"]["predicted_peak"], 21.4)
+        self.assertEqual(record["diagnostic_forecast"]["source"], "stop_decision")
+        self.assertEqual(decode_state(r.snapshot())["last_off_prediction"], record)
+        r._record_peak_comparison(21.3, record["off_at"], record["off_at"] + 60)
+        self.assertEqual(r.last_peak_comparison["predictions"], {})
+        self.assertEqual(r.last_peak_comparison["diagnostic_forecast"]["predicted_peak"], 21.4)
+        self.assertEqual(r.prediction_bias, before)
+        self.assertEqual(decode_state(r.snapshot())["last_peak_comparison"], r.last_peak_comparison)
+
+    # Disabling saving invalidates an extended reservation while retaining consumed allowance.
+    # Related: runtime.py, storage.py, predictive_off_control.py.
+    async def test_disabling_sunrise_reprices_extended_plan(self):
+        import time
+        from custom_components.adaptive_floor_heating.storage import decode_state
+        await self.start_heating()
+        r = self.runtime
+        r.controller.mode, r.sunrise_enabled = "auto", True
+        r.runtime_off_plan = {"model":"runtime", "planned_minutes":32,
+            "original_planned_minutes":30, "extension_minutes":2, "sunrise_prior_extension":1,
+            "planned_off_at":time.time()+1800, "sunrise_anticipated":True,
+            "runtime_shutdown_limits":{"mode":"sunrise_saving"}}
+        r._runtime_off_started_at = r.actuator.changed_at
+        r._runtime_off_planned_at = self.hass.loop.time()+1800
+        r._restored_runtime_off_plan = True
+        r.set_sunrise_schedule(enabled=False)
+        self.assertIsNone(r.runtime_off_plan)
+        self.assertFalse(r.sunrise_control_active)
+        self.assertEqual(r._reprice_extension_spent,3)
+        self.assertEqual(decode_state(r.snapshot())["operating_state"]["reprice_extension_spent"],3)
+
+    # Preserve the applied daylight target for a thermostat stop; related: runtime.py, curve_tracker.py.
+    async def test_daylight_base_stop_keeps_learning_target(self):
+        await self.start_heating()
+        r = self.runtime
+        r.controller.mode, r.controller.target, r.sunrise_enabled = "auto", 23, True
+        r.controller.settings = replace(r.controller.settings, hot_tolerance=.5, minimum_on_time=0)
+        with patch.object(r, "_saving_daylight", return_value=True), \
+             patch.object(r, "_sunrise_ready", return_value=True), \
+             patch.object(r, "_sunrise_response_minutes", return_value=None), \
+             patch.object(r, "_hybrid_peak", return_value=({"predicted_peak":23.6},12)):
+            self.write("sensor.room", "23.1")
+            await self.settle()
+        self.assertEqual(r.curve_tracker.cycle.target_peak_temperature, 23)
+        self.assertTrue(r.curve_tracker.cycle.sunrise_saving)
+        self.assertEqual(r.last_off_prediction["diagnostic_forecast"]["target"], 23)
+
+    # Exercise the real runtime model when the ordinary reservation spans sunrise.
+    # Related: predictive_off_control.py, storage.py.
+    async def test_anticipated_sunrise_uses_lower_real_runtime_target(self):
+        import time
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+        await self.start_heating()
+        r = self.runtime
+        now, wall = self.hass.loop.time(), time.time()
+        r.controller.mode = "auto"
+        r.controller.target = 20
+        r.controller.settings = replace(r.controller.settings, minimum_on_time=0, hot_tolerance=.5)
+        r.actuator.changed_at = now - 3000
+        r.sunrise_enabled = True
+        self.write("sensor.room", "19.2", sample=False)
+        r._next_sensor_check = 0
+        model = CurveStandards()
+        model.load_runtime_samples([(20, .5), (40, 1.0), (60, 1.5)] * 5)
+        r.curve_store = SimpleNamespace(model=model)
+        r.curve_tracker.cycle = CurveCycle("anticipated", wall-3000, "THRESHOLD_START", "BALANCED",
+                                          "WARM_HEATING", 19, 19.2, wall, wall+300)
+        try:
+            with patch.object(r, "_sunrise_ready", return_value=True), \
+                 patch.object(r, "_saving_daylight", return_value=False), \
+                 patch.object(r, "_saving_window_overlaps", return_value=True), \
+                 patch.object(r, "_hybrid_peak", return_value=(None, 0)):
+                r.evaluate()
+                self.assertTrue(r.runtime_off_plan["sunrise_anticipated"])
+                self.assertEqual(r.runtime_off_plan["runtime_shutdown_limits"]["mode"], "sunrise_saving")
+                self.assertLess(r.runtime_off_plan["planned_minutes"], 60)
+                self.assertFalse(r.sunrise_saving_active)
+                self.assertEqual(r.decision.state, "PREDICTIVE_OFF")
+                await self.settle()
+                self.assertFalse(r.actuator.observed)
+                self.assertTrue(r.last_off_prediction["sunrise_anticipated"])
+                self.assertFalse(r.last_off_prediction["sunrise_daylight_at_decision"])
+        finally:
+            r.curve_store = None
 
     async def test_sunrise_saving_applies_daylight_stop_targets(self):
         from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
@@ -2993,7 +3243,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r._next_sensor_check = now + 300
         with patch.object(r, "_hybrid_peak", return_value=({"predicted_peak": 24}, 4)):
             r._apply_curve_prediction(Decision(True, "HEATING"), now)
-            self.assertNotIn("common_extension", r.runtime_off_plan or {})
+            # A measured lag is reviewed even without a forecast deficit (dev.101).
+            # Related: predictive_off_control.py, peak_prediction.py.
+            self.assertAlmostEqual(r.runtime_off_plan["common_extension"], 4.2)
+            self.assertAlmostEqual(r.runtime_off_plan["planned_minutes"], 25.2)
         r._runtime_off_planned_at = now
         r.runtime_off_plan = short_plan.copy()
         with patch.object(r, "_hybrid_peak", return_value=(None, 4)):
@@ -3038,6 +3291,19 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 "planned_by": "model", "accepted_cycles": 10, "correction_reduction": .05},
         }
         with patch.object(self.runtime, "_hybrid_peak", return_value=({"predicted_peak": 22.5}, 4)):
+            # A saving reprice cannot reopen the extension budget; related: storage.py.
+            self.runtime.runtime_off_plan.update(sunrise_anticipated=True, sunrise_no_extension=True,
+                                                 sunrise_prior_extension=2.0)
+            self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now)
+            self.assertAlmostEqual(self.runtime.runtime_off_plan["extension_minutes"], 2.95)
+            self.assertTrue(_decode_runtime_off_plan(self.runtime.runtime_off_plan)["sunrise_no_extension"])
+            self.runtime.runtime_off_plan["planned_minutes"] = 33
+            self.runtime.runtime_off_plan["planned_off_at"] = wall
+            self.runtime._runtime_off_planned_at = now
+            for key in ("original_planned_minutes", "extension_minutes", "extension_check"):
+                self.runtime.runtime_off_plan.pop(key, None)
+            for key in ("sunrise_anticipated", "sunrise_no_extension", "sunrise_prior_extension"):
+                del self.runtime.runtime_off_plan[key]
             result = self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now)
             self.assertTrue(result.heating)
             plan = self.runtime.runtime_off_plan
@@ -3077,6 +3343,180 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             clock.return_value = wall + 301
             self.runtime._apply_curve_prediction(Decision(True, "HEATING"), now + 301)
             self.assertEqual(self.runtime.runtime_off_plan["extension_minutes"], 10)
+
+    # Recompute the workday loss horizon at each cutoff. Related: departure_cooling.py, predictive_off_control.py.
+    async def test_workday_dynamic_peak_and_departure(self):
+        import time
+        from custom_components.adaptive_floor_heating.controller import Decision
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+        from custom_components.adaptive_floor_heating.storage import _decode_runtime_off_plan, _valid_off_control
+
+        r = self.runtime
+        await r.async_start()
+        now, wall = self.hass.loop.time(), time.time()
+        r.controller.mode = "auto"
+        r.controller.target, r.controller.temperature = 23, 22.8
+        r.controller.settings = Settings(hot_tolerance=.5, cold_tolerance=.5, minimum_on_time=0, minimum_off_time=0)
+        r.automatic_saving = r.actuator.observed = True
+        r.actuator.changed_at = r._runtime_off_started_at = now - 46*60
+        r._runtime_off_planned_at, r._maximum_on_deadline = now, now + 900
+        model = CurveStandards()
+        model.load_runtime_samples([(m, m*.03, None, wall-9000-m) for m in range(35, 70, 5)])
+        holds = [dict(completed=True, peak_confirmed=True, start=22.6, off=22.8, peak=23.5,
+                      lag=20, outdoor=-9, cooling=dict.fromkeys(range(6), -.1), target_temperature=22.8,
+                      boiler_on_seconds=m*60, hold_seconds=(m+80)*60) for m in (44, 46, 50, 52)]
+        r.curve_store = SimpleNamespace(model=model, morning_holds=holds, common_on_curve=[
+            {"index": i, "samples": 10, "observed_mean": .2} for i in range(12)])
+        cycle = r.curve_tracker.cycle = CurveCycle("act", wall-46*60, "THRESHOLD_START", "BALANCED",
+                                                   "WARM_HEATING", 22.6, 22.8, wall, wall+300)
+        cycle.heating_buckets = dict.fromkeys(range(9), 0.)
+        cycle.heating_buckets[0] = .2
+        plan = r.runtime_off_plan = dict(model="runtime", planned_minutes=46, planned_off_at=wall,
+            original_planned_minutes=41, extension_minutes=5, off_learning_source="global", outdoor_temperature=-10,
+            runtime_shutdown_limits=dict(mode="regular", source="regular", prediction_source="regular_runtime",
+                                         binding_minimum="configured_minimum", planned_by="model", accepted_cycles=12))
+        forecast = dict(outdoor_status="untrained", nearby_samples=6, duration_extrapolated=False,
+                        predicted_peak=23.)
+        with (patch.object(r, "_hybrid_peak", return_value=(forecast, 6)), patch("time.time") as clock,
+              patch.object(r, "_optional_temperature", return_value=-10),
+              patch.object(r.controller, "start_tolerance", return_value=.5)):
+            # A short remaining window caps the grant even when hold coverage is missing.
+            initial = plan.copy()
+            clock.return_value = wall
+            r.morning_plan = dict(kind="workday", status="ready", deadline=wall+90)
+            r.temperature_last_reported = datetime.fromtimestamp(wall, UTC)
+            r._apply_curve_prediction(Decision(True, "HEATING"), now)
+            self.assertAlmostEqual(plan["planned_minutes"], 47.5)
+            self.assertEqual(_decode_runtime_off_plan(plan)["workday_deadline"], wall+90)
+            r.morning_plan = dict(status="ended")
+            clock.return_value = wall+90
+            self.assertFalse(r._apply_curve_prediction(Decision(True, "HEATING"), now+90).heating)
+            r.runtime_off_plan = plan = initial
+            r._runtime_off_planned_at = now
+            for step, (offset, goal, total) in enumerate([(0, 23.2, 51), (300, 23.1, 52), (360, 23.1, 52)]):
+                clock.return_value = wall + offset
+                r.morning_plan = dict(kind="workday", status="ready", deadline=wall+3000)
+                r.temperature_last_reported = datetime.fromtimestamp(wall+offset, UTC)
+                if step == 1:
+                    cycle.heating_buckets[9] = 0
+                    forecast["predicted_peak"] = 23.07
+                if step == 2:
+                    forecast["predicted_peak"] = 23.2
+                result = r._apply_curve_prediction(Decision(True, "HEATING"), now+offset)
+                support = r.hybrid_control_support
+                self.assertEqual(support.get("workday_target"), goal)
+                self.assertAlmostEqual(plan["planned_minutes"], total)
+                self.assertTrue(_valid_off_control(support))
+                self.assertIsNotNone(_decode_runtime_off_plan(plan))
+                self.assertEqual(result.heating, step < 2)
+        r.curve_store = None
+
+    # Exercise fresh inverse grants and bounded fallback. Related: predictive_off_control.py, storage.py.
+    async def test_dynamic_cutoff_rechecks_measured_curve(self):
+        import time
+        from custom_components.adaptive_floor_heating.controller import Decision
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+        from custom_components.adaptive_floor_heating.storage import _decode_runtime_off_plan, _valid_off_control
+
+        await self.start_heating()
+        r = self.runtime
+        now, wall = self.hass.loop.time(), time.time()
+        r.controller.target = 23
+        r.controller.settings = Settings(hot_tolerance=.5, minimum_on_time=0, minimum_off_time=0)
+        r.controller.temperature = 22.6
+        r.actuator.changed_at = r._runtime_off_started_at = now - 46 * 60
+        r._runtime_off_planned_at = now
+        r._maximum_on_deadline = now + 900
+        model = CurveStandards()
+        samples = [(m, m*.03, None, wall-9000-m) for m in (35, 40, 45, 50, 55, 60, 65)]
+        model.load_runtime_samples(samples)
+        r.curve_store = SimpleNamespace(model=model, common_on_curve=[
+            {"index": i, "samples": 10, "observed_mean": .2} for i in range(12)])
+        cycle = r.curve_tracker.cycle = CurveCycle("act", wall-46*60, "THRESHOLD_START", "BALANCED",
+                                                   "WARM_HEATING", 22.6, 22.6, wall, wall+300)
+        cycle.heating_buckets = dict.fromkeys(range(9), 0.)
+        plan = r.runtime_off_plan = dict(model="runtime", planned_minutes=46, planned_off_at=wall,
+                                       original_planned_minutes=41, extension_minutes=5,
+                                       off_learning_source="global", outdoor_temperature=-10)
+        forecast = dict(outdoor_status="untrained", nearby_samples=6, duration_extrapolated=False,
+                        predicted_peak=23.4)
+        common = dict(report=wall, bucket=9)
+        def grant(**changes):
+            return r._dynamic_extension(plan, model, dict(forecast, **changes), common, .3, now)
+        for changes in (dict(outdoor_status="learned"), dict(outdoor_status="missing"),
+                        dict(nearby_samples=2), dict(duration_extrapolated=True)):
+            self.assertEqual(grant(**changes), 0)
+        self.assertEqual(r._dynamic_extension(plan, model, forecast, None, .3, now), 0)
+        self.assertEqual(r._dynamic_extension(plan, model, forecast, common, 2, now), 0)
+        model.load_runtime_samples(samples[:2])
+        self.assertEqual(grant(), 0)
+        model.load_runtime_samples(samples)
+        r._maximum_on_deadline = now + 90
+        self.assertAlmostEqual(grant(), 1.5)
+        r._maximum_on_deadline = now + 900
+        with patch.object(r, "_hybrid_peak", return_value=(forecast, 6)), patch("time.time") as clock:
+            for step, minutes in enumerate((51, 53, 53)):
+                offset = (0, 300, 420)[step]
+                clock.return_value = wall + offset
+                r.temperature_last_reported = datetime.fromtimestamp(wall + offset, UTC)
+                if step == 1:
+                    cycle.heating_buckets[9] = 0
+                    forecast["predicted_peak"] = 23.64
+                result = r._apply_curve_prediction(Decision(True, "HEATING"), now+offset)
+                self.assertAlmostEqual(plan["planned_minutes"], minutes)
+                self.assertEqual(result.state, "PREDICTIVE_OFF" if step == 2 else "HEATING")
+                self.assertTrue(_valid_off_control(r.hybrid_control_support))
+                self.assertAlmostEqual(_decode_runtime_off_plan(plan)["dynamic_extension"], minutes-46)
+                self.assertIsNone(_decode_runtime_off_plan(dict(plan, dynamic_extension=100)))
+        r.curve_store = None
+
+    # Keep the scheduled action while freezing the corrected forecast. Related: predictive_off_control.py, runtime.py.
+    async def test_corrected_hybrid_at_runtime_cutoff(self):
+        import time
+        from custom_components.adaptive_floor_heating.controller import Decision
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+        from custom_components.adaptive_floor_heating.peak_prediction import sample, valid_forecast
+
+        await self.start_heating()
+        r = self.runtime
+        now, wall = self.hass.loop.time(), time.time()
+        r.controller.target = 23
+        r.controller.settings = Settings(hot_tolerance=.5, minimum_on_time=0, minimum_off_time=0)
+        r.controller.temperature = 22.6
+        r.actuator.changed_at = now - 46 * 60
+        model = CurveStandards()
+        model.peak_samples = [sample(22.6, 22.6, 23.4, d, None, wall - 8000 - d)
+                              for d in (35, 40, 45, 50, 55)]
+        model.load_runtime_samples([(35, .7), (45, 1.1), (55, 1.4)])
+        r.curve_store = SimpleNamespace(model=model, common_on_curve=[
+            {"index": i, "samples": 21, "observed_mean": .205} for i in range(9)])
+        cycle = r.curve_tracker.cycle = CurveCycle("act", wall-46*60, "THRESHOLD_START", "BALANCED",
+                                                   "WARM_HEATING", 22.6, 22.6, wall, wall+300)
+        cycle.heating_buckets = dict.fromkeys(range(9), 0.)
+        r._runtime_off_started_at = r.actuator.changed_at
+        r._runtime_off_planned_at = now
+        r._maximum_on_deadline = now
+        r.runtime_off_plan = dict(model="runtime", planned_minutes=46, planned_off_at=wall,
+                                  original_planned_minutes=41, extension_minutes=5,
+                                  off_learning_source="global", outdoor_temperature=None)
+        with patch("time.time", return_value=wall):
+            for age in (300, 0):
+                r.temperature_last_reported = datetime.fromtimestamp(wall-age, UTC)
+                result = r._apply_curve_prediction(Decision(True, "HEATING"), now)
+                self.assertEqual(result.state, "PREDICTIVE_OFF")
+                live = r.off_prediction
+                self.assertEqual(live["off_control"]["action"], "plan_off")
+                self.assertEqual(live["off_model"], "runtime" if age else "hybrid")
+                if age:
+                    self.assertIn("residual_preview", live)
+                    continue
+                self.assertNotIn("residual_preview", live)
+                self.assertTrue(valid_forecast(live["peak_forecast"]))
+                self.assertAlmostEqual(live["peak_forecast"]["common_curve_correction"], -.205)
+                with patch.object(model, "peak_delay_minutes", return_value=90):
+                    self.assertAlmostEqual(r._predict_both_off(now, live_forecast=live)["curve"], 23.195)
+                    self.assertNotIn("curve", r._off_peak_deadlines)
+        r.curve_store = None
 
     # Verify final requests across restart and shifting weather; related: runtime.py, storage.py.
     async def test_weather_shift_cannot_reopen_a_completed_extension(self):

@@ -20,6 +20,7 @@ const path = require("node:path");
         if(command.type==="config/entity_registry/list")return window.registry;
         if(command.type==="adaptive_floor_heating/curve_memory")return {status:"unavailable",curves:{}};
         if(command.type==="adaptive_floor_heating/curve_cycles")return {status:"unavailable",cycles:[]};
+        if(command.type==="adaptive_floor_heating/cooling_chart")return {status:"unavailable"};
         window.calls.push(command);
         if(window.failHistory)throw Error("unavailable API");
         if(window.holdHistory)return await new Promise(resolve=>window.pending.push({command,resolve}));

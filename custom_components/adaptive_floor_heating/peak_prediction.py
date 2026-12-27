@@ -4,6 +4,7 @@ from math import exp, floor, isfinite
 from statistics import median
 
 # Share weather selection across forecasts. Related: outdoor_learning.py, curve_learning.py.
+from .history import peak_profile
 from .outdoor_learning import outdoor_neighborhood, outdoor_weight, valid_outdoor
 
 LEGACY_VERSION = "additive_v1"
@@ -46,12 +47,47 @@ def corroborated_control_sample(row, peers, *, bin_minutes=None):
                      round(row["minutes"] / bin_minutes))}) >= 2
 
 
-def control_hold(row, rows):
+# Recheck stored peaks against recorded sunrise events, including older next-day baselines.
+# Related: runtime.py, curve_tracker.py, curve_storage.py.
+def solar_excess(evidence, sunrises, started, peak_at, peak):
+    if not isinstance(evidence, dict) or not evidence.get("ends_observation"):
+        return False
+    predicted = evidence.get("predicted_peak")
+    threshold = evidence.get("threshold", .5)
+    mae = evidence.get("mean_absolute_error")
+    if (not all(type(v) in (int, float) and isfinite(v) for v in
+                (started, peak_at, peak, predicted, threshold, mae))
+            or not 0 <= mae <= .5 or threshold < 0):
+        return False
+    return (peak - predicted > threshold + 1e-9
+            and any(started - 2 * 3600 <= sunrise <= peak_at for sunrise in sunrises))
+
+
+# Derive comparable distributions only from prior admitted samples. Related: curve_storage.py.
+def control_holds(candidates):
+    holds, admitted = {}, []
+    clean = [r for r in candidates.values() if not r.get("solar_excess")]
+    for key, row in candidates.items():
+        if row.get("solar_excess"):
+            holds[key] = "SUNRISE_PEAK_EXCESS"
+            continue
+        profile = peak_profile(admitted, row["minutes"], row["off_timestamp"])
+        holds[key] = control_hold(row, clean, profile=profile)
+        if holds[key] is None and row["accepted"]:
+            admitted.append(row)
+    return holds
+
+
+def control_hold(row, rows, *, profile=None):
     residual = row["peak"] - row["off"]
     delay = row["delay"]
     peers = _control_peers(row, rows)
     if corroborated_control_sample(row, peers):
         return None
+    # Retain unconfirmed early peaks in the archive without training on them.
+    # Related: history.py, curve_storage.py.
+    if profile is not None and profile.weak(delay, residual):
+        return "UNSUPPORTED_EARLY_PEAK"
     if delay > max(120, 3 * row["minutes"]) and (
         len(peers) < 2 or residual >= median(other["peak"] - other["off"] for other in peers) + .25
     ):
@@ -220,6 +256,12 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now,
                                  lambda row: abs(row["minutes"] - minutes) <= 20,
                                  identity=lambda row: row["completed"], selection=selection)
     local_base = _duration_base(local, minutes, now, outdoor) if local else None
+    # Stabilize the common fallback when weather lacks a duration bracket.
+    # Related: outdoor_learning.py, predictive_off_control.py. Do not infer a weather effect.
+    if local_base is None:
+        residuals = [r["peak"] - r["off"] for r in rows if abs(r["minutes"] - minutes) <= 10]
+        if len(residuals) >= 3:
+            base += max(-TERM_LIMIT, min(TERM_LIMIT, (median(residuals) - base) / 2))
     features = _features(rows, start, temperature, minutes, None, now)
     outdoor_count = sum(r["outdoor"] is not None for r in rows)
     _, reaction_beta, pair_count = (
@@ -273,10 +315,26 @@ def valid_forecast(value):
                 or (radius is None and selected != 0)
                 or (radius is not None and (type(radius) not in (int, float) or radius not in (1, 1.5, 2.5, 5)))):
             return False
-    return (set(value) - selection == {"kind", *numeric, *counts, "outdoor_status", "duration_extrapolated"}
+    # Keep the live common-curve adjustment with the exact forecast; related: predictive_off_control.py, storage.py.
+    common = {"common_curve_minutes", "common_curve_expected_rise", "common_curve_actual_rise",
+              "common_curve_correction", "common_curve_samples"}
+    common_numbers = {"common_curve_expected_rise", "common_curve_actual_rise", "common_curve_correction"}
+    if common.intersection(value):
+        if (not common.issubset(value)
+                or type(value["common_curve_minutes"]) is not int
+                or not 10 <= value["common_curve_minutes"] <= 720
+                or type(value["common_curve_samples"]) is not int
+                or not 3 <= value["common_curve_samples"] <= 2147483647
+                or any(type(value[key]) not in (int, float) or not isfinite(value[key])
+                       or abs(value[key]) > 100 for key in common_numbers)
+                or abs(value["common_curve_correction"]) > 5):
+            return False
+    return (set(value) - selection - common == {"kind", *numeric, *counts, "outdoor_status", "duration_extrapolated"}
             and all(not isinstance(value[k], bool) and isinstance(value[k], (int, float))
                     and isfinite(value[k]) and abs(value[k]) <= 100 for k in numeric)
             and all(type(value[k]) is int and 0 <= value[k] <= 60 for k in counts)
             and value["outdoor_status"] in ("missing", "untrained", "extrapolated", "learned")
             and type(value["duration_extrapolated"]) is bool
-            and abs(sum(value[k] for k in numeric if k != "predicted_peak")-value["predicted_peak"]) < 1e-6)
+            # Include the live adjustment when validating restored forecasts. Related: predictive_off_control.py.
+            and abs(sum(value[k] for k in numeric if k != "predicted_peak")
+                    + value.get("common_curve_correction", 0) - value["predicted_peak"]) < 1e-6)

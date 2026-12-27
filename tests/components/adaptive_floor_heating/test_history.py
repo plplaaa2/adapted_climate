@@ -3,11 +3,41 @@
 import unittest
 
 from custom_components.adaptive_floor_heating.history import (
-    PeakTracker, TemperatureHistory, ThermalObservation,
+    PeakTracker, TemperatureHistory, ThermalObservation, peak_profile,
 )
 
 
 class TemperatureHistoryTests(unittest.TestCase):
+    # Replay a weak peak, restart and second rise. Related: curve_tracker.py, history.py.
+    def test_long_heat_rebound(self):
+        tracker = PeakTracker(0, 0, 22, 22, True)
+        samples = [dict(minutes=m, delay=d, peak=23, off=22, completed=i)
+                   for i, (m, d) in enumerate([(66, 76), (68, 84), (70, 110)])]
+        profile = peak_profile(samples, 69, 3)
+        self.assertEqual(profile.wait_minutes, 84)
+        self.assertIsNone(peak_profile(samples, 69, 2))
+        self.assertIsNone(peak_profile(samples, 80, 3))
+        def observe(minute, value):
+            return tracker.report(value, minute * 60, profile=profile, off_temperature=22)
+        for minute, value in [(13, 22.1), (18, 22), (28, 21.9)]:
+            self.assertFalse(observe(minute, value))
+        tracker = PeakTracker.restore(tracker.dump())
+        for minute, value in [(33, 22), (44, 22.1), (59, 22.2), (114, 23), (139, 22.9)]:
+            self.assertFalse(observe(minute, value))
+        self.assertTrue(observe(144, 22.8))
+        self.assertEqual(tracker.peak_temperature, 23)
+
+    # Match the shorter duration group, not the overall median. Related: history.py.
+    def test_duration_specific_wait(self):
+        rows = [dict(minutes=m, delay=d, off=20, peak=p, completed=m)
+                for m, d, p in [(20, 20, 20.3), (21, 25, 20.4), (22, 30, 20.5),
+                                (50, 80, 21), (51, 90, 21.2), (52, 100, 21.4)]]
+        short, long = (peak_profile(rows, m, 100) for m in (21, 51))
+        self.assertEqual((short.wait_minutes, long.wait_minutes), (25, 90))
+        self.assertFalse(short.weak(30, .4))
+        self.assertTrue(long.weak(30, .4))
+        self.assertFalse(long.weak(30, 1.2))
+
     def test_regression_requires_three_reports_and_ten_minutes(self):
         history = TemperatureHistory()
         history.add(0, 20)

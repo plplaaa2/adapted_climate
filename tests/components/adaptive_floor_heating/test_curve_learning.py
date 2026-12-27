@@ -8,6 +8,22 @@ from custom_components.adaptive_floor_heating.curve_learning import (
 
 
 class CurveLearningTests(unittest.TestCase):
+    # Keep hold completion separate from cooling admission; related: curve_tracker.py, curve_storage.py.
+    def test_restart_ends_hold_but_preserves_valid_cooling(self):
+        from dataclasses import replace
+        model = CurveStandards()
+        result = CurveResult(
+            "restart", "COOLING", "THRESHOLD_START", "TARGET_REACHED", "NEXT_ON", "AUTO",
+            0, 600, 900, 2100, {0: 0, 1: -.1}, None, None,
+            heating_hold={"completed": False, "exclusion_reason": "NEXT_ON"},
+        )
+        self.assertEqual(model.assess(result), (True, "ACCEPTED"))
+        self.assertEqual(model.assess(replace(result, buckets={0: 0})), (False, "INSUFFICIENT_BUCKETS"))
+        self.assertEqual(model.assess(replace(result, invalid_reason="SENSOR_UNAVAILABLE")),
+                         (False, "SENSOR_UNAVAILABLE"))
+        self.assertEqual(model.assess(replace(result, heating_hold={"completed": False,
+                         "exclusion_reason": "MANUAL_MODE_CHANGE"})), (False, "MANUAL_MODE_CHANGE"))
+
     def test_confirmed_runtime_and_on_intervals_gate_heating_and_linked_cooling(self):
         model = CurveStandards()
         for minutes, required in ((15, 2), (30, 5), (32, 5)):
@@ -215,8 +231,7 @@ class CurveLearningTests(unittest.TestCase):
                     self.assertEqual(hold["completed"], not presets and not restart)
                     if presets:
                         self.assertEqual(hold["exclusion_reason"], "MANUAL_PRESET_CHANGE")
-                    expected = (False, "NEXT_ON") if restart and not presets else (True, "ACCEPTED")
-                    self.assertEqual(CurveStandards().assess(cooling), expected)
+                    self.assertEqual(CurveStandards().assess(cooling), (True, "ACCEPTED"))
 
     def test_below_target_cooling_ends_on_either_confirmed_start(self):
         for start_reason in ("PREDICTIVE_START", "THRESHOLD_START"):

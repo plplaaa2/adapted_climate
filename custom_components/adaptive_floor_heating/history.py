@@ -2,7 +2,8 @@
 
 from collections import deque
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, isqrt
+from statistics import median, quantiles
 
 from .off_response import MAX_OFF_PEAK_MINUTES, valid_context
 from .const import DEFAULT_PEAK_OBSERVATION_HOURS
@@ -27,6 +28,37 @@ PEAK_CONFIRM_EXTRA_DROP = 0.1
 PEAK_TEMPERATURE_EPSILON = 1e-5
 
 
+# Compare both dimensions with measured duration neighbors, never extrapolate.
+# Related: curve_tracker.py, peak_prediction.py, runtime.py, curve_storage.py.
+@dataclass(frozen=True)
+class PeakProfile:
+    low_delay: float
+    low_rise: float
+    wait_minutes: float
+
+    def weak(self, delay, rise):
+        return 0 <= delay < self.low_delay and 0 <= rise < self.low_rise - PEAK_TEMPERATURE_EPSILON
+
+
+def peak_profile(rows, minutes, before):
+    eligible = {r["completed"]: r for r in rows if r["completed"] < before
+                and r.get("accepted", True) and r.get("delay") is not None
+                and isfinite(r["delay"]) and r["delay"] > 0}
+    if len(eligible) < 3:
+        return None
+    ordered = sorted(eligible.values(), key=lambda r: (abs(r["minutes"] - minutes), -r["completed"]))
+    if not min(r["minutes"] for r in ordered) <= minutes <= max(r["minutes"] for r in ordered):
+        return None
+    neighbors = ordered[:max(3, isqrt(len(ordered)))]
+    delays = [r["delay"] for r in neighbors]
+    rises = [r["peak"] - r["off"] for r in neighbors]
+    # Require an unusually small rise (Tukey lower fence), not just a below-average one.
+    # Related: peak_prediction.py, curve_storage.py.
+    lower, _, upper = quantiles(rises, method="inclusive")
+    return PeakProfile(quantiles(delays, method="inclusive")[0],
+                       max(0, lower - 1.5 * (upper - lower)), median(delays))
+
+
 @dataclass
 class PeakTracker:
     """Confirm a 0.1 C fall followed by another 0.1 C fall; related: curve_learning.py."""
@@ -42,7 +74,7 @@ class PeakTracker:
     decline_reports: int = 0
     confirmation_extra_drop: float | None = None
 
-    def report(self, temperature: float, now: float) -> bool:
+    def report(self, temperature: float, now: float, *, profile=None, off_temperature=None) -> bool:
         """Ignore small dips and duplicate reports; retain the last actual maximum timestamp."""
         if self.previous_at is not None and now <= self.previous_at:
             return False
@@ -76,6 +108,11 @@ class PeakTracker:
             self.decline_reports = 0
             self.confirmation_extra_drop = None
         self.previous_at, self.previous_temperature = now, temperature
+        # Only defer confirmation, never synthesize a higher peak. Related: curve_tracker.py.
+        if (profile is not None and off_temperature is not None
+                and now - self.off_at < profile.wait_minutes * 60
+                and profile.weak((self.peak_at - self.off_at) / 60, self.peak_temperature - off_temperature)):
+            return False
         return self.decline_reports >= PEAK_CONFIRM_REPORTS
 
     def dump(self) -> dict:
@@ -394,7 +431,7 @@ class ThermalObservation:
         self._abort_active_cycle()
         self._last_off_at = None
 
-    def report_temperature(self, temperature: float | None, now: float) -> None:
+    def report_temperature(self, temperature: float | None, now: float, *, peak_profile=None) -> None:
         """Preserve cycles across report silence; reject invalid reports without adding held samples.
 
         max_report_gap remains accepted for compatibility, not a sensor-validity gate.
@@ -426,7 +463,9 @@ class ThermalObservation:
                 else:
                     self._coast_overflow = True
             tracker = self._peak_tracker
-            confirmed = tracker is not None and tracker.report(temperature, now)
+            # Match the learning tracker's rebound window. Related: curve_tracker.py.
+            confirmed = tracker is not None and tracker.report(
+                temperature, now, profile=peak_profile, off_temperature=self._off_temperature)
             if tracker is not None:
                 self._peak_temperature, self._peak_at = tracker.peak_temperature, tracker.peak_at
                 if self._response_delay_minutes is None and tracker.responded:

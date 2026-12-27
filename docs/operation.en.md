@@ -12,6 +12,18 @@
 
 **HOME** and **AWAY** change the target temperature. Use HOME for normal learning. AWAY cycles do not count toward the shared model.
 
+## Predictive ON and prediction modes
+
+Enable **Predictive ON** and select a mode under **Dashboard → Operation settings**. Enabling it requires ten qualifying regular heating runtime samples. With Predictive ON enabled in AUTO, the mode adjusts the start differential; HEAT thresholds and stop differentials are unchanged.
+
+| Mode | AUTO start differential | Normal start with target 23°C and configured differential 0.5°C |
+| --- | --- | --- |
+| Eco | Configured value | At or below 22.5°C |
+| Balanced (default) | Configured value minus 0.1°C | At or below 22.6°C |
+| Comfort | Configured value minus 0.2°C | At or below 22.7°C |
+
+The differential cannot fall below zero. With Predictive ON disabled, the configured differential applies unchanged. Early starts need sufficient evidence and a temperature above this normal threshold but below target. Mode changes do not bypass minimum OFF time.
+
 ## What to expect in AUTO
 
 - **Heating starts early.** The system estimates how much the room will cool before the floor warms up.
@@ -49,6 +61,10 @@ The **common heating curve** shows cumulative temperature changes for complete f
 
 The **observed mean** excludes the long-term reference. When evaluating an extension, the controller uses two consecutive intervals with at least three observations each. **Current run** shows only completed intervals. The latest difference can differ from the lag recorded when an extension was granted.
 
+Introduced for observation and display in 1.3.0, this curve also supports prediction correction and bounded extension reviews in 1.4.0. Two consecutive intervals each need three real observations and a fresh current report. The difference between current rise and observed mean is saved separately as the **common curve adjustment**, bounded to ±5°C. The initial long-term reference is not measured control evidence.
+
+The **common cooling curve** compares the learned common curve, observed mean, current cooling and previous cooling as cumulative temperature changes over time since the Peak. The common curve uses the current shared cooling model; the observed mean uses contiguous five-minute raw intervals from retained, accepted cycles and shows the sample count per interval. Current cooling appears after Peak confirmation and completed intervals. The panel identifies an excluded previous cycle or missing raw observations. Cycles whose raw observations have expired do not contribute to the observed mean. This chart does not change cooling prediction or heating control.
+
 Regular, Predictive ON and Sunrise Saving heating records and their associated cooling records require a confirmed runtime at least as long as the configured minimum heating time. The required number of completed five-minute heating intervals is `max(2, floor(minimum heating minutes / 5) - 1)`. For example, a 15-minute minimum requires two intervals, while 30 and 32 minutes both require five. Learning Analysis shows the recorded values and thresholds.
 
 After installation or reset, normal operation collects data without a forced training procedure. Runtime-based predictive OFF needs at least **three qualifying heating cycles** with measured runtime and a confirmed residual Peak. Switch operation counts alone do not meet this requirement.
@@ -61,12 +77,14 @@ Three cycles do not guarantee support for every outdoor temperature or runtime. 
 - Prediction analysis shows the last paired minimum and mean absolute error. Retained raw cycles can supply timing evidence. Missing historical predictions are never reconstructed. Errors are diagnostic only.
 - **Predictive ON readiness** reports learned coverage and checks whether a measured slope is available. The `available_models` attribute lists evidence sources. The current assessment uses `active_basis` and `active_source`. A satisfied threshold may still have a deferred command or pending heater confirmation.
 - The **blue dashed line** is the common cooling curve saved when the peak was confirmed. The chart summary reports the live predicted minimum separately. Below-target cooling, outdoor adjustments and recent slope estimates can produce a different minimum.
-- At the start decision, **indoor temperature at or below target minus the start differential** takes normal-heating priority. Predictive ON is blocked at or above the target and can start early only below the target and above the normal start threshold. With a 23°C target and a 0.5°C differential, 22.5°C and below use normal heating; temperatures above 22.5°C and below 23°C can use Predictive ON when its evidence qualifies. The same rule applies to AWAY-to-HOME and target changes.
+- A temperature **at or below target minus the active start differential** takes normal-heating priority. Use the mode table above for that differential. Predictive ON is blocked at or above target and can advance an idle start only above the normal threshold and below target. This also applies to AWAY-to-HOME and target changes.
 - **Predictive OFF** schedules a stop from measured runtimes. A supported residual forecast at or above the target can advance the stop. When residual evidence is insufficient, AUTO follows the scheduled stop. If no valid schedule is available, basic temperature control continues collecting observations.
 - **Earliest predictive stop** shows when a hybrid forecast can first advance the scheduled stop. Up to half the increase due to previous shortfall can be recovered. If a 37-minute estimate became a 42-minute reservation, the earliest stop is 39 minutes 30 seconds unless another floor applies. Minimum ON time and protective controls still apply.
-- **Hybrid prediction** estimates the peak if heating stops now. It adds the shared residual rise for the elapsed runtime to the current room temperature. Outdoor temperature and heating response can each adjust the estimate by up to ±0.3°C. Hybrid errors contribute only to accuracy statistics. Historical records may still show the correction applied at the time. The combined adjustment is capped at ±0.5°C and the final residual rise at 0–5°C. Each adjustment is optional, so prediction can work without an outdoor sensor. If the shared curve cannot interpolate the elapsed runtime, the hybrid prediction is withheld.
-- **Runtime extension** is evaluated in AUTO during the final five minutes of a scheduled run. If stopping now would leave the predicted peak below the current goal, heating can continue for up to five additional minutes per evaluation. An unavailable forecast leaves the current deadline unchanged. Normal early stops remain available during an extension.
-- The cumulative limit is based on the original scheduled duration. It is 20% before ten accepted cycles and 10% thereafter, with one additional percentage point per full 0.1°C of predicted peak shortfall, up to five extra points. An unknown cycle count uses 10%. A 33-minute plan with a 15% allowance can gain at most 4 minutes 57 seconds. Previous shortfall adjustments apply only once. Maximum runtime and protective stops take priority.
+- **Hybrid prediction** estimates the peak if heating stops now. It adds the shared residual rise for the elapsed runtime to the current room temperature. Outdoor temperature and heating response can each adjust the estimate by up to ±0.3°C. Hybrid errors contribute only to accuracy statistics. Historical records may still show the correction applied at the time. The outdoor/response adjustment is capped at ±0.5°C and the base residual rise at 0–5°C. The measured common curve adjustment is applied separately; check its own term in the displayed forecast. Each adjustment is optional, so prediction can work without an outdoor sensor. If the shared curve cannot interpolate the elapsed runtime, the hybrid prediction is withheld.
+- **Runtime extension** is evaluated in AUTO during the final five minutes of a scheduled run. If stopping now would leave the predicted peak below the current goal, heating can continue for up to five additional minutes per evaluation. An unavailable regular residual forecast leaves the deadline unchanged unless the separate common curve lag review below qualifies at cutoff. Normal early stops remain available during an extension.
+- The cumulative limit for regular residual shortfall is based on the original scheduled duration. It is 20% before ten accepted cycles and 10% thereafter, with one additional percentage point per full 0.1°C of predicted peak shortfall, up to five extra points. An unknown cycle count uses 10%. A 33-minute plan with a 15% allowance can gain at most 4 minutes 57 seconds. Previous shortfall adjustments apply only once. Maximum runtime and protective stops take priority.
+- **Common curve lag extensions** are reviewed at the reserved cutoff. While below target, two consecutive intervals must lag the measured means by at least 0.2°C each and the latest rise must have stalled. Each fresh observation can support up to 20% of the current plan, capped at five minutes. The same report or interval cannot grant time twice.
+- With untrained outdoor conditions, **additional common curve extensions** need sufficient nearby runtime evidence and a shared runtime curve that supports the required rise within measured coverage. Each grant is capped at five minutes and remains subject to maximum runtime and departure limits. Read this separate support alongside the regular percentage allowance.
 - A smaller allowance does not retract time already granted. Model changes and temporary forecast gaps preserve the reservation. After restart, early stops and extensions resume once the same run, sensor, heater and learning evidence are confirmed. User changes to the target or HOME/AWAY trigger recalculation.
 - Prediction analysis shows initial and extended plans, used and remaining extension time, and the selected outdoor range and sample count. The stop request may precede confirmed heater shutdown.
 - **Outdoor adjustment** looks for five eligible cycles within ±1°C, ±1.5°C and ±2.5°C in order, then three within ±5°C. Cycles more than 5°C away are excluded from the adjustment. If outdoor readings are missing or the selected cycles cannot support a prediction, the model uses shared history across outdoor temperatures.
@@ -87,13 +105,21 @@ In **Prediction Analysis**, the stop error is the measured peak minus the stop t
 </details>
 
 <details>
-<summary>How peak and cooling observations end</summary>
+<summary>Predictive ON diagnostics and peak/cooling observations</summary>
+
+### Predictive ON decision diagnostics
+
+Prediction JSON links waiting decisions, issued and confirmed requests, and observed minima in `operation_history.events` as `on_decision`, `on_prediction` and `on_result`. Match `trace_id` and `cycle_id` to the learning cycle's `analysis.start_trace` and `analysis.start_result`.
+
+Context-matched delay, hybrid minimum and bounded feedback alternatives are **shadow comparisons**; they do not themselves issue heating commands. Read coverage, exclusions and paired errors. Missing historical values remain unknown, and regular threshold starts are distinguished from predictive requests. Confirmed saving decisions are recorded separately from observation-only forecasts.
 
 ## Peak confirmation and observation termination
 
 A real sensor report must fall **at least 0.1°C below the maximum**, followed by another real report falling **at least 0.1°C from the previous report**. For `23.9 → 23.8 → 23.7°C`, 23.9°C becomes the confirmed Peak. Repeated low values or elapsed time alone do not confirm it. An actual heating response must also have been observed.
 
 Confirmation time differs from Peak time: Peak time is the last real report of that maximum temperature.
+
+An unusually early, small peak relative to measured neighboring runtimes can defer confirmation beyond the two falling reports. Original observations remain available, while unsupported early peaks or reliable post-sunrise excess may be withheld from control learning. Check the cycle's exclusion or hold evidence alongside its measurements.
 
 | Evidence at actual OFF | Observation policy |
 | --- | --- |
@@ -102,18 +128,20 @@ Confirmation time differs from Peak time: Peak time is the last real report of t
 
 The policy is selected from evidence at OFF. Manual interruptions, invalid sensors and other termination rules also remain active.
 
+When the next heating run starts after Peak confirmation, cooling observation ends. The completed cooling samples can still be learned if they satisfy the runtime, interval-count and other quality checks. A restart before Peak confirmation is handled separately. Past records excluded as `NEXT_ON` are not automatically relearned.
+
 ## Sustained cooling observations
 
 When a new cooling cycle qualifies for learning, the integration checks its five-minute readings from the confirmed peak. It records the start of the first continuous 15-minute window in which the temperature never rises and drops by at least **0.1°C** in total.
 
 Each subsequent complete 15-minute window records the **cooling rate (°C/h)** and **cooling acceleration (°C/h²)**. Positive acceleration indicates faster cooling than in the previous window. The first window has no acceleration value because there is no preceding window to compare. A gap in the readings ends the calculation.
 
-Find the summary under **Learning Analysis → Cooling cycle → Sustained cooling observations** or in the cycle's `analysis.cooling_decline` field in the learning JSON export. The summary remains available for the lifetime of the cycle record after the raw five-minute data expires. These diagnostics are collected for analysis. Cooling forecasts and heating control continue to use their existing calculations.
+Find the summary under **Learning Analysis → Cooling cycle → Sustained cooling observations** or in the cycle's `analysis.cooling_decline` field in the learning JSON export. For older cycles whose raw data expired under an earlier retention policy, the summary remains available while the detailed cycle is retained. These diagnostics are collected for analysis. Cooling forecasts and heating control continue to use their existing calculations.
 
 </details>
 
 <details>
-<summary>How sunrise saving works</summary>
+<summary>Workday/holiday morning saving and sunrise saving</summary>
 
 ## Morning saving on workdays and holidays
 
@@ -122,6 +150,8 @@ Enable Morning saving in operation settings, select a workday sensor and save a 
 On workdays (on), the deadline is departure. On holidays (off), sunny weather, outdoor temperature and local sunrise are required. The latest rise delay among sunny days selected by the outdoor search above from the last 30 accepted records within 90 days determines the deadline. Missing evidence or a detected rise restores normal control.
 
 Only predictive ON in AUTO at HOME can be deferred. The deadline must be closer than the response delay. The projected minimum must clear both the normal start threshold and setpoint minus 0.5°C by at least 0.05°C. Regular starts and HOME/AWAY selection remain unchanged.
+
+Under **Settings → Sensor connections**, select today's workday sensor and optionally a different entity for tomorrow's sensor to support decisions before midnight. Extension reviews recalculate the required peak against the remaining departure horizon and cannot reserve beyond departure. Stops still require residual/cooling evidence and safety checks; departure is not a forced-stop timer.
 
 ### Overlap with sunrise saving
 
@@ -142,6 +172,14 @@ In AUTO at HOME, observation starts after the room cools below the setpoint with
 The first reading within 150 seconds of departure is compared with the forecast. Heating, gaps and restarts interrupt observation. The mean absolute error covers up to 30 completed comparisons and clears on learning reset.
 
 ## Sunrise saving
+
+When the ordinary runtime forecast overlaps the sunrise saving window, the reservation is recalculated using the saving target. The recalculated cutoff may occur before the actual window begins. Anticipated saving and actual daylight are recorded separately. Minimum and maximum runtime limits still apply.
+
+Reservations and their forecasts survive restart. Repricing subtracts previously consumed extension minutes from the available allowance. Thermostat stops retain their applied target and saving classification for learning. Diagnostic peak estimates are displayed separately and do not enter control-forecast error correction.
+
+Disabling sunrise saving reevaluates extended reservations and restored saving reservations against the regular target. If evidence cannot support a new reservation, ordinary temperature control applies. Consumed extension minutes survive periods without a reservation and restarts, and reduce the next reservation's extension allowance. When a failed reprice retains the existing reservation, its forecast and displayed diagnostics are restored together.
+
+Thermostat stops do not reuse an old reservation forecast as their control prediction. Prediction Analysis distinguishes diagnostics calculated at the stop decision from those calculated at OFF confirmation. Missing evidence leaves the peak estimate unavailable. Forecasts that earlier versions never saved cannot be recovered.
 
 > **Important:** Starting with 1.4.0, Sunrise Saving no longer schedules heating between fixed clock times. It adjusts the AUTO stop target during a daylight window based on sunrise and sunset. Previous start and end clock settings no longer apply. Check the new window under **Settings → Sunrise saving**.
 
@@ -177,7 +215,7 @@ The integration's device page in Home Assistant includes three diagnostic binary
 | View | What to check |
 | --- | --- |
 | Dashboard | Selected room, temperature, control state, heating information and recent results |
-| Prediction Analysis | Initial schedule, active model, predicted/measured Peak and forecast errors |
+| Prediction Analysis | Original/final cutoff, decisions and command confirmation, common heating/cooling curves, control/diagnostic Peaks and errors |
 | Learning Analysis | Acceptance/exclusion reasons, Current/Long-term evidence and observations |
 
 Heating and Cooling are separate records even within one run. Active cycles appear after completion. Sample count and internal model confidence do not equal measured accuracy; check stored forecast-to-outcome comparisons as well.
