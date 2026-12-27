@@ -1274,8 +1274,9 @@ class HeatingRuntime(PredictiveOffControl):
                                      setpoint=self.controller.target)
             if review:
                 if self.actuator.observed:
-                    self.morning_plan.update(review=review, floor=floor, minimum=review["minimum"],
-                                             decision_target=review["required_peak"])
+                    # Keep the candidate advisory until live OFF validation succeeds.
+                    # Related: predictive_off_control.py _morning_cutoff and frontend/panel.js.
+                    self.morning_plan.update(review=review, floor=floor, minimum=review["minimum"])
                 return True
         return regular_coverage(holds, model, start, target, outdoor, remaining, elapsed)
 
@@ -1708,12 +1709,12 @@ class HeatingRuntime(PredictiveOffControl):
                   if row[2] is not None and isfinite(row[2]) and row[2] > 0]
         return sorted(delays[-10:])[7] if len(delays) >= 10 else None
 
-    # Daylight caps the peak even when the departure model supports a higher target.
-    # Related: predictive_off_control.py, departure_cooling.py.
+    # Keep advisory morning goals out of thermostat and runtime fallback targets.
+    # Related: predictive_off_control.py, departure_cooling.py; daylight keeps its own cap.
     def _predictive_off_target(self) -> float:
         if self.sunrise_control_active:
             return self.controller.target
-        return self.morning_plan.get("decision_target", self.controller.stop_target("auto"))
+        return self.controller.stop_target("auto")
 
     @property
     def sunrise_saving_active(self) -> bool:
@@ -2063,11 +2064,13 @@ class HeatingRuntime(PredictiveOffControl):
         except (ValueError, KeyError, TypeError, OverflowError, OSError, AttributeError):
             self.morning_plan = {"status": "unknown_day"}
         startup_hold = self._can_startup_hold(now, wall_now)
+        # Morning candidates require live predictive approval, not a thermostat override.
+        # Related: predictive_off_control.py _morning_cutoff and controller.py decide.
         decision = self.controller.decide(
             now, self.actuator.observed, self.actuator.changed_at,
             minimum_off_deadline=self._minimum_off_deadline(),
             heating_stop_target=self._predictive_off_target() if self.controller.mode == "auto"
-            and (self.sunrise_control_active or "decision_target" in self.morning_plan) else None,
+            and self.sunrise_control_active else None,
             startup_settle=self._startup_heater_waiting(now),
             startup_hold=startup_hold,
         )

@@ -279,13 +279,10 @@ class PredictiveOffControl:
             except Exception as err:
                 self._saving_review_reason = "review_error"
                 _LOGGER.warning("Morning OFF unavailable (%s)", type(err).__name__)
-        # Use the ordinary reservation as a backstop. A reduced peak needs live confirmation.
+        # Keep the ordinary reservation target; only a validated morning target permits early OFF.
         # Related: runtime.py, departure_cooling.py.
         if morning_target is not None:
             deficit = 0.0
-        elif self.morning_plan.get("review"):
-            target = self.controller.stop_target("auto")
-            deficit = max(0.0, target - forecast["predicted_peak"]) if forecast else None
         # Use the reviewed workday goal only for extension sizing. An early stop still
         # needs last_run confirmation. Related: runtime.py, storage.py, frontend/panel.js.
         extension_target = self.morning_plan.get("extension_target") if workday else None
