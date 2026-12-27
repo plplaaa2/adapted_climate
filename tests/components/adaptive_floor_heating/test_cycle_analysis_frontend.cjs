@@ -84,7 +84,15 @@ const assert=require("node:assert/strict"),path=require("node:path");
       // Optional extension evidence must survive both exports unchanged. Related: extension_history.py, runtime.py.
       window.extensionHistory={version:1,cycle_id:first.id,started_at:100,dropped:0,reviews:[
         {at:2860,elapsed_minutes:46,interval:9,status:"applied",reason:"DYNAMIC_EXTENSION",
-          path:"dynamic",decision:"HEATING",previous_plan:46,planned_minutes:51,granted_minutes:5}]};
+          path:"dynamic",decision:"HEATING",previous_plan:46,planned_minutes:51,granted_minutes:5,
+          forecast:{outdoor_correction:.1,reaction_correction:-.05},
+          saving:{candidates:[{minutes:35,required_peak:23.1}]},common:{reason:"ELIGIBLE"},
+          plan_changes:[{reason:"SUNRISE_REPRICED",before:{planned_minutes:65},after:{planned_minutes:30}}]}]};
+      const attrs=window.hass.states["climate.living"].attributes;
+      attrs.departure_observation={status:"compared",count:30,last:{actual:22.8}};
+      attrs.departure_observation_history={status:"compared",history:Array.from({length:30},(_,i)=>({deadline:i+100,actual:22.8})),
+        events:[{reason:"REPORT_GAP",at:100}],forecast:{deadline:200}};
+      attrs.morning_saving={status:"ready",candidates:[{minutes:35,required_peak:23.1}]};
       first.analysis.prediction_comparison.off_control.extension_history=window.extensionHistory;
       const trace={cycle_id:first.id,trace_id:"trace-1",start_reason:"THRESHOLD_START",
         last_forecast:{predicted_minimum:22.6},request:{threshold:22.5}};
@@ -126,6 +134,16 @@ const assert=require("node:assert/strict"),path=require("node:path");
     assert.deepEqual(events[1].data,cycle.analysis.start_trace);
     assert.deepEqual(events[2].data.start_result,cycle.analysis.start_result);
     const extension=await page.evaluate(()=>window.extensionHistory);
+    assert.equal(await page.evaluate(()=>window.exports[0].data.climate.attributes.departure_observation_history.history.length),30);
+    assert.equal(await page.evaluate(()=>window.exports[1].data.climate.attributes.departure_observation_history.history.length),30);
+    // Do not drop past saving/observation values already supplied by Recorder. Related: runtime.py, panel.js.
+    const retained=await page.evaluate(()=>window.panel.compactPredictionHistory({"climate.living":[
+      {s:"auto",lu:100,a:{morning_saving:{candidates:[{minutes:35}]},departure_observation:{status:"observing"},faults:["overheat"],startup_status:"waiting"}}
+    ]},"climate.living")["climate.living"][0].a);
+    assert.equal(retained.morning_saving.candidates[0].minutes,35);
+    assert.equal(retained.departure_observation.status,"observing");
+    assert.deepEqual(retained.faults,["overheat"]);
+    assert.equal(retained.startup_status,"waiting");
     assert.deepEqual(cycle.analysis.prediction_comparison.off_control.extension_history,extension);
     assert.deepEqual(await page.evaluate(()=>window.exports[0].data.cycles.rows[1].analysis.off_snapshot
       .off_control.extension_history),extension);

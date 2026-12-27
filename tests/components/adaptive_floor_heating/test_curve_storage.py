@@ -18,6 +18,21 @@ from custom_components.adaptive_floor_heating.curve_storage import (
 
 
 class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
+    # Keep same-timestamp diagnostics without duplicates or schema changes. Related: operation_history_storage.py.
+    async def test_plan_and_departure_events_merge_and_survive_reopen(self):
+        for kind, field in (("off_plan_change", "changes"), ("departure_observation", "events")):
+            first = dict(at=100, reason="SUNRISE_REPRICED", before=dict(planned_minutes=65),
+                         after=dict(planned_minutes=30))
+            second = dict(at=100, reason="TARGET_CHANGED", before=dict(planned_minutes=30), after=None)
+            await self.store.save_operation_history([(kind, 100, {field: [first]})])
+            await self.store.save_operation_history([(kind, 100, {field: [second]})])
+            await self.store.save_operation_history([(kind, 100, {field: [second]})])
+            await self.store.open()
+            rows = await self.store.read_operation_history(90, 110)
+            saved, = [row for row in rows if row["kind"] == kind]
+            self.assertEqual(saved["data"][field], [first, second])
+            self.assertEqual(saved["at"], 100)
+
     # Retain review evidence through SQLite reopen and raw expiry. Related: extension_history.py, runtime.py.
     @patch("custom_components.adaptive_floor_heating.curve_storage.RAW_RETENTION_DAYS", 14)
     async def test_extension_reviews_survive_reopen_and_raw_expiry(self):

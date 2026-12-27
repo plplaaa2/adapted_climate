@@ -3443,7 +3443,9 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                                        original_planned_minutes=41, extension_minutes=5,
                                        off_learning_source="global", outdoor_temperature=-10)
         forecast = dict(outdoor_status="untrained", nearby_samples=6, duration_extrapolated=False,
-                        predicted_peak=23.4)
+                        predicted_peak=23.4, outdoor_correction=.1, reaction_correction=.01)
+        r.morning_plan = dict(status="disabled", floor=22.5,
+                              candidates=[dict(minutes=35, required_peak=23.1, predicted_peak=23.2)])
         common = dict(report=wall, bucket=9)
         def grant(**changes):
             return r._dynamic_extension(plan, model, dict(forecast, **changes), common, .3, now)
@@ -3485,6 +3487,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([row["reason"] for row in rows], ["DYNAMIC_EXTENSION", "DYNAMIC_EXTENSION", "NO_NEW_INTERVAL"])
             self.assertAlmostEqual(rows[0]["required_rise"], rows[0]["curve_rise"] + rows[0]["deficit"])
             self.assertTrue(rows[0]["curve_points"])
+            self.assertAlmostEqual(rows[0]["forecast"]["outdoor_correction"], .1)
+            self.assertAlmostEqual(rows[0]["forecast"]["reaction_correction"], .01)
+            self.assertAlmostEqual(rows[0]["forecast"]["common_curve_correction"], -.2)
+            self.assertEqual(rows[0]["saving"]["candidates"][0]["required_peak"], 23.1)
+            self.assertEqual(rows[0]["common"]["reason"], "ELIGIBLE")
             self.assertEqual([call.args[0] for call in queue.call_args_list], ["off_extension_review"] * 3)
             # A restored diagnostic history deduplicates the same review without affecting the reservation.
             from custom_components.adaptive_floor_heating.extension_history import ExtensionHistory
@@ -3565,6 +3572,110 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.runtime._extension_history.snapshot(), history)
         await self.runtime._finish_learning_reset()
         self.assertIsNone(self.runtime._extension_history.snapshot())
+
+    # Match recorded commands to the final safety gate. Related: runtime.py, extension_history.py.
+    async def test_protective_off_evidence_bypasses_target_buffer(self):
+        await self.start_heating()
+        r = self.runtime
+        r.controller.mode = "auto"
+        r.climate_targets = (18, 30)
+        r._climate_target_timer = self.hass.loop.call_later(3600, lambda: None)
+        r._maximum_on_deadline = self.hass.loop.time()-1
+        try:
+            with patch.object(r, "_queue_operation") as queue, patch.object(r.actuator, "request") as dispatch:
+                r.evaluate()
+                self.assertEqual(r.decision.state, "MAXIMUM_RUNTIME_LIMIT")
+                self.assertFalse(dispatch.call_args.args[0])
+            rows = [call.args[2]["review"] for call in queue.call_args_list if call.args[0] == "off_extension_review"]
+            self.assertEqual(rows[-1]["command"], "off")
+        finally:
+            r.climate_targets = None
+
+    # Preserve accepted/rejected reprices without logging discarded trial plans. Related: predictive_off_control.py.
+    async def test_reprice_evidence_preserves_original_reservation(self):
+        import time
+        await self.start_heating()
+        r = self.runtime
+        r.controller.mode, r.sunrise_enabled = "auto", True
+        for rejected in (False, True):
+            r._sunrise_anticipated = False
+            r._pending_plan_changes = []
+            r.runtime_off_plan = dict(model="runtime", planned_minutes=65, planned_off_at=time.time()+3600,
+                                     original_planned_minutes=60, extension_minutes=5,
+                                     off_learning_source="global", outdoor_temperature=None)
+            r._runtime_off_started_at = r.actuator.changed_at
+            r._runtime_off_planned_at = self.hass.loop.time()+3600
+            def model_forecast(model, decision, now):
+                if r.runtime_off_plan is None:
+                    if rejected:
+                        return None
+                    r._runtime_off_started_at = r.actuator.changed_at
+                    r._runtime_off_planned_at = now+1800
+                    r.runtime_off_plan = dict(model="runtime", planned_minutes=30, planned_off_at=time.time()+1800,
+                                              off_learning_source="global", outdoor_temperature=None)
+                return decision
+            with self.subTest(rejected=rejected), patch.object(r, "_queue_operation") as queue, \
+                    patch.object(r, "_safe_model_prediction", side_effect=model_forecast), \
+                    patch.object(r, "_saving_window_overlaps", return_value=True), \
+                    patch.object(r, "_saving_daylight", return_value=False), \
+                    patch.object(r, "_sunrise_ready", return_value=True):
+                r.evaluate()
+                events = [call.args[2] for call in queue.call_args_list if call.args[0] == "off_plan_change"]
+                change, = events[-1]["changes"]
+                self.assertEqual(change["before"]["planned_minutes"], 65)
+                self.assertEqual(change["after"]["planned_minutes"], 65 if rejected else 30)
+                self.assertEqual(change["reason"], "SUNRISE_REPRICE_REJECTED" if rejected else "SUNRISE_REPRICED")
+                self.assertFalse(r._pending_plan_changes)
+
+    # Attribute a residual wait and its release to the actual forecast. Related: start_learning.py.
+    async def test_residual_wait_evidence_keeps_peak_and_deadline(self):
+        import time
+        from custom_components.adaptive_floor_heating.controller import Decision
+        await self.start_heating()
+        r = self.runtime
+        now, wall = self.hass.loop.time(), time.time()
+        r.observation.off_at, r.observation._off_temperature = now-300, 22.6
+        r.controller.target, r.controller.temperature = 23, 22.6
+        r._off_predictions, r._off_peak_deadlines = {"curve": 23.8}, {"curve": now+600}
+        r.start_prediction = dict(status="blocked", predicted_minimum=None)
+        r._residual_wait_context = None
+        with patch.object(r, "_queue_operation") as queue, patch.object(r, "_observe_start_delay"), \
+                patch("time.time", return_value=wall):
+            decision = r._wait_after_off(now, "curve")
+            r._record_start_decision(decision, now, False, False)
+            saved = queue.call_args.args[2]["residual_wait"]
+            self.assertEqual(saved["selected"], "curve")
+            self.assertEqual(saved["attempts"][0]["predicted_peak"], 23.8)
+            # Persisted operating timers use whole wall-clock seconds. Related: runtime.py _mono_to_wall.
+            self.assertAlmostEqual(saved["attempts"][0]["deadline"], wall+600, delta=1)
+        r._residual_wait_context = None
+        with patch.object(r, "_queue_operation") as queue, patch.object(r, "_observe_start_delay"), \
+                patch("time.time", return_value=wall+601):
+            self.assertIsNone(r._wait_after_off(now+601, "curve"))
+            r._record_start_decision(Decision(False, "IDLE"), now+601, False, False)
+            self.assertEqual(queue.call_args.args[2]["residual_wait"]["attempts"][0]["reason"], "DEADLINE_EXPIRED")
+
+    # Distinguish formerly identical common-evidence failures. Related: predictive_off_control.py.
+    async def test_common_exclusion_evidence_distinguishes_guards(self):
+        from copy import deepcopy
+        r, wall = self.runtime, 100000
+        cycle = SimpleNamespace(baseline=22.6, invalid_reason=None, off_at=None, started_at=wall-2400,
+                                heating_buckets=dict.fromkeys(range(8), 0.0))
+        curve = [dict(index=i, samples=6, observed_mean=.2) for i in range(8)]
+        for case, reason in (("stale", "STALE_REPORT"), ("gap", "MISSING_INTERVAL"),
+                             ("samples", "TOO_FEW_COMMON_SAMPLES")):
+            sample = deepcopy(cycle)
+            r.curve_store = SimpleNamespace(common_on_curve=deepcopy(curve))
+            r.temperature_last_reported = datetime.fromtimestamp(wall-300 if case == "stale" else wall, UTC)
+            if case == "gap":
+                sample.heating_buckets.pop(4)
+            if case == "samples":
+                r.curve_store.common_on_curve[-1]["samples"] = 2
+            details = {}
+            with self.subTest(case=case), patch("time.time", return_value=wall):
+                self.assertIsNone(r._common_curve_evidence(sample, evidence=details))
+                self.assertEqual(details["reason"], reason)
+        r.curve_store = None
 
     # Keep the scheduled action while freezing the corrected forecast. Related: predictive_off_control.py, runtime.py.
     async def test_corrected_hybrid_at_runtime_cutoff(self):

@@ -2722,7 +2722,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const compact=rows.map(row => {
         const attributes=row?.a && typeof row.a==="object" ? row.a : {};
         const selected={};
-        for (const key of ["current_temperature","temperature","hvac_action","control_state","heater_confirmed_on","heater_command_pending","prediction_on","off_model","active_off_model","heating_prediction_info","runtime_off_plan","hybrid_control_support","curve_fallback_reason","curve_phase","curve_last_quality_reason"]) {
+        // Preserve recorded saving/observation transitions in diagnostic downloads. Related: runtime.py, departure_cooling.py.
+        for (const key of ["current_temperature","temperature","hvac_action","control_state","heater_confirmed_on","heater_command_pending","prediction_on","off_model","active_off_model","heating_prediction_info","runtime_off_plan","hybrid_control_support","curve_fallback_reason","curve_phase","curve_last_quality_reason","morning_saving","departure_observation","faults","startup_status"]) {
           if (attributes[key]!==undefined) selected[key]=attributes[key];
         }
         if (attributes.off_prediction!==undefined) selected.off_prediction=forecast(attributes.off_prediction);
