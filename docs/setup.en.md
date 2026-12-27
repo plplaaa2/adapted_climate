@@ -12,6 +12,8 @@ Check that the following entities work in Home Assistant before adding this inte
 | Heater switch | For Switch control: reports `on`/`off` and operates the actual heating request. |
 | Existing thermostat | For Climate control: supports heat mode and setting and reporting a single target temperature. |
 | Outdoor temperature sensor | Optional; uses the same temperature format and supports outdoor-conditioned learning and prediction correction. |
+| Weather for solar learning | An optional `weather.*` supplies sunny conditions; solar learning and holiday saving also use outdoor temperature and sunrise evidence. |
+| Today/tomorrow workday sensors | Optional `binary_sensor.*` inputs. Today's state selects workday/holiday behavior; tomorrow's supports decisions before midnight. |
 
 A heating device cannot be registered in multiple rooms or integration entries. Check other automations and thermostat schedules that operate the same device; conflicting external changes can cause fault locks or exclude learning cycles.
 
@@ -39,7 +41,7 @@ The Climate **command confirmation delay** defaults to 1 second and accepts 1–
 
 ## 3. Enter heating settings
 
-Enter **maximum continuous runtime** in minutes and the other operating and protection times in seconds.
+Enter minimum ON/OFF times, maximum continuous runtime and external override auto recovery in **minutes**. Command confirmation, outage grace and report interval limits use **seconds**. Check each field's displayed unit.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
@@ -70,6 +72,18 @@ Indoor and outdoor temperature sensors and the selected weather entity are check
 ### Edit settings after setup
 
 Administrators can select a room in the floor heating sidebar's **Settings** tab and edit its operating options and sensors. Choose **Save** to review the room name and each change. Confirming reloads the room's configuration and may briefly interrupt heating. Choose **Cancel** to restore saved values.
+
+Hidden but enabled setting entities remain usable. Disabled entities and settings outside your permissions do not.
+
+### Configure optional AUTO features
+
+Use **Dashboard → Operation settings** for Predictive ON, prediction mode, Morning saving and Sunrise saving. Check basic control before enabling additional features.
+
+- **Prediction mode:** Adjusts the AUTO start differential while Predictive ON is enabled. See the [Eco/Balanced/Comfort table](operation.en.md#predictive-on-and-prediction-modes).
+- **Morning saving:** Select today's workday sensor under Settings → Sensor connections and save a local departure time under operation settings. Midnight disables it. Holiday behavior also needs sunny weather, outdoor temperature and learned solar rise.
+- **Sunrise saving:** Choose separate delays after sunrise and before sunset under Settings, 0–180 minutes each and 60 by default. Previous fixed clock schedules are retired.
+
+External override auto recovery also requires a valid sensor, confirmed heater OFF, no pending command and no other protective fault after its timer expires. Minimum OFF time still applies.
 
 ## 4. Check the first run
 

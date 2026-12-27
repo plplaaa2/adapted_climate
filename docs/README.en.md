@@ -22,6 +22,12 @@
 
 **Climate users** — A stop request lowers the thermostat setpoint. If the room is colder than that setting, the heater may keep running. Check the heater itself.
 
+## Explore optional AUTO features
+
+[Predictive ON and modes](operation.en.md#predictive-on-and-prediction-modes) · [Workday/holiday Morning saving](operation.en.md#morning-saving-on-workdays-and-holidays) · [Sunrise saving](operation.en.md#sunrise-saving)
+
+[Operation and learning](operation.en.md) distinguishes common heating curve collection from its control use and explains the display-only cooling comparison. Records now retain 120 days; previously deleted raw data cannot be reconstructed.
+
 ## Find an answer
 
 [Settings and defaults](setup.en.md) · [When does heating start or stop?](operation.en.md) · [Unexpected behavior](troubleshooting.en.md) · [Updates and backups](maintenance.en.md)

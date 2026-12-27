@@ -29,11 +29,17 @@ If either message names this integration, install a version that includes the fi
 | Climate continues heating after a stop request | The thermostat's own temperature may be below the requested lower setpoint. Sending a lower setpoint does not prove actual heating stopped. |
 | Climate control switches from AUTO to OFF or reports a fault lock | Check the connected thermostat's history and the integration log at the time of the event. Internal heating and idle changes leave AUTO active while the upper setpoint holds. Look for `external_override` if the thermostat unexpectedly changed its HVAC mode to `off`, or check the connection if it remained `unavailable`. |
 | Integrated multi-room group stops or faults | All switches must report the same valid state. |
-| Heating stops before schedule | Check the initial schedule, comparable cycle count and predicted peak in Prediction Analysis. A supported residual forecast can advance the stop. |
+| Heating stops before schedule | Compare original/final plans, residual evidence and Morning/Sunrise saving targets. Supported residual and cooling evidence can advance the stop. |
+| Start threshold is higher than before | Check prediction mode in AUTO with Predictive ON enabled. A configured 0.5°C differential becomes 0.4°C for Balanced and 0.3°C for Comfort. HEAT and disabled Predictive ON retain the configured value. |
+| Heating exceeds the regular extension percentage | Check separate common curve lag/additional grants and consumed time. New measured evidence is required; maximum runtime and departure limits remain. |
+| Morning saving does not apply | Check its switch, AUTO/HOME/Predictive ON, workday sensors, non-midnight departure time and cooling support. Holidays also require sunny conditions, outdoor temperature and solar rise evidence. |
+| Hidden settings cannot be operated | Hidden enabled entities remain usable; disabled entities and settings outside your permissions do not. |
 
 Resolve the fault cause first. Confirm a valid sensor, actual heater OFF and the minimum OFF wait before selecting HEAT/AUTO again to release a fault lock. Check other automations and schedules controlling the same device.
 
 If an `external_override` switched AUTO to OFF, you can select AUTO again as soon as the sensor is valid and heater OFF is confirmed. If heat is needed, it starts after the remaining minimum OFF wait. If external override auto recovery is configured, the previous mode returns after the chosen delay and keeps its remaining time across restarts. A temporary mismatch while a connection recovers is excluded from learning and re-synced to the current target after the grace period.
+
+Even after its deadline, automatic recovery requires a valid indoor sensor, confirmed OFF, no pending command and no other fault. It rechecks when blocked and retains minimum OFF time; it does not clear newer actuation faults or force heating. OFF retries may be rearmed after recovery, but actual device feedback still matters.
 
 ## Learning and prediction
 
@@ -42,8 +48,8 @@ If an `external_override` switched AUTO to OFF, you can select AUTO again as soo
 | Initial learning is incomplete after several starts | Check qualifying cycles. Missing Peaks, manual changes, AWAY, sunrise effects and invalid observations can exclude a cycle from the minimum three. |
 | Peak observation takes a long time | Real falling reports are required. Repeating a low value or waiting alone cannot confirm a Peak. MAE and sunrise evidence also determine whether the time limit applies. |
 | Basic control remains after three accepted cycles | Current outdoor/runtime conditions may lack applicable evidence. Three cycles do not guarantee every prediction. |
-| Old timeouts were not recovered | The original indoor sensor's Recorder history must remain available. Derived Climate history and held five-minute bins cannot replace it. Manual/sunrise exclusions are not recovery candidates. |
-| Older raw charts are absent | Check the fourteen-day raw and thirty-day cycle retention windows. Learned summaries are stored separately. |
+| Migration button is absent or old timeouts remain | Manual learning-history migration and its dedicated recovery paths were removed in 1.3.0. Automatic schema upgrades do not automatically relearn old cycles. Held bins cannot replace actual reports or approve exclusions. |
+| Older raw charts are absent | Raw intervals, detailed cycles and operation history now retain 120 days. Data deleted by earlier policies cannot be reconstructed; learned summaries are separate. |
 
 ## Collecting diagnostics
 

@@ -10,9 +10,9 @@
 
 ## Configuration changes
 
-Integration options let you change temperature differentials, operating and protection times, HOME/AWAY temperatures, the indoor and outdoor temperature sensors, and the weather entity used for sunrise learning. Climate options also let you change the external thermostat's lower and upper setpoints. Review the summary on the final **Confirm settings** screen before saving. Saving options stops heating and reloads the integration, so wait for active learning to finish.
+Integration options let you change temperature differentials, operating and protection times, HOME/AWAY temperatures, the indoor and outdoor temperature sensors, and the weather entity used for sunrise learning. Climate options also let you change the external thermostat's lower and upper setpoints. Review the summary on the final **Confirm settings** screen before saving. Saving options reloads the integration, so wait for active learning to finish. Check actual heater feedback and restored control state afterwards.
 
-Operation settings include Temperature hold (Predictive ON), Sunrise saving and Morning saving. Set the peak observation limit (1–12 hours) in **Settings → Run times**.
+Operation settings include Predictive ON, prediction mode, Sunrise saving and Morning saving. Prediction mode changes the AUTO start threshold; check the [mode table](operation.en.md#predictive-on-and-prediction-modes). Set the peak observation limit (1–12 hours) in **Settings → Run times**.
 
 **Temperature control** uses the regular start and AUTO/HEAT stop offsets. The precision switch and its offsets are retired. Morning saving keeps its previous entity ID.
 
@@ -57,7 +57,7 @@ Consider a reset after a substantial sensor-location or heating-system change th
 
 1. Export learning and diagnostic JSON.
 2. Select OFF and confirm actual heater OFF with no pending commands.
-3. Run Learning reset for the intended room/device.
+3. Open the toolbar's **More learning actions**, choose **Reset learning** for the selected room and confirm the device.
 4. Return to the desired mode and collect qualifying cycles again; runtime-based predictive OFF starts with the three-cycle minimum.
 
 Reset clears that device's learning and its prediction comparisons, while retaining configuration and HA Recorder history. Make a recovery backup first if you may need to restore the previous learning.

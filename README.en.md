@@ -12,7 +12,8 @@ A custom Home Assistant climate integration for adaptive underfloor heating. Con
 - **Learning-based predictive control:** Uses heating runtime and residual heat to help determine when heating starts and stops in AUTO mode.
 - **Flexible heating configurations:** Supports a single heater switch, integrated control of multiple switches, or an existing thermostat.
 - **HOME and AWAY presets:** Switch between configured target temperatures for occupancy and absence.
-- **Operation and learning analysis:** View heating status, temperature history, predictions and learning results in the sidebar panel.
+- **Operation and learning analysis:** Compare heater status, common heating/cooling curves, history and measured prediction outcomes in the sidebar.
+- **Saving options:** Choose a prediction mode, workday/holiday Morning saving and sunrise/sunset-based Sunrise saving when their evidence requirements are met.
 - **Optional sensor inputs:** Use outdoor temperature and weather entities for outdoor adjustments and sunrise learning.
 - **Operating safeguards:** Includes minimum ON/OFF times, a maximum continuous runtime, and sensor and heater state protections.
 
