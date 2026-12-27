@@ -57,10 +57,59 @@ const assert=require("node:assert/strict"),path=require("node:path");
       assert.match(await sum.textContent(),unit==="°C"?/공통 곡선 보정 \(45분\)-0\.205 °C/:/-0\.369 °F/);
     }
     // Confirm the incremental grant is distinct from the full extension. Related: panel.js.
-    assert.match(await panel.locator('[data-prediction="last-off-decision"]').textContent(),/동적 역산 누적 연장 5\.00분/);
-    assert.match(await panel.locator('[data-prediction="last-off-decision"]').textContent(),/출근 전 목표 23\.2°C · 일반 목표 23\.5°C/);
+    assert.match(await panel.locator('.previous-stop .cycle-decision dl').textContent(),/동적 역산 누적 연장5\.00분/);
+    assert.match(await panel.locator('.previous-stop .cycle-decision dl').textContent(),/출근 전 목표73\.8 °F일반 목표74\.3 °F/);
     assert.deepEqual(errors,[]);
     console.log("PASS scheduled Hybrid correction in C and F and dynamic grant");
+    return;
+  }
+  // Verify saved ON baselines independently of legacy dashboard assertions. Related: runtime.py, storage.py, panel.js.
+  if(process.argv.includes("--start-temperature")){
+    const sum=panel.locator(".prediction-additive");
+    for(const kind of ["hybrid_v1","weighted_residual_v1","additive_v1"]){
+      for(const unit of ["°C","°F"]){
+        await page.evaluate(({kind,unit})=>{
+          const attrs=window.hass.states["climate.room"].attributes;
+          window.hass.config.unit_system.temperature=unit;
+          Object.assign(attrs,{heater_confirmed_on:false,off_prediction:null,
+            last_off_prediction:{off_at:1791000000,predictions:{curve:23.9},heating_start_temperature:21.8,
+              peak_forecast:{kind,temperature:23,base_residual:.9,predicted_peak:23.9}}});
+          window.panel.learningData={active_heating:{baseline:19}};
+          window.panel.hass={...window.hass};
+        },{kind,unit});
+        const expected=unit==="°C" ? /난방 시작 온도21\.8 °C기준 실내온도23\.0 °C/
+          : /난방 시작 온도71\.2 °F기준 실내온도73\.4 °F/;
+        assert.match(await sum.textContent(),expected);
+        assert.match(await panel.locator("#dashboard .forecast-values").textContent(),expected);
+        await page.evaluate(()=>{
+          delete window.hass.states["climate.room"].attributes.last_off_prediction.heating_start_temperature;
+          window.panel.hass={...window.hass};
+        });
+        assert.match(await sum.textContent(),/난방 시작 온도—기준 실내온도/);
+      }
+    }
+    // Check the existing English starting-temperature label. Related: panel.en.js, panel.js.
+    await page.evaluate(()=>{
+      window.panel.panelEnglishCopy={"난방 시작 온도":"Starting temperature"};
+      window.hass.language="en";
+      window.hass.states["climate.room"].attributes.last_off_prediction.heating_start_temperature=21.8;
+      window.panel.hass={...window.hass};
+    });
+    assert.match(await sum.textContent(),/Starting temperature71\.2 °F/);
+    for(const width of [320,1280]){
+      await page.setViewportSize({width,height:1100});
+      assert.equal(await sum.evaluate(element=>element.scrollWidth<=element.clientWidth+1),true);
+    }
+    // The saved baseline must not appear as a new heating cycle's temperature. Related: panel.js.
+    await page.evaluate(()=>{
+      const attrs=window.hass.states["climate.room"].attributes;
+      attrs.heater_confirmed_on=true;
+      attrs.off_prediction={model:"curve",peak_forecast:attrs.last_off_prediction.peak_forecast};
+      window.panel.hass={...window.hass};
+    });
+    assert.doesNotMatch(await sum.textContent(),/난방 시작 온도|Starting temperature/);
+    assert.deepEqual(errors,[]);
+    console.log("PASS saved heating start temperature, missing legacy values, three forecast models, C/F and dashboard parity");
     return;
   }
   assert.equal(await panel.locator("#dashboard [data-value=initialLearning]").count(),0);
@@ -82,7 +131,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
     window.panel.drawCycleAnalysis(true);
   });
   assert.deepEqual(await panel.locator(".accepted-counts dd").allTextContents(),["6회","—","0회","—","—"]);
-  assert.equal(await panel.locator("#dashboard [data-dashboard-history]").count(),0);
+  assert.equal(await panel.locator("#dashboard .prediction-cycle").count(),0);
   assert.equal(await panel.locator(".forecast-phase").textContent(),await panel.locator('#prediction [data-prediction=observation]').textContent());
   const checkForecast = async () => {
     for (const [dashboard,analysis] of [["status","status"],["phase","observation"]]) {
@@ -143,7 +192,8 @@ const assert=require("node:assert/strict"),path=require("node:path");
     window.panel.learningData=null;
   });
   // Keep the selected, current, and saved models distinct and show only their applicable outputs.
-  const field=key=>panel.locator(`[data-prediction="${key}"]`);
+  const field=key=>panel.locator(key==="last-off-model"?'.previous-stop [data-cycle-value="model"]'
+    :key==="last-off-decision"?'.previous-stop .cycle-decision dl':`[data-prediction="${key}"]`);
   await page.evaluate(()=>{
     const attrs=window.hass.states["climate.room"].attributes;
     Object.assign(attrs,{off_model:"hybrid",active_off_model:"runtime",prediction_on:false,
@@ -222,7 +272,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.match(await panel.locator('.prediction-explanation').textContent(),/최소 가동시간/);
   await page.evaluate(()=>{
     const attrs=window.hass.states["climate.room"].attributes;
-    attrs.last_off_prediction={off_at:1791000000,off_model:"hybrid",decision_target:23.5,advance_minutes:-1.5,predictions:{curve:23.9},peak_forecast:attrs.off_prediction.peak_forecast,confidences:{curve:.8},comparison_counts:{curve:4}};
+    attrs.last_off_prediction={off_at:Date.parse("2026-10-03T10:00:00Z")/1000,off_model:"hybrid",decision_target:23.5,advance_minutes:-1.5,predictions:{curve:23.9},peak_forecast:attrs.off_prediction.peak_forecast,confidences:{curve:.8},comparison_counts:{curve:4}};
     attrs.off_model="additive";
     attrs.active_off_model="additive";
     attrs.heater_confirmed_on=false;
@@ -237,7 +287,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.match(await sum.textContent(),/최종 예상 Peak23\.9 °C/);
   assert.equal(await field("active-off-model").textContent(),"해당 없음");
   assert.equal(await field("last-off-model").textContent(),"가동합산 모델");
-  assert.equal(await field("last-off-decision").textContent(),"목표 23.5 °C · 예상 최고 23.9 °C · 초기 예약보다 1.5분 늦게 정지 요청");
+  assert.equal(await field("last-off-decision").textContent(),"초기 예약 대비1.5분 늦게 정지 요청");
   assert.equal(await field("comparison-count").textContent(),"4회");
   // Verify initial and final deadlines independently; related: panel.js, runtime.py.
   await page.evaluate(()=>{
@@ -247,7 +297,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
       planned_minutes:47,extension_minutes:5,extension_limit:8.4,extension_remaining:3.4};
     window.panel.hass={...window.hass};
   });
-  assert.match(await field("last-off-decision").textContent(),/초기 예약보다 4.0분 늦게.*최종 예약보다 1.0분 일찍.*잔여 3.40분/);
+  assert.match(await field("last-off-decision").textContent(),/남은 연장3\.40분.*초기 예약 대비4\.0분 늦게.*최종 예약 대비1\.0분 일찍/);
   await page.evaluate(()=>{
     const attrs=window.hass.states["climate.room"].attributes;
     delete attrs.last_off_prediction.off_control;
@@ -293,7 +343,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
     window.panel.hass={...window.hass};
   });
   assert.equal(await field("active-off-model").textContent(),"합산 잔열 모델");
-  assert.equal(await field("last-off-model").textContent(),"가동합산 모델");
+  assert.equal(await field("last-off-model").textContent(),"가동합산 모델 · 장기 학습");
   assert.equal(await field("comparison-count").textContent(),"기록 없음");
   assert.equal(await field("live-peak").textContent(),"예측 대기");
   assert.match(await panel.locator(".prediction-explanation").textContent(),/기본 온도 제어/);

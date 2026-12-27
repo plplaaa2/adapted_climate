@@ -151,11 +151,15 @@ def _decode_off_prediction(data: Any) -> dict | None:
                                     "runtime_extrapolated", "peak_forecast", "decision_forecast", "off_model",
                                     "hybrid_summary_peak", "off_learning_source", "sunrise_saving",
                                     "decision_target", "outdoor_conditioned", "advance_minutes", "off_control",
-                                    "residual_preview", "diagnostic_forecast", "sunrise_anticipated",
+                                    "residual_preview", "heating_start_temperature", "diagnostic_forecast", "sunrise_anticipated",
                                     "sunrise_daylight_at_decision"})
             and ("diagnostic_forecast" not in data or _valid_diagnostic_forecast(data["diagnostic_forecast"]))
             and all(key not in data or type(data[key]) is bool
                     for key in ("sunrise_anticipated", "sunrise_daylight_at_decision"))
+            # Accept the optional measured ON baseline without inventing legacy values. Related: runtime.py, frontend/panel.js.
+            and ("heating_start_temperature" not in data or (
+                type(data["heating_start_temperature"]) in (int, float)
+                and isfinite(data["heating_start_temperature"]) and abs(data["heating_start_temperature"]) <= 100))
             and ("off_control" not in data or _valid_off_control(data["off_control"]))
             and ("residual_preview" not in data or valid_forecast(data["residual_preview"]))
             and ("advance_minutes" not in data or (

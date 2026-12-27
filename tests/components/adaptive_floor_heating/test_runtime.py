@@ -366,6 +366,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 from custom_components.adaptive_floor_heating.diagnostics import diagnostic_snapshot
                 from custom_components.adaptive_floor_heating.storage import decode_state
                 recorded = self.runtime.last_off_prediction
+                # Capture the physical ON baseline before persisting the OFF record. Related: runtime.py, storage.py.
+                self.assertEqual(recorded["heating_start_temperature"], 24)
                 self.assertEqual(recorded["selected_model"], selected)
                 self.assertEqual(recorded["predictions"], self.runtime._off_predictions)
                 self.assertEqual(recorded["off_model"], "runtime")
@@ -5053,8 +5055,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "predictions": {"existing": 23.5, "curve": 23.3},
             "confidences": {"existing": 0.75, "curve": 0.5},
             "comparison_counts": {"existing": 5, "curve": 5},
+            # Keep the measured ON baseline across restarts. Related: runtime.py, storage.py.
+            "heating_start_temperature": 21.8,
         }
         saved = self.runtime.snapshot()
+        # Preserve missing legacy baselines and reject invalid optional temperatures. Related: storage.py.
+        legacy = {key: value for key, value in saved["last_off_prediction"].items()
+                  if key != "heating_start_temperature"}
+        self.assertNotIn("heating_start_temperature", decode_state({**saved, "last_off_prediction": legacy})["last_off_prediction"])
+        for value in (0, -10, 21.8):
+            prediction = {**legacy, "heating_start_temperature": value}
+            self.assertEqual(decode_state({**saved, "last_off_prediction": prediction})["last_off_prediction"]["heating_start_temperature"], value)
+        for value in (None, True, "21.8", float("nan"), float("inf"), 101):
+            prediction = {**legacy, "heating_start_temperature": value}
+            self.assertIsNone(decode_state({**saved, "last_off_prediction": prediction})["last_off_prediction"])
         await self.runtime.async_stop()
         self.runtime = self.make_runtime()
         await self.runtime.async_start()

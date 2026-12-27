@@ -62,22 +62,6 @@ function afhStopTiming(record, english) {
   const initial = describe(english ? "initial" : "초기", record.advance_minutes - used);
   return used ? initial + " · " + describe(english ? "final" : "최종", record.advance_minutes) : initial;
 }
-// Show what set the reserved runtime; related: runtime.py and storage.py.
-function afhRuntimePlanEvidence(control, english) {
-  const limits = control.reserved_runtime_shutdown_limits ?? control.runtime_shutdown_limits;
-  if (!Number.isFinite(limits?.model_minutes) || !Number.isFinite(control.planned_minutes)) return null;
-  const reasons = english
-    ? {model:"model estimate",shortfall:"target shortfall adjustment",configured_minimum:"configured minimum runtime",average_floor:"average runtime floor",measured_support:"measured runtime floor",long_term_bracket:"long-term runtime floor"}
-    : {model:"모델 계산값 적용",shortfall:"목표 미달 보정 적용",configured_minimum:"설정 최소 가동시간 적용",average_floor:"평균 가동시간 하한 적용",measured_support:"실측 가동시간 하한 적용",long_term_bracket:"장기 학습 가동시간 하한 적용"};
-  const reason = Object.hasOwn(reasons, limits.planned_by) ? reasons[limits.planned_by] : null;
-  if (!reason) return null;
-  const model = limits.model_minutes.toFixed(1), planned = (control.original_planned_minutes ?? control.planned_minutes).toFixed(1);
-  const plan = english ? `Model estimate ${model} min → ${reason} → planned stop ${planned} min`
-    : `모델 계산 ${model}분 → ${reason} → 정지 계획 ${planned}분`;
-  if (!Number.isFinite(limits.shortfall_relief_minutes) || limits.shortfall_relief_minutes <= 0) return plan;
-  const relief = limits.shortfall_relief_minutes.toFixed(1);
-  return plan + (english ? ` · Shortfall floor eased by ${relief} min` : ` · 미달 보정 하한 ${relief}분 완화`);
-}
 // Format the same live ON evidence on both tabs; related: runtime.py, climate.py.
 function afhStartPredictionText(start, unit, learning, english) {
   if (!start) return "확인 불가";
@@ -315,15 +299,30 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .common-on text, .common-cooling text { font-size:12px; fill:var(--secondary-text-color,#657588); }
         .common-on table, .common-cooling table { min-width:490px; }
         .common-on .graph-legend, .common-cooling .graph-legend { margin:8px 0 14px; }
-        #prediction .prediction-history-rows summary { color:inherit; display:grid; grid-template-columns:1.5fr repeat(4,1fr); gap:8px; font-variant-numeric:tabular-nums; }
-        .prediction-history-rows summary span:first-child:before { content:"▸ "; }
-        .prediction-history-rows details[open] summary span:first-child:before { content:"▾ "; }
-        .prediction-history-rows summary small { display:block; color:var(--secondary-text-color,#657588); }
+        #prediction .prediction-history-rows > details > summary { color:inherit; display:grid; grid-template-columns:1.5fr repeat(4,1fr); gap:8px; font-variant-numeric:tabular-nums; }
+        .prediction-history-rows > details > summary span:first-child:before { content:"▸ "; }
+        .prediction-history-rows > details[open] > summary span:first-child:before { content:"▾ "; }
+        .prediction-history-rows > details > summary small { display:block; color:var(--secondary-text-color,#657588); }
+        /* Share one detail layout across the latest and historical runs. Related: panel.en.js, test_cycle_frontend.cjs. */
+        .cycle-summary-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:20px; padding:4px 0 16px; }
+        .prediction-cycle h3 { font-size:14px; margin:8px 0 12px; }
+        .prediction-cycle section,.prediction-cycle dd { min-width:0; }
+        #prediction .prediction-cycle dl { grid-template-columns:minmax(0,1fr) minmax(0,1.2fr); gap:8px 14px; line-height:1.6; }
+        .cycle-learning { border-top:1px solid var(--divider-color,#e1e6ec); padding-top:8px; }
+        #prediction .cycle-decision dl { grid-template-columns:minmax(0,1fr) minmax(0,2fr); max-width:760px; }
+        .cycle-learning dl { max-width:760px; }
         @media(max-width:740px) {
           .decision-grid { grid-template-columns:minmax(0,1fr); }
-          #prediction .prediction-history-rows summary { grid-template-columns:repeat(2,minmax(0,1fr)); }
-          .prediction-history-rows summary span:first-child { grid-column:1/-1; }
+          .cycle-summary-grid { grid-template-columns:minmax(0,1fr); gap:12px; }
+          #prediction .cycle-decision dl { grid-template-columns:minmax(0,1fr) minmax(0,1.2fr); }
+          #prediction .prediction-history-rows > details > summary { grid-template-columns:repeat(2,minmax(0,1fr)); }
+          .prediction-history-rows > details > summary span:first-child { grid-column:1/-1; }
           #prediction .prediction-summary dl,#prediction .prediction-accuracy>dl,#prediction .common-result:not(:empty) { display:grid; }
+        }
+        @media(max-width:480px) {
+          #prediction .prediction-cycle dl { grid-template-columns:minmax(0,1fr); gap:4px; }
+          .prediction-cycle dt { font-size:12px; }
+          .prediction-cycle dd { text-align:left; margin-bottom:8px; }
         }
         select { max-width: 100%; min-height: 44px; padding: 8px 12px; font: inherit; color: var(--primary-text-color, #253549); background: var(--card-background-color, #fff); border: 1px solid var(--divider-color, #e1e6ec); border-radius: 8px; }
         .temperature { font-size: 42px; font-variant-numeric: tabular-nums; margin: 16px 0; }
@@ -751,10 +750,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
             <div class="graph-heading"><h2>이전 난방 예측 이력</h2><button class="prediction-history-refresh">새로고침</button></div>
             <p>자체 저장된 최근 난방 5회 · 오차 = 예상 − 실제</p><p class="history-retention" hidden></p>
             <p class="prediction-comparison-status" role="status"></p>
-            <details class="previous-stop"><summary>직전 난방 기록</summary>
-              <dl><dt>마지막 정지 예측 모델</dt><dd data-prediction="last-off-model"></dd><dt>마지막 정지 예측</dt><dd data-prediction="last-off-decision"></dd></dl>
-              <dl><dt>누적 예측 정확도</dt><dd data-dashboard-history="accuracy">—</dd><dt>난방 구간</dt><dd data-dashboard-history="period">—</dd><dt>학습 반영</dt><dd data-dashboard-history="result">—</dd><dt>시작 → 정지</dt><dd data-dashboard-history="change">—</dd><dt>당시 예상 최고 온도</dt><dd data-dashboard-history="forecast">—</dd><dt>가동시간</dt><dd data-dashboard-history="duration">—</dd><dt>실측 최고 온도</dt><dd data-dashboard-history="peak">—</dd><dt>최고 온도 차이 (실측 − 예상)</dt><dd data-dashboard-history="difference">—</dd><dt>잔열 상승량</dt><dd data-dashboard-history="residual">—</dd></dl>
-            </details>
+            <details class="previous-stop"><summary>직전 난방 기록</summary><div class="prediction-cycle"></div></details>
             <div class="prediction-history-rows"></div>
           </article>
         </section>
@@ -1396,43 +1392,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const activeLabel = AFH_OFF_MODEL_LABELS[activeModel] || "해당 없음";
     put("active-off-model", activeModel && numeric(initialMinutes)
       ? `${activeLabel} · 초기 가동 계획 ${initialMinutes.toFixed(1)}분` : activeLabel);
-    put("last-off-model", AFH_OFF_MODEL_LABELS[afhForecastModel(last)] || "기록 없음");
-    const summaryLine = [];
-    if (numeric(last?.decision_target)) summaryLine.push(`목표 ${temperature(last.decision_target)}`);
-    if (last) summaryLine.push(`예상 최고 ${temperature(last.predictions.curve)}`);
-    if (!last && numeric(off.diagnostic_forecast?.predicted_peak)) {
-      summaryLine.push(`진단용 예상 최고 ${temperature(off.diagnostic_forecast.predicted_peak)} · 목표 ${temperature(off.diagnostic_forecast.target)}`);
-    }
-    const lastControl = !unavailable ? off.off_control : null;
     const english = /^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
-    if (numeric(last?.advance_minutes)) summaryLine.push(afhStopTiming(last, english));
-    const lines = [summaryLine.filter(Boolean).join(" · ")];
-    if (lastControl) {
-      const planEvidence = afhRuntimePlanEvidence(lastControl, english);
-      if (planEvidence) {
-        lines.push(planEvidence);
-      } else if (numeric(lastControl.planned_minutes)) {
-        const initial = (lastControl.original_planned_minutes ?? lastControl.planned_minutes).toFixed(1);
-        lines.push(english ? `Initial runtime: ${initial} min` : `초기 가동 계획 ${initial}분`);
-      }
-      const controlLine = afhOffControlText(lastControl, english).join(" · ");
-      if (controlLine) lines.push(controlLine);
-    }
-    const lastDecisionNode = root.querySelector('[data-prediction="last-off-decision"]');
-    if (lastDecisionNode) {
-      const validLines = lines.filter(Boolean);
-      if (!validLines.length) {
-        lastDecisionNode.textContent = "기록 없음";
-      } else if (validLines.length === 1) {
-        lastDecisionNode.textContent = validLines[0];
-      } else {
-        lastDecisionNode.replaceChildren(...validLines.map(text => {
-          const row = document.createElement("div");
-          row.textContent = text;
-          return row;
-        }));
-      }
-    }
     put("observation", !unavailable && phaseLabels[observation] || "확인 불가");
     const outdoorLabels={WARM:"온화 (10°C 초과)",NORMAL:"보통 (0~10°C)",COLD:"추움 (-5~0°C)",VERY_COLD:"매우 추움 (-5°C 미만)"};
     put("curve-confidence", source === "long_term" ? "장기 학습 적용 · 누적 정확도 참고"
@@ -1546,6 +1506,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           : ` 외기 보정${radius} 적용 표본 ${breakdown.outdoor_selected_samples}회.`;
       }
       sumBox.append(list,note);
+    }
+    // Distinguish the saved ON baseline from the OFF forecast temperature. Related: runtime.py, storage.py.
+    if (currentBreakdown && shownLast) {
+      const term=document.createElement("dt"),amount=document.createElement("dd");
+      term.textContent=english ? "Starting temperature" : "난방 시작 온도";
+      amount.textContent=temperature(shownLast.heating_start_temperature);
+      sumBox.querySelector("dl").prepend(term,amount);
     }
     if (unavailable) explanation.textContent = "Climate 상태를 사용할 수 없어 현재 예측 판단을 표시할 수 없습니다.";
     else if (status === "fault") explanation.textContent = "센서 또는 제어 오류를 확인하세요.";
@@ -1773,65 +1740,196 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     }
   }
 
+  // Build saved stop fields for every cycle view. Related: runtime.py, storage.py, test_cycle_frontend.cjs.
+  predictionStopRows(record, unit) {
+    const english=/^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
+    const tr=(ko,en)=>english?en:ko, numeric=Number.isFinite, factor=unit==="°F"?1.8:1;
+    const temperature=value=>numeric(value)?`${(value*factor+(unit==="°F"?32:0)).toFixed(1)} ${unit}`:"—";
+    const delta=value=>numeric(value)?`${(value*factor).toFixed(2)} ${unit}`:null;
+    const minutes=value=>numeric(value)?`${value.toFixed(2)}${english?" min":"분"}`:null;
+    const list=[];
+    const row=(ko,en,value)=>{
+      if(value===null || value===undefined || value==="")return;
+      list.push([null,tr(ko,en),value]);
+    };
+    const control=record?.off_control;
+    if(control){
+      const actions={early_off:["예정 시각보다 일찍 정지","Stopped before schedule"],plan_off:["기존 OFF 계획에 따라 정지","Stopped on schedule"],
+        base_control:["기본 온도 제어","Basic temperature control"],override_off:["우선 제어로 정지","Control override OFF"],
+        extend_plan:["예약 연장","Schedule extended"],keep_plan:["기존 OFF 계획 유지","Scheduled stop retained"],buffered:["명령 대기","Command deferred"]};
+      const reasons={EXTENSION_LIMIT:["누적 연장 한도 도달","Extension limit reached"],MAXIMUM_RUNTIME_LIMIT:["최대 연속 가동시간 제한","Maximum runtime limit"],
+        BELOW_MEASURED_RUNTIME:["실측 근거의 최소 가동시간 대기","Waiting for the measured runtime floor"],NO_RUNTIME_PLAN:["가동시간 계획 없음","No runtime plan"],
+        BELOW_TARGET:["예상 최고온도가 목표 미만","Predicted peak below target"],INVALID_DURATION_OR_INPUT:["가동시간 또는 입력 조건 미충족","Duration or input unavailable"],
+        TOO_FEW_CYCLES:["완료 표본 3회 미만","Fewer than three cycles"],NO_NEARBY_CYCLES:["유사 가동시간 표본 없음","No similar durations"],
+        NO_DURATION_BRACKET:["현재 가동시간에서 공통곡선 보간 불가","Cannot interpolate at this duration"]};
+      row("정지 판단","Stop decision",actions[control.action] && tr(...actions[control.action]));
+      row("판단 사유","Reason",reasons[control.reason]?tr(...reasons[control.reason]):null);
+      if(control.forecast_available===false)row("잔열 예측","Residual forecast",tr("잔열 예측 보류","Residual prediction withheld"));
+      const initial=control.original_planned_minutes ?? control.planned_minutes;
+      row("초기 가동 계획","Initial runtime",minutes(initial));
+      if(numeric(control.planned_minutes) && control.planned_minutes!==initial)row("최종 가동 계획","Final runtime",minutes(control.planned_minutes));
+      const limits=control.reserved_runtime_shutdown_limits ?? control.runtime_shutdown_limits;
+      row("모델 계산값","Model estimate",minutes(limits?.model_minutes));
+      const plannedBy={model:["모델 계산값","Model estimate"],shortfall:["목표 미달 보정","Target shortfall adjustment"],
+        configured_minimum:["설정 최소 가동시간","Configured minimum runtime"],average_floor:["평균 가동시간 하한","Average runtime floor"],
+        measured_support:["실측 가동시간 하한","Measured runtime floor"],long_term_bracket:["장기 학습 가동시간 하한","Long-term runtime floor"]};
+      row("계획 적용 기준","Runtime basis",plannedBy[limits?.planned_by] && tr(...plannedBy[limits.planned_by]));
+      if(limits?.shortfall_relief_minutes>0)row("미달 보정 하한 완화","Shortfall floor relief",minutes(limits.shortfall_relief_minutes));
+      row("누적 연장","Total extension",minutes(control.extension_minutes));
+      row("연장 한도","Extension limit",minutes(control.extension_limit));
+      row("남은 연장","Remaining extension",minutes(control.extension_remaining));
+      row("공통곡선 대비 부족","Common curve lag",delta(control.common_gap));
+      row("공통곡선 누적 연장","Common curve extension",minutes(control.common_extension));
+      row("동적 역산 누적 연장","Dynamic extension",minutes(control.dynamic_extension));
+      row("예상 미달","Peak deficit",delta(control.peak_deficit));
+      if(numeric(control.workday_target))row("출근 전 목표","Workday peak",temperature(control.workday_target));
+      if(numeric(control.normal_target))row("일반 목표","Regular peak",temperature(control.normal_target));
+      if(Number.isInteger(control.comparable_cycles))row("유사 사례","Comparable cycles",`${control.comparable_cycles}${english?"":"회"}`);
+      if(Number.isInteger(limits?.accepted_cycles))row("누적 학습","Accepted cycles",`${limits.accepted_cycles}${english?"":"회"}`);
+    }
+    if(numeric(record?.advance_minutes)){
+      const extension=control?.extension_minutes || 0;
+      const timing=value=>Math.abs(value)<.05?tr("예약과 동일","On schedule")
+        : `${Math.abs(value).toFixed(1)}${english?" min ":"분 "}`+(value>0?tr("일찍 정지 요청","before schedule"):tr("늦게 정지 요청","after schedule"));
+      row("초기 예약 대비","Relative to initial schedule",timing(record.advance_minutes-extension));
+      if(extension)row("최종 예약 대비","Relative to final schedule",timing(record.advance_minutes));
+    }
+    if(!list.length)row("계산 근거","Evidence",tr("기록 없음","No record"));
+    return list;
+  }
+
+  // Normalize saved cycle evidence once for latest details and historical summaries/details. Related: curve_api.py, panel.en.js.
+  predictionCycleView(cycle, record, unit) {
+    const english=/^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
+    const tr=(ko,en)=>english?en:ko, numeric=Number.isFinite, factor=unit==="°F"?1.8:1;
+    const status=this.predictionHistoryStatus;
+    const missing=status==="loading"?tr("기록 조회 중","Loading records"):status==="ready"?tr("기록 없음","No record"):tr("정보 없음","Unavailable");
+    const temperature=value=>numeric(value)?`${(value*factor+(unit==="°F"?32:0)).toFixed(1)} ${unit}`:missing;
+    const signed=value=>numeric(value)?`${value>0?"+":""}${(value*factor).toFixed(2)} ${unit}`:tr("비교 기록 없음","No comparable runs");
+    const timestamp=value=>{
+      const date=new Date(typeof value==="number"?value*1000:value);
+      return value && Number.isFinite(date.getTime())?new Intl.DateTimeFormat(english?"en-GB":"ko-KR",{
+        timeZone:this._hass?.config?.time_zone||"Asia/Seoul",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false,
+      }).format(date):missing;
+    };
+    const predicted=record?.predictions?.curve ?? cycle?.analysis?.sunrise_prediction?.predicted_peak
+      ?? (cycle?.accepted===false?cycle.analysis?.sunrise_peak_excess?.predicted_peak:null);
+    const actual=cycle?.peak_temperature ?? record?.actual_peak;
+    const difference=numeric(predicted) && numeric(actual)?predicted-actual:null;
+    // Keep dev confirmation diagnostics separate from original control forecasts. Related: runtime.py, storage.py.
+    const diagnostic=record?.diagnostic_forecast;
+    const forecastText=!numeric(predicted) && numeric(diagnostic?.predicted_peak)
+      ? `${temperature(diagnostic.predicted_peak)} · ${tr("진단용","diagnostic")}`:temperature(predicted);
+    const measured=numeric(actual)?temperature(actual):cycle?.accepted===false?tr("미확정","Unconfirmed"):missing;
+    const duration=numeric(cycle?.heating_duration_minutes) && cycle.heating_duration_minutes>=0
+      ? `${cycle.heating_duration_minutes.toFixed(1)}${english?" min":"분"}`:missing;
+    const exclusion=cycle?.end_reason==="NEXT_ON_BEFORE_PEAK"?tr("최고점 확인 전 재난방","Restart before peak confirmation")
+      : english?cycle?.quality_reason||"Excluded":this.cycleReason(cycle?.quality_reason);
+    const result=cycle?.accepted===true?tr("반영","Included"):cycle?.accepted===false?tr("제외 · ","Excluded · ")+exclusion:missing;
+    const change=numeric(cycle?.start_temperature) && numeric(cycle?.off_temperature)?cycle.off_temperature-cycle.start_temperature:null;
+    const target=record?.decision_target ?? cycle?.target_peak_temperature;
+    const outcomes={overshoot:tr("초과","Over"),within:tr("적정","Within"),undershoot:tr("미달","Under")};
+    const outcome=Object.hasOwn(outcomes,cycle?.stop_target_outcome)?outcomes[cycle.stop_target_outcome]:null;
+    const model=AFH_OFF_MODEL_LABELS[afhForecastModel(record)];
+    const prediction=[
+      ["model",tr("예측 모델","Prediction model"),model?model+(record?.off_learning_source==="long_term"?tr(" · 장기 학습"," · Long-term learning"):""):missing],
+      ["target",tr("목표온도","Target temperature"),temperature(target)],
+      ["forecast",tr("당시 예상 최고 온도","Forecast peak at stop"),forecastText],
+      ["peak",tr("실측 최고 온도","Measured peak temperature"),measured],
+      ["difference",tr("예측 오차 (예상 − 실제)","Prediction error (predicted − measured)"),signed(difference)],
+      ["residual",tr("잔열 상승량","Temperature rise from residual heat"),numeric(cycle?.residual_rise)?`${(cycle.residual_rise*factor).toFixed(2)} ${unit}`:missing],
+      ["stop_error",tr("정지 오차","Stop error"),numeric(cycle?.stop_target_error) && outcome?`${signed(cycle.stop_target_error)} · ${outcome}`:tr("비교 불가","Unavailable")],
+    ];
+    if(numeric(diagnostic?.predicted_peak))prediction.push(["diagnostic",
+      diagnostic.source==="stop_decision"?tr("종료 판단 시 진단용","Stop decision diagnostic"):tr("OFF 확인 시 진단용","Confirmation diagnostic"),
+      `${temperature(diagnostic.predicted_peak)} · ${tr("목표","target")} ${temperature(diagnostic.target)}`]);
+    if(numeric(cycle?.target_peak_temperature) && target!==cycle.target_peak_temperature)
+      prediction.push(["stop_target",tr("당시 정지 기준","Stop target"),temperature(cycle.target_peak_temperature)]);
+    if(numeric(record?.hybrid_summary_peak))
+      prediction.push(["summary_peak",tr("가동합산 요약 학습 예상 최고점","Hybrid summary predicted peak"),temperature(record.hybrid_summary_peak)]);
+    return {
+      key:JSON.stringify([this.selectedEntry,cycle?.curve_type,cycle?.id ?? cycle?.started_at ?? record?.off_at ?? null]),
+      duration,
+      excluded:cycle?.accepted===false?result:null,
+      summary:[[tr("정지 시각","Stopped"),timestamp(cycle?.off_at ?? record?.off_at ?? cycle?.ended_at)],
+        [tr("가동시간","Runtime"),duration],[tr("예상","Predicted"),forecastText],
+        [tr("실제","Actual"),measured],[tr("오차","Error"),numeric(difference)?signed(difference):tr("비교 불가","Unavailable")]],
+      groups:[
+        ["run",tr("운전 요약","Run summary"),[
+          ["period",tr("난방 구간","Heating period"),`${timestamp(cycle?.started_at)} → ${timestamp(cycle?.off_at ?? record?.off_at)}`],
+          ["change",tr("시작 → 정지","Start → stop"),numeric(change)?`${temperature(cycle.start_temperature)} → ${temperature(cycle.off_temperature)} (${change>0?"+":""}${(change*factor).toFixed(1)} ${unit})`:missing],
+          ["duration",tr("실제 가동시간","Actual runtime"),duration],["peak_at",tr("최고점 시각","Peak time"),timestamp(cycle?.peak_at)],
+        ]],
+        ["prediction",tr("예측 결과","Prediction results"),prediction],
+        ["decision",tr("정지 판단 상세","Stop decision details"),this.predictionStopRows(record,unit)],
+        ["learning",tr("학습 정보","Learning information"),[["result",tr("학습 반영","Learning status"),result]]],
+      ],
+    };
+  }
+
+  // Reuse one detail template and retain nested disclosure state for the same cycle. Related: panel.en.js, test_cycle_frontend.cjs.
+  renderPredictionCycle(root, view) {
+    if(!root.firstElementChild)root.innerHTML=`<div class="cycle-summary-grid">
+      <section data-cycle-section="run"><h3></h3><dl></dl></section>
+      <section data-cycle-section="prediction"><h3></h3><dl></dl></section></div>
+      <details class="cycle-decision" data-cycle-section="decision"><summary></summary><dl></dl></details>
+      <section class="cycle-learning" data-cycle-section="learning"><h3></h3><dl></dl></section>`;
+    if(root.recordKey!==view.key)root.querySelector(".cycle-decision").open=false;
+    root.recordKey=view.key;
+    for(const [key,title,rows] of view.groups){
+      const section=root.querySelector(`[data-cycle-section="${key}"]`);
+      section.querySelector(key==="decision"?"summary":"h3").textContent=title;
+      const nodes=[];
+      for(const [name,label,value] of rows){
+        const term=document.createElement("dt"),amount=document.createElement("dd");
+        term.textContent=label;amount.textContent=value;
+        if(name)amount.dataset.cycleValue=name;
+        nodes.push(term,amount);
+      }
+      section.querySelector("dl").replaceChildren(...nodes);
+    }
+  }
+
   // Compare original saved forecasts without recalculating with newer learning; related: runtime.py.
   drawPredictionHistory() {
     const root=this.shadowRoot.querySelector("#prediction");
     if(!root)return;
     const numeric=value=>typeof value==="number" && Number.isFinite(value);
     const unit=this._hass?.config?.unit_system?.temperature || "°C",factor=unit==="°F"?1.8:1;
-    const temperature=value=>numeric(value)?`${(value*factor+(unit==="°F"?32:0)).toFixed(1)} ${unit}`:"기록 없음";
     const timestamp=value=>{const date=new Date(typeof value==="number"?value*1000:value);return value && Number.isFinite(date.getTime())?new Intl.DateTimeFormat("ko-KR",{timeZone:this._hass?.config?.time_zone||"Asia/Seoul",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}).format(date):"기록 없음";};
     const status=this.predictionHistoryStatus;
     const accuracy=this.predictionHistory?.accuracy;
     this.drawDashboardCycleCharts(this.dashboardCycleHistoryStatus, unit, factor, timestamp, numeric);
     // Reuse the selected room's saved OFF evidence; related: curve_storage.py.
-    const latest = (this.predictionHistory?.cycles || []).reduce((previous, cycle) => {
+    const storedLatest = (this.predictionHistory?.cycles || []).reduce((previous, cycle) => {
       const offAt = Date.parse(cycle.off_at);
       return numeric(offAt) && (!previous || offAt > previous.offAt) ? {offAt, cycle} : previous;
     }, null)?.cycle;
-    const noRecord = status === "loading" ? "기록 조회 중" : status === "ready" ? "기록 없음" : "정보 없음";
-    const duration = numeric(latest?.heating_duration_minutes) && latest.heating_duration_minutes >= 0
-      ? `${latest.heating_duration_minutes.toFixed(1)}분` : noRecord;
-    // Display OFF-only evidence without inferring a peak. Related: runtime.py, curve_storage.py, panel.en.js.
-    const evidenceFor = cycle => cycle?.analysis?.prediction_comparison ?? cycle?.analysis?.off_snapshot;
-    // Older excluded rounds may retain the OFF estimate only in the sunrise baseline. Related: runtime.py.
-    // Confirmation estimates are diagnostic only and do not contribute to accuracy; related: runtime.py.
-    const peakFor = (cycle, record) => record?.predictions?.curve ?? record?.diagnostic_forecast?.predicted_peak ?? cycle?.analysis?.sunrise_prediction?.predicted_peak
-      ?? (cycle?.accepted === false ? cycle.analysis?.sunrise_peak_excess?.predicted_peak : null);
-    const changeFor = cycle => {
-      if (!numeric(cycle?.start_temperature) || !numeric(cycle.off_temperature)) return noRecord;
-      const delta = (cycle.off_temperature - cycle.start_temperature) * factor;
-      return `${temperature(cycle.start_temperature)} → ${temperature(cycle.off_temperature)} (${delta > 0 ? "+" : ""}${delta.toFixed(1)} ${unit})`;
+    // Keep the run summary and OFF diagnostics on the same recorded transition. Related: runtime.py, curve_storage.py.
+    const selected=this.selectedState();
+    const available=selected && !["unknown","unavailable"].includes(selected.state) && this._hass?.connection?.connected!==false;
+    const snapshot=available?selected.attributes?.last_off_prediction:null;
+    const storedOffAt=Date.parse(storedLatest?.off_at)/1000;
+    const newerSnapshot=numeric(snapshot?.off_at) && numeric(storedOffAt) && snapshot.off_at>storedOffAt+30;
+    const latest=newerSnapshot?null:storedLatest;
+    const matchingSnapshot=snapshot && (!storedLatest || newerSnapshot
+      || (numeric(snapshot.off_at) && numeric(storedOffAt) && Math.abs(snapshot.off_at-storedOffAt)<=30));
+    // Resolve evidence once so the latest card and its history row cannot disagree. Related: runtime.py, curve_storage.py.
+    const latestComparison=available?selected.attributes?.last_peak_comparison:null;
+    const recordFor=cycle=>{
+      const saved=cycle?.analysis?.prediction_comparison ?? cycle?.analysis?.off_snapshot;
+      const off=Date.parse(cycle?.off_at)/1000;
+      const matches=record=>numeric(off) && numeric(record?.off_at) && Math.abs(off-record.off_at)<=30;
+      const completed=cycle===storedLatest && cycle?.accepted!==false && matches(latestComparison)?latestComparison:null;
+      const retained=cycle===storedLatest && matches(snapshot)?snapshot:null;
+      return saved || completed || retained?{...completed,...saved,...retained}:null;
     };
-    const exclusion = cycle => cycle.end_reason === "NEXT_ON_BEFORE_PEAK"
-      ? (this.panelEnglish ? "Restart before peak confirmation" : "최고점 확인 전 재난방")
-      : this.panelEnglish ? cycle.quality_reason || "Excluded" : this.cycleReason(cycle.quality_reason);
-    const unconfirmed = this.panelEnglish ? "Unconfirmed" : "미확정";
-    const comparison = evidenceFor(latest);
-    const actual = latest?.peak_temperature ?? comparison?.actual_peak;
-    const predicted = peakFor(latest, comparison);
-    const difference = numeric(actual) && numeric(predicted) ? actual - predicted : null;
-    const dashboardValues = {
-      period: latest ? `${timestamp(latest.started_at)} → ${timestamp(latest.off_at)}` : noRecord,
-      result: !latest ? noRecord : latest.accepted === false
-        ? (this.panelEnglish ? "Excluded · " : "제외 · ") + exclusion(latest) : (this.panelEnglish ? "Included" : "반영"),
-      change: changeFor(latest),
-      forecast: numeric(predicted) ? temperature(predicted) + (numeric(comparison?.diagnostic_forecast?.predicted_peak) && !numeric(comparison?.predictions?.curve) ? (this.panelEnglish ? " · diagnostic" : " · 진단용") : "") : noRecord,
-      accuracy: status === "ready" ? accuracy?.count > 0 && numeric(accuracy.mean_absolute_error)
-        ? `${accuracy.count}회 · 평균 절대오차 ${(accuracy.mean_absolute_error * factor).toFixed(2)} ${unit}`
-        : "비교 기록 없음" : noRecord,
-      duration,
-      peak: numeric(actual) ? temperature(actual) : latest?.accepted === false ? unconfirmed : noRecord,
-      difference: numeric(difference) ? `${difference > 0 ? "+" : ""}${(difference * factor).toFixed(2)} ${unit}`
-        : status === "ready" ? "비교 기록 없음" : noRecord,
-      residual: numeric(latest?.residual_rise) ? `${(latest.residual_rise * factor).toFixed(2)} ${unit}` : noRecord,
-    };
-    for (const [key, value] of Object.entries(dashboardValues)) {
-      this.shadowRoot.querySelector(`[data-dashboard-history="${key}"]`).textContent = value;
-    }
+    const comparison=latest?recordFor(latest):matchingSnapshot?snapshot:null;
+    const latestView=this.predictionCycleView(latest,comparison,unit);
+    this.renderPredictionCycle(root.querySelector(".previous-stop .prediction-cycle"),latestView);
     const previousRuntime = root.querySelector('[data-previous-run="true"] [data-prediction="live-runtime"]');
     if (previousRuntime) {
-      previousRuntime.textContent = status === "loading" || numeric(latest?.heating_duration_minutes) ? duration : "기록 없음";
+      previousRuntime.textContent = status === "loading" || numeric(latest?.heating_duration_minutes) ? latestView.duration : "기록 없음";
     }
     const retention = root.querySelector(".history-retention");
     retention.textContent = afhRetentionText(this.predictionHistory);
@@ -1888,99 +1986,39 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       accuracyList.append(term,amount);
     }
     accuracyList.parentElement.hidden = !accuracyList.childElementCount;
-    root.querySelector(".previous-stop").hidden = !latest && !this.selectedState()?.attributes?.last_off_prediction;
+    root.querySelector(".previous-stop").hidden = !latest && !comparison;
     const rows=root.querySelector(".prediction-history-rows");
-    const latestComparison = this.selectedState()?.attributes?.last_peak_comparison;
-    const signature=JSON.stringify([this.predictionHistory,latestComparison,unit,this._hass?.config?.time_zone,locale]);
+    const signature=JSON.stringify([this.selectedEntry,this.predictionHistory,snapshot,latestComparison,status,unit,this._hass?.config?.time_zone,locale]);
     if(rows.historySignature===signature)return;
     rows.historySignature=signature;
-    rows.replaceChildren();
+    const existing=new Map([...rows.children].map(node=>[node.cycleKey,node]));
+    const ordered=[];
     const stopTime = cycle => Date.parse(cycle.off_at || cycle.ended_at);
     for(const cycle of [...(this.predictionHistory?.cycles||[])].sort((a,b)=>stopTime(b)-stopTime(a)).slice(0,5)){
-      const saved=evidenceFor(cycle);
-      const latest=latestComparison;
-      const off=Date.parse(cycle.off_at)/1000;
-      const comparison=saved || (cycle.accepted !== false && numeric(off) && numeric(latest?.off_at) && Math.abs(off-latest.off_at)<=30?latest:null);
-      const predicted=peakFor(cycle, comparison);
-      const actual=comparison?.actual_peak ?? cycle.peak_temperature;
-      const difference=numeric(predicted)&&numeric(actual)?predicted-actual:null;
-      const errorText=numeric(difference)?`${difference>0?"+":""}${(difference*factor).toFixed(2)} ${unit}`:"비교 불가";
-      const details=document.createElement("details"),heading=document.createElement("summary"),list=document.createElement("dl");
-      const measured = cycle.accepted === false && !numeric(actual) ? unconfirmed : temperature(actual);
-      // Keep summary columns aligned across rounds. Related: curve_storage.py, test_cycle_frontend.cjs.
-      const cells = [
-        [english?"Stopped":"정지 시각",timestamp(cycle.off_at||cycle.ended_at)],
-        [english?"Runtime":"가동시간",numeric(cycle.heating_duration_minutes)?cycle.heating_duration_minutes.toFixed(1)+(english?" min":"분"):"—"],
-        [english?"Predicted":"예상",temperature(predicted)], [english?"Actual":"실제",measured], [english?"Error":"오차",errorText],
-      ];
-      for (const [label,value] of cells) {
+      const view=cycle===latest?latestView:this.predictionCycleView(cycle,recordFor(cycle),unit);
+      const details=existing.get(view.key) || document.createElement("details");
+      if(!details.firstElementChild){
+        const body=document.createElement("div");body.className="prediction-cycle";
+        details.append(document.createElement("summary"),body);
+      }
+      details.cycleKey=view.key;
+      const heading=details.firstElementChild;
+      heading.replaceChildren();
+      for (const [label,value] of view.summary) {
         const cell=document.createElement("span"), caption=document.createElement("small");
         caption.textContent=label;
         cell.append(caption,value);
         heading.append(cell);
       }
-      if (cycle.accepted === false) {
+      if (view.excluded) {
         const reason=document.createElement("small");
-        reason.textContent=(english?"Excluded · ":"제외 · ")+exclusion(cycle);
+        reason.textContent=view.excluded;
         heading.firstChild.append(reason);
       }
-      const stopError = cycle.stop_target_error;
-      const outcomeLabels = english ? {overshoot:"Over", within:"Within", undershoot:"Under"}
-        : {overshoot:"초과", within:"적정", undershoot:"미달"};
-      const stopLabel = english ? "Stop error" : "정지 오차";
-      const comparable = numeric(stopError) && Object.hasOwn(outcomeLabels, cycle.stop_target_outcome);
-      const stopText = comparable
-        ? `${stopError > 0 ? "+" : ""}${(stopError * factor).toFixed(2)} ${unit} · ${outcomeLabels[cycle.stop_target_outcome]}`
-        : english ? "Unavailable" : "비교 불가";
-      for (const [label, value] of [[english ? "Start → stop" : "시작 → 정지", changeFor(cycle)],
-                                    [english ? "Stop target" : "당시 정지 기준", temperature(cycle.target_peak_temperature)],
-                                    [stopLabel, stopText]]) {
-        const term = document.createElement("dt"), amount = document.createElement("dd");
-        term.textContent = label;
-        amount.textContent = value;
-        list.append(term, amount);
-      }
-      if (AFH_OFF_MODEL_LABELS[comparison?.off_model]) {
-        const term = document.createElement("dt"), amount = document.createElement("dd");
-        term.textContent = "예측 모델";
-        amount.textContent = AFH_OFF_MODEL_LABELS[comparison.off_model]+(comparison.off_learning_source==="long_term"?" · 장기 학습":"");
-        list.append(term, amount);
-      }
-      if(numeric(comparison?.hybrid_summary_peak)){
-        const term=document.createElement("dt"),amount=document.createElement("dd");
-        term.textContent="가동합산 요약 학습 예상 최고점";
-        amount.textContent=temperature(comparison.hybrid_summary_peak);
-        list.append(term,amount);
-      }
-      if (numeric(comparison?.diagnostic_forecast?.predicted_peak)) {
-        const term=document.createElement("dt"),amount=document.createElement("dd");
-        term.textContent=comparison.diagnostic_forecast.source === "stop_decision"
-          ? (english ? "Stop decision diagnostic" : "종료 판단 시 진단")
-          : (english ? "Confirmation diagnostic" : "OFF 확인 시 진단");
-        amount.textContent=`${temperature(comparison.diagnostic_forecast.predicted_peak)} · ${english ? "target" : "목표"} ${temperature(comparison.diagnostic_forecast.target)}`;
-        list.append(term,amount);
-      }
-      const control = comparison?.off_control;
-      if (control) {
-        const metadata = [["정지 판단",afhOffControlText(control, english).join(" · ")]];
-        const planEvidence = afhRuntimePlanEvidence(control, english);
-        if (planEvidence) {
-          metadata.push([english ? "Runtime plan basis" : "정지 계획 근거", planEvidence]);
-        } else if (numeric(control.planned_minutes)) {
-          const minutes = (control.original_planned_minutes ?? control.planned_minutes).toFixed(1);
-          metadata.push(["초기 OFF 계획",english ? `${minutes} min` : `${minutes}분`]);
-        }
-        for (const [label,value] of metadata) {
-          const term=document.createElement("dt"),amount=document.createElement("dd");
-          term.textContent=label;amount.textContent=value;list.append(term,amount);
-        }
-      }
-      const diagnosticLabel = comparison?.diagnostic_forecast?.source === "stop_decision" ? "종료 판단 시 진단용" : "OFF 확인 시 진단용";
-      for(const [label,value] of [["난방 시작",timestamp(cycle.started_at)],["난방 정지",timestamp(cycle.off_at)],["실제 가동시간",numeric(cycle.heating_duration_minutes)?`${cycle.heating_duration_minutes.toFixed(1)}분`:"기록 없음"],["최고점 시각",timestamp(cycle.peak_at)],["관측 결과",numeric(actual)?"최고온도 기록 있음":"최고온도 기록 없음"],["예측 기록",numeric(comparison?.diagnostic_forecast?.predicted_peak)&&!numeric(comparison?.predictions?.curve)?diagnosticLabel:numeric(predicted)?"당시 저장값":"당시 예측값 기록 없음"],["학습 반영",cycle.accepted?"반영":"제외"]]){
-        const term=document.createElement("dt"),amount=document.createElement("dd");term.textContent=label;amount.textContent=value;list.append(term,amount);
-      }
-      details.append(heading,list);rows.append(details);
+      this.renderPredictionCycle(details.querySelector(".prediction-cycle"),view);
+      ordered.push(details);
     }
+    rows.replaceChildren(...ordered);
   }
 
   // Completed comparisons own their predictions/errors; confidence needs matching OFF metadata.
