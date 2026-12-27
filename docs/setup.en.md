@@ -2,6 +2,12 @@
 
 [Guide index](README.en.md) · [한국어](setup.md) · Next: [Operation and learning](operation.en.md)
 
+> [!TIP]
+> **Start with the required devices and check operation using the defaults.**
+> Outdoor/weather/workday inputs and extra saving features are optional.
+
+[Devices](#1-prepare-the-entities) · [Control type](#2-choose-a-control-type) · [Settings](#3-enter-heating-settings) · [First run](#4-check-the-first-run)
+
 ## 1. Prepare the entities
 
 Check that the following entities work in Home Assistant before adding this integration. Developer tools → States shows entity IDs and attributes.
@@ -33,11 +39,27 @@ Integrated groups require all switches to confirm the same state. Mixed or unava
 
 ### Climate lower and upper setpoints
 
+The integration **requests heat with a higher target and a stop with a lower target** on your existing thermostat.
+
+| Request | Default sent to the thermostat |
+| --- | --- |
+| Heat on | 30°C |
+| Heat off | 18°C |
+
+> [!IMPORTANT]
+> These are separate from your room target.
+> The thermostat may still heat after receiving the lower value. Check actual activity.
+
+<details>
+<summary>How are thermostat responses and runtime checked?</summary>
+
 Defaults are **18°C lower** and **30°C upper**. These are requests sent to the existing thermostat, separate from this integration's room target. The values must be within the thermostat's supported range.
 
 For a room target of 23°C, the existing thermostat may display 30°C when heat is requested and 18°C when a stop is requested. The integration records and learns from the interval between reported upper and lower setpoints. If the thermostat's own measured temperature is below the lower setpoint, it may continue heating after applying that setpoint.
 
 The Climate **command confirmation delay** defaults to 1 second and accepts 1–300 seconds. After either an ON or OFF request, the integration confirms the command against the latest reported target when the delay ends. A temporary return to the previous target during the wait does not trigger another request. Actual heating activity follows the thermostat's `hvac_action`.
+
+</details>
 
 ## 3. Enter heating settings
 
@@ -50,14 +72,35 @@ Enter minimum ON/OFF times, maximum continuous runtime and external override aut
 | HEAT stop differential | 0.0°C | HEAT stops at the target plus this value. |
 | Minimum ON time | 15 min | Minimum normal heating duration. The allowed range is 0–60 minutes. |
 | Maximum continuous runtime | 60 min | Limits each run from the time the heater confirms ON. The allowed range is 30–180 minutes. |
+| Base minimum OFF time | 60 min | Default for new installations. The setup form allows 30–60 minutes, and existing saved values are preserved. |
+
+<details>
+<summary>Other settings and defaults</summary>
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
 | Heater outage grace period for learning | 60 s | Delays the decision to exclude an active learning cycle for a heater outage. The allowed range is 0–300 seconds. Set it to 0 to exclude the cycle immediately. |
 | Climate command confirmation delay | 1 s | For Climate control, wait this long after an ON or OFF request before checking the latest target temperature. The allowed range is 1–300 seconds. |
-| Base minimum OFF time | 60 min | Default for new installations. The setup form allows 30–60 minutes, and existing saved values are preserved. |
 | Minimum off time multiplier | 2.0× | Choose 0–3 in steps of 0.1. Set it to 0 to disable the extra runtime-based wait. |
 | External override auto recovery | 0 min (off) | After an external operation stops control, return to the previous HEAT/AUTO mode once the configured delay passes. The allowed range is 0–720 minutes; 0 shows a Home Assistant notification and keeps manual reset. |
 | Temperature report interval limit | 900 s / 15 min | An observation-related timing setting, also used for outdoor-value validity. An unchanged indoor number does not by itself define a heating shutdown timer. |
 | HOME temperature | 23°C | Target applied by the HOME preset. |
 | AWAY temperature | 18°C | Target applied by the AWAY preset. |
+
+</details>
+
+### If heating does not start immediately
+
+A minimum OFF wait may still apply. With a 60-minute base and multiplier 2:
+
+| Previous run | Minimum wait after stopping |
+| --- | --- |
+| 30 minutes | 60 minutes |
+| 60 minutes | 120 minutes |
+| 180 minutes | 360 minutes |
+
+<details>
+<summary>Waiting calculations, setup flow and sensor checks</summary>
 
 The minimum OFF interval is the longer of **the base minimum** and **the previous continuous runtime × multiplier**. With a 60-minute base and a 180-minute run, the wait is 360 minutes at 2×, 180 minutes at 1× and 60 minutes at 0×. Changes take effect the next time heating stops.
 
@@ -69,11 +112,16 @@ Set heating temperature offsets and operating times on separate screens, then en
 
 Indoor and outdoor temperature sensors and the selected weather entity are checked at startup and every five minutes. One unavailable or unknown check reuses the last valid value once. After two consecutive misses, an unavailable indoor sensor stops heating and excludes the learning cycle. Optional sensors are omitted from the features that depend on them. New overheating readings take effect at the next check.
 
+</details>
+
 ### Edit settings after setup
 
 Administrators can select a room in the floor heating sidebar's **Settings** tab and edit its operating options and sensors. Choose **Save** to review the room name and each change. Confirming reloads the room's configuration and may briefly interrupt heating. Choose **Cancel** to restore saved values.
 
 Hidden but enabled setting entities remain usable. Disabled entities and settings outside your permissions do not.
+
+<details>
+<summary>Add later: Predictive ON, Morning saving and Sunrise saving</summary>
 
 ### Configure optional AUTO features
 
@@ -84,6 +132,8 @@ Use **Dashboard → Operation settings** for Predictive ON, prediction mode, Mor
 - **Sunrise saving:** Choose separate delays after sunrise and before sunset under Settings, 0–180 minutes each and 60 by default. Previous fixed clock schedules are retired.
 
 External override auto recovery also requires a valid sensor, confirmed heater OFF, no pending command and no other protective fault after its timer expires. Minimum OFF time still applies.
+
+</details>
 
 ## 4. Check the first run
 

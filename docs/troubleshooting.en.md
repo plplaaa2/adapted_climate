@@ -2,6 +2,87 @@
 
 [Guide index](README.en.md) · [한국어](troubleshooting.md)
 
+## Check these three things first
+
+- [ ] Are you viewing the correct **room, mode and target**?
+- [ ] Are the indoor sensor and heater reporting valid states?
+- [ ] Does **Heater status** show a wait or fault reason?
+
+**Being below target does not always mean heating should start immediately.**
+The start threshold, minimum OFF wait and protection conditions also matter.
+
+## Common questions
+
+<details>
+<summary>The room is below target but heating has not started</summary>
+
+1. If the mode is OFF, select the intended HEAT or AUTO mode.
+2. Check status for a **minimum OFF wait, residual wait or fault**.
+3. With Predictive ON, check the [mode-specific thresholds](operation.en.md#predictive-on-and-prediction-modes).
+
+Do not delete and reinstall just to bypass a wait. Check other automations controlling the same device.
+
+</details>
+
+<details>
+<summary>Heating stops below target or its cutoff moves later</summary>
+
+AUTO may stop early when residual heat can reach target, or extend within supported limits when more heating is needed.
+
+In **Prediction Analysis**, compare original/final plans and the current reason. Check Morning and Sunrise saving targets separately. [How AUTO behaves](operation.en.md#what-to-expect-in-auto)
+
+</details>
+
+<details>
+<summary>Climate control received OFF but the heater is still running</summary>
+
+A stop request lowers the existing thermostat's target. If its own temperature is still below that value, it may continue heating.
+
+Check its current temperature, target and actual activity together. [Climate control explained](setup.en.md#climate-lower-and-upper-setpoints)
+
+</details>
+
+<details>
+<summary>Learning does not increase or Peak confirmation takes a long time</summary>
+
+Not every on/off pair creates one valid cycle. Residual heat and actual cooling reports may still need to be observed.
+
+1. Select the cycle in **Learning Analysis**.
+2. Check exclusions, holds and missing observations.
+3. Collect normal runs rather than changing several settings at once.
+
+Repeated unchanged temperatures alone do not confirm a Peak. [Readiness](operation.en.md#learning-readiness)
+
+</details>
+
+<details>
+<summary>Morning or Sunrise saving does not apply</summary>
+
+Enabled is different from active. Check readiness and application reasons in **Prediction Analysis**.
+
+- Morning saving: AUTO/HOME, workday sensor, departure time and cooling support.
+- Sunrise saving: daylight window, qualifying samples and a supported stop model.
+
+[Morning saving](operation.en.md#morning-saving-on-workdays-and-holidays) · [Sunrise saving](operation.en.md#sunrise-saving)
+
+</details>
+
+<details>
+<summary>Older charts or the migration button are missing</summary>
+
+Raw, detailed and operation records now retain **120 days**. Data already deleted under earlier policies cannot return.
+
+Manual learning-history migration was removed in 1.3.0. Automatic schema upgrades do not automatically relearn excluded historical cycles.
+
+</details>
+
+## If the issue remains
+
+Collect the information below and check the complete symptom tables. Avoid repeated resets before identifying a recurring fault.
+
+<details>
+<summary>All symptom tables, fault recovery and older-version logs</summary>
+
 ## Setup and first run
 
 | Symptom | Checks |
@@ -51,7 +132,16 @@ Even after its deadline, automatic recovery requires a valid indoor sensor, conf
 | Migration button is absent or old timeouts remain | Manual learning-history migration and its dedicated recovery paths were removed in 1.3.0. Automatic schema upgrades do not automatically relearn old cycles. Held bins cannot replace actual reports or approve exclusions. |
 | Older raw charts are absent | Raw intervals, detailed cycles and operation history now retain 120 days. Data deleted by earlier policies cannot be reconstructed; learned summaries are separate. |
 
+</details>
+
 ## Collecting diagnostics
+
+1. Record the affected **room and event time**.
+2. Download JSON from both **Learning Analysis and Prediction Analysis**.
+3. Include the target/current temperature, mode, expected behavior and actual behavior.
+
+<details>
+<summary>Download paths and diagnostic JSON fields</summary>
 
 1. Select the affected room in the **바닥난방** sidebar panel.
 2. Use **Learning Analysis → Learning data JSON download** for cycles and learning evidence.
@@ -62,3 +152,5 @@ Even after its deadline, automatic recovery requires a valid indoor sensor, conf
 If the peak exceeds the target after a predictive stop, find the heating cycle's `analysis.prediction_comparison` in the learning JSON. Under `off_control.runtime_shutdown_limits`, check the runtime before limits were applied (`model_minutes`), the applied minimum (`applied_minimum`), and what set the planned runtime (`planned_by`). The values used when the stop was first scheduled appear under `off_control.reserved_runtime_shutdown_limits`. Compare `actual_peak` with the cycle's `target_peak_temperature`, and check `heating_duration_minutes` for actual runtime. These fields appear on cycles with saved prediction evidence.
 
 See [Maintenance](maintenance.en.md) for backups and historical recovery.
+
+</details>

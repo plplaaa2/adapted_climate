@@ -2,39 +2,136 @@
 
 [Guide index](README.en.md) · [한국어](operation.md)
 
+> [!TIP]
+> **Start with a target temperature and use AUTO as usual.**
+> Basic temperature control works while learning is incomplete. Enable optional features one at a time when you need them.
+
+[Modes](#modes-and-presets) · [Early starts and stops](#what-to-expect-in-auto) · [Predictive ON](#predictive-on-and-prediction-modes) · [Morning saving](#morning-saving-on-workdays-and-holidays) · [Sunrise saving](#sunrise-saving)
+
 ## Modes and presets
 
-| Mode | Behavior |
+| What you want | Choose |
 | --- | --- |
-| OFF | Disables automatic control and requests a stop; verify the device actually stops. |
-| HEAT | Uses the target, start/stop differentials and minimum ON/OFF times. |
-| AUTO | Adds learned predictive starts and stops to basic control. |
+| Stop heating | **OFF** — then check that the heater actually stops |
+| Start and stop using temperature thresholds | **HEAT** |
+| Also use learned heating behavior | **AUTO** |
 
-**HOME** and **AWAY** change the target temperature. Use HOME for normal learning. AWAY cycles do not count toward the shared model.
-
-## Predictive ON and prediction modes
-
-Enable **Predictive ON** and select a mode under **Dashboard → Operation settings**. Enabling it requires ten qualifying regular heating runtime samples. With Predictive ON enabled in AUTO, the mode adjusts the start differential; HEAT thresholds and stop differentials are unchanged.
-
-| Mode | AUTO start differential | Normal start with target 23°C and configured differential 0.5°C |
-| --- | --- | --- |
-| Eco | Configured value | At or below 22.5°C |
-| Balanced (default) | Configured value minus 0.1°C | At or below 22.6°C |
-| Comfort | Configured value minus 0.2°C | At or below 22.7°C |
-
-The differential cannot fall below zero. With Predictive ON disabled, the configured differential applies unchanged. Early starts need sufficient evidence and a temperature above this normal threshold but below target. Mode changes do not bypass minimum OFF time.
+**HOME and AWAY change the target temperature**, not the operating mode. Normal learning is collected in HOME; AWAY heating does not update the shared model.
 
 ## What to expect in AUTO
 
-- **Heating starts early.** The system estimates how much the room will cool before the floor warms up.
-- **Heating stops below the target.** The floor continues to release heat after shutdown. Check the recorded peak to see how warm the room got.
-- **Heating runs longer than planned.** If the predicted peak is too low, AUTO can extend the run within its limit. It checks during the last five minutes.
-- **Predictions are missing.** Keep your usual schedule. Check the learning panel for excluded cycles. Changing the target during heating recalculates the stop prediction. Interrupting a cycle can exclude it from learning.
+| What you see | What it means |
+| --- | --- |
+| Heating starts before the room feels cold | It can start early because the floor takes time to warm up. |
+| Heating stops below target | Stored heat in the floor is expected to keep warming the room. |
+| The scheduled stop moves later | With supporting evidence, heating can continue within its safety limits. |
+| No prediction appears | Basic temperature control remains available; check learning exclusions. |
 
-The maximum run time applies in HEAT and AUTO. Two consecutive missed indoor temperature checks stop heating. A missing optional sensor only affects features that use it.
+### Why observation continues after a stop
+
+```mermaid
+flowchart LR
+    A["Heating on"] --> B["Heating stops"]
+    B --> C["Residual heat warms room"]
+    C --> D["Highest temperature confirmed"]
+    D --> E["Cooling observed"]
+```
+
+**The stop time and the warmest time can differ.** A **Peak** is the confirmed highest temperature after heating. Switching on and off once does not automatically produce one valid learning cycle.
+
+## Learning readiness
+
+| Feature | What it needs |
+| --- | --- |
+| Basic temperature control | Valid devices plus normal waiting and protection conditions |
+| Runtime-based predictive stopping | **At least three** valid cycles with measured runtime and confirmed Peak |
+| Newly enabling Predictive ON | **Ten** qualifying regular runtime samples; actual prediction also needs cooling/response evidence |
+| Applying Sunrise saving | **Ten** qualifying regular samples and a supported stop model |
+
+The count alone does not cover every weather condition or runtime. Basic control applies when evidence is insufficient. Enabled, ready and active are separate states.
+
+## Predictive ON and prediction modes
+
+**Predictive ON can start a little early because the floor takes time to warm up.**
+
+1. Enable **Dashboard → Operation settings → Predictive ON**.
+2. Choose a mode. **Balanced** is the default.
+3. Check the reason in **Prediction Analysis** and actual activity in **Heater status**.
+
+Example: **target 23°C, configured start differential 0.5°C**.
+
+| Mode | Normal heating is considered at or below |
+| --- | --- |
+| Eco | 22.5°C |
+| Balanced | 22.6°C |
+| Comfort | 22.7°C |
+
+An eligible forecast can start earlier above that threshold. **Predictive ON never starts at or above target.** Minimum OFF time and protective conditions still apply.
 
 <details>
-<summary>Runtime limits, thermostat commands and sensor outages</summary>
+<summary>What if my configured differential is different?</summary>
+
+In AUTO with Predictive ON enabled, Balanced subtracts 0.1°C and Comfort 0.2°C from the configured start differential. Eco keeps it unchanged; the result cannot be negative. HEAT and disabled Predictive ON use the configured value. These modes do not change stop differentials.
+
+</details>
+
+## Morning saving on workdays and holidays
+
+**Morning saving can avoid an unnecessary predictive start or reduce the last heating run before departure.** On holidays it can use the learned onset of natural warming from sunlight.
+
+- [ ] Select today's workday sensor under **Settings → Sensor connections**.
+- [ ] For decisions before midnight, select a different sensor for tomorrow.
+- [ ] Save a local departure time in **Operation settings**. **00:00 disables it**.
+- [ ] Enable **Morning saving** in AUTO and HOME. Deferring Predictive ON also requires Predictive ON enabled.
+
+| Day | Deadline and evidence |
+| --- | --- |
+| Workday sensor on | Saved departure time |
+| Workday sensor off | Sunny weather, outdoor/sunrise data and learned natural warming |
+
+> [!NOTE]
+> **Departure is not a forced-stop timer.**
+> Regular starts and safety conditions remain. Without enough evidence, ordinary control applies.
+
+## Sunrise saving
+
+**Sunrise saving lowers the AUTO stop target during a daylight window.** With a 23°C target and 0.5°C AUTO stop differential, it uses **23°C instead of 23.5°C** while applied.
+
+1. Enable **Operation settings → Sunrise saving**.
+2. Adjust the window under **Settings → Sunrise saving**.
+
+| Setting | Default | Sunrise 07:00, sunset 18:00 |
+| --- | --- | --- |
+| Delay after sunrise | 60 minutes | From 08:00 |
+| Advance before sunset | 60 minutes | Until just before 17:00 |
+
+Each accepts 0–180 minutes. Set both to zero for full daylight.
+
+> [!IMPORTANT]
+> Previous fixed start/end clock schedules are retired.
+> This feature does not schedule heating on or off at a clock time. A planned run overlapping the saving window can be recalculated in advance, so its revised stop may be earlier than the window.
+
+## Reading the panel
+
+| Your question | Where to look |
+| --- | --- |
+| Is heating actually on? | **Dashboard → Heater status** |
+| Why start or stop? | **Prediction Analysis** |
+| How much learning is available? | **Learning Analysis** |
+| Change temperatures, times or sensors | **Settings** — administrators only |
+
+- **Common heating curve:** Observed warming after heating starts. Also used for forecast correction and bounded extension reviews.
+- **Common cooling curve:** A comparison of cooling after Peak; the comparison graph itself does not change control.
+- **Forecast error:** A comparison after an outcome is available, separate from sample counts or model confidence.
+
+---
+
+## When you need more detail
+
+Open these only to investigate calculations or a problem.
+
+<details>
+<summary>Detailed sensor, communication and runtime behavior</summary>
 
 ## Runtime limit and heater outages
 
@@ -51,7 +148,7 @@ When the heater's state is temporarily unknown, the integration holds temperatur
 </details>
 
 <details>
-<summary>How predictions and early stops work</summary>
+<summary>Calculation rules: starts, stops, curves and extensions</summary>
 
 ## Initial learning and predictive control
 
@@ -105,7 +202,7 @@ In **Prediction Analysis**, the stop error is the measured peak minus the stop t
 </details>
 
 <details>
-<summary>Predictive ON diagnostics and peak/cooling observations</summary>
+<summary>Diagnostics: JSON, Peak confirmation and cooling</summary>
 
 ### Predictive ON decision diagnostics
 
@@ -141,9 +238,9 @@ Find the summary under **Learning Analysis → Cooling cycle → Sustained cooli
 </details>
 
 <details>
-<summary>Workday/holiday morning saving and sunrise saving</summary>
+<summary>Morning and Sunrise saving: detailed evidence rules</summary>
 
-## Morning saving on workdays and holidays
+### Detailed morning saving rules
 
 Enable Morning saving in operation settings, select a workday sensor and save a local departure time. Midnight disables Morning saving.
 
@@ -171,7 +268,7 @@ In AUTO at HOME, observation starts after the room cools below the setpoint with
 
 The first reading within 150 seconds of departure is compared with the forecast. Heating, gaps and restarts interrupt observation. The mean absolute error covers up to 30 completed comparisons and clears on learning reset.
 
-## Sunrise saving
+### Detailed sunrise saving rules
 
 When the ordinary runtime forecast overlaps the sunrise saving window, the reservation is recalculated using the saving target. The recalculated cutoff may occur before the actual window begins. Anticipated saving and actual daylight are recorded separately. Minimum and maximum runtime limits still apply.
 
@@ -200,22 +297,12 @@ The **Solar gain** curve starts observing 60 minutes after Home Assistant's sunr
 </details>
 
 <details>
-<summary>When learning is ready</summary>
+<summary>What the readiness sensors report</summary>
 
-## Learning readiness
+### Readiness diagnostics
 
 The Predictive ON and Sunrise Saving switches start off in new installations and can be enabled once ten qualifying regular heating runtime samples are available. Below ten, the dashboard shows the current sample count. Previously enabled settings persist and can still be turned off.
 
 The integration's device page in Home Assistant includes three diagnostic binary sensors named **Predictive OFF Ready**, **Predictive ON Ready**, and **Sunrise Saving Ready**. A sensor turns on when the corresponding feature has enough learned evidence to make a prediction. Feature enablement and current operation are reported separately. Sensor attributes show available models and why readiness conditions have yet to be met.
 
 </details>
-
-## Reading the panel
-
-| View | What to check |
-| --- | --- |
-| Dashboard | Selected room, temperature, control state, heating information and recent results |
-| Prediction Analysis | Original/final cutoff, decisions and command confirmation, common heating/cooling curves, control/diagnostic Peaks and errors |
-| Learning Analysis | Acceptance/exclusion reasons, Current/Long-term evidence and observations |
-
-Heating and Cooling are separate records even within one run. Active cycles appear after completion. Sample count and internal model confidence do not equal measured accuracy; check stored forecast-to-outcome comparisons as well.
