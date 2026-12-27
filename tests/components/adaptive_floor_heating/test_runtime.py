@@ -3596,6 +3596,100 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(cap, expected)
             self.assertAlmostEqual(remaining, expected - 5)
 
+    # Exercise advisory morning targets through real decisions and virtual commands.
+    # Related: runtime.py, predictive_off_control.py, actuator.py.
+    async def _run_morning_review_validation(self, forecast=None, validation="normal", planned=None,
+                                             temperature=23.2, elapsed=30, minimum_on=0, expected="HEATING"):
+        from datetime import time as clock
+        from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
+
+        r = self.runtime
+        wall = datetime(2026, 12, 18, 5, tzinfo=UTC).timestamp()
+        self.write("sensor.room", "22.5")
+        self.write("binary_sensor.today", "on")
+        await r.async_start()
+        r.controller.settings = Settings(hot_tolerance=.5, cold_tolerance=.5,
+                                         minimum_on_time=minimum_on, minimum_off_time=0)
+        r.set_target(23)
+        r.set_mode("auto")
+        await self.settle()
+        r.workday_sensor, r.departure_time = "binary_sensor.today", clock(8)
+        r.automatic_saving = True
+        model = CurveStandards()
+        model.load_runtime_samples([(15, .3), (30, .7), (35, .8)] * 4)
+        holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.2,
+                      lag=60, outdoor=4, cooling={}, target_temperature=23,
+                      boiler_on_seconds=m*60, hold_seconds=(m+180)*60) for m in (29, 30, 31)]
+        r.curve_store = SimpleNamespace(model=model, save=AsyncMock(), morning_holds=holds)
+        now = self.hass.loop.time()
+        r.actuator.changed_at = now - elapsed * 60
+        cycle = r.curve_tracker.cycle
+        cycle.started_at = wall
+        cycle.last_tick, cycle.next_tick = wall + elapsed * 60, wall + (elapsed + 5) * 60
+        if planned is not None:
+            r._runtime_off_started_at = r.actuator.changed_at
+            r._runtime_off_planned_at = r.actuator.changed_at + planned * 60
+            r.runtime_off_plan = dict(model="runtime", planned_minutes=planned, off_learning_source="global",
+                planned_off_at=wall + planned * 60, runtime_shutdown_limits=dict(
+                    mode="regular", prediction_source="regular_runtime", applied_minimum=0))
+        try:
+            with (patch("time.time", return_value=wall + elapsed * 60),
+                  patch.object(self.hass.loop, "time", return_value=now),
+                  patch.object(r, "_hybrid_peak", return_value=(forecast, 3)),
+                  patch.object(r, "_morning_cutoff", wraps=r._morning_cutoff) as cutoff):
+                if validation != "normal":
+                    patcher = patch("custom_components.adaptive_floor_heating.predictive_off_control.last_run",
+                                    **({"side_effect": ValueError("review unavailable")} if validation == "error"
+                                       else {"return_value": None}))
+                    with patcher as validation_result:
+                        self.write("sensor.room", str(temperature))
+                        self.assertGreater(validation_result.call_count, 0)
+                else:
+                    self.write("sensor.room", str(temperature))
+                self.assertIn("review", r.morning_plan)
+                self.assertEqual(r._predictive_off_target(), 23.5)
+                self.assertEqual(r.decision.state, expected)
+                if expected == "PREDICTIVE_OFF" and forecast is not None:
+                    self.assertGreater(cutoff.call_count, 0)
+                    self.assertEqual(r.morning_plan["status"], "saving_off")
+                    self.assertEqual(r._predictive_stop.target, 23)
+                    self.confirm_commands = False
+                    await self.settle()
+                    self.assertIs(r.actuator.pending, False)
+                    frozen = r._predictive_stop
+                    r.set_automatic_saving(False)
+                    await self.settle()
+                    self.assertIs(r._predictive_stop, frozen)
+                    self.write("switch.heater", "off")
+                    await self.settle()
+                    self.assertEqual(r.last_off_prediction["decision_target"], 23)
+                    self.assertTrue(r.last_off_prediction["off_control"]["automatic_saving"]["saving_off"])
+                else:
+                    self.assertNotIn("decision_target", r.morning_plan)
+                    await self.settle()
+                heating = expected in ("HEATING", "WAIT_MIN_ON")
+                self.assertEqual(r.actuator.observed, heating)
+                self.assertEqual(sum(action == "turn_off" for _, action, _ in self.calls),
+                                 0 if heating else 1)
+        finally:
+            r.curve_store = None
+
+    # Reject candidate-target stops without live approval while preserving ordinary stops.
+    # Related: runtime.py, predictive_off_control.py, test_controller.py.
+    async def test_morning_review_requires_final_validation(self):
+        await self._run_cases(self._run_morning_review_validation, {
+            "missing_forecast": {},
+            "rejected_cooling": dict(forecast={"predicted_peak": 23.2}, validation="reject"),
+            "review_error": dict(forecast={"predicted_peak": 23.2}, validation="error"),
+            "before_review": dict(forecast={"predicted_peak": 23.2}, elapsed=15),
+            "minimum_on": dict(forecast={"predicted_peak": 23.2}, minimum_on=1801),
+            "ordinary_minimum_on": dict(temperature=23.5, minimum_on=1801, expected="WAIT_MIN_ON"),
+            "existing_reservation": dict(planned=40),
+            "ordinary_cutoff": dict(planned=30, expected="PREDICTIVE_OFF"),
+            "ordinary_temperature": dict(temperature=23.5, expected="IDLE"),
+            "confirmed_saving": dict(forecast={"predicted_peak": 23.2}, expected="PREDICTIVE_OFF"),
+        })
+
     # Verify a shorter measured run without upper-target support. Related: predictive_off_control.py.
     async def test_morning_inverse_review_without_upper_target(self):
         from datetime import time as clock
@@ -3633,7 +3727,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(r.morning_plan["priority"], "automatic")
                 self.assertAlmostEqual(r.morning_plan["review"]["minutes"], 30)
                 self.assertEqual(r.morning_plan["review"]["required_peak"], 23.2)
-                self.assertEqual(r._predictive_off_target(), 23.2)
+                self.assertNotIn("decision_target", r.morning_plan)
+                self.assertEqual(r._predictive_off_target(), 23.5)
                 current.return_value += 1800
                 cycle.last_tick, cycle.next_tick = wall + 1800, wall + 2100
                 r.actuator.changed_at = self.hass.loop.time() - 1800
