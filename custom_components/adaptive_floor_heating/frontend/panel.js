@@ -311,10 +311,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .prediction-highlight { display:flex; flex-wrap:wrap; justify-content:space-between; gap:8px; font-size:14px; margin-top:10px; }
         .prediction-models .box { border:0; padding:0; box-shadow:none; }
         .prediction-models h2 { font-size:14px; margin:12px 0; }
-        .common-on svg { display:block; width:100%; margin-top:10px; }
-        .common-on text { font-size:12px; fill:var(--secondary-text-color,#657588); }
-        .common-on table { min-width:490px; }
-        .common-on .graph-legend { margin:8px 0 14px; }
+        .common-on svg, .common-cooling svg { display:block; width:100%; margin-top:10px; }
+        .common-on text, .common-cooling text { font-size:12px; fill:var(--secondary-text-color,#657588); }
+        .common-on table, .common-cooling table { min-width:490px; }
+        .common-on .graph-legend, .common-cooling .graph-legend { margin:8px 0 14px; }
         #prediction .prediction-history-rows summary { color:inherit; display:grid; grid-template-columns:1.5fr repeat(4,1fr); gap:8px; font-variant-numeric:tabular-nums; }
         .prediction-history-rows summary span:first-child:before { content:"▸ "; }
         .prediction-history-rows details[open] summary span:first-child:before { content:"▾ "; }
@@ -379,7 +379,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           --accent:#0da88c;
           --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 6L12 2L22 6L12 10ZM2 12L12 16L22 12M2 18L12 22L22 18'/%3E%3C/svg%3E");
         }
-        #dashboard .graph, #prediction .common-on, #learning [data-kind=COOLING] {
+        #dashboard .graph, #prediction .common-on, #prediction .common-cooling, #learning [data-kind=COOLING] {
           --accent:#348be5;
           --symbol:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linejoin='round' stroke-linecap='round'%3E%3Cpath d='M2 13H6L10 4L14 20L18 11H22'/%3E%3C/svg%3E");
         }
@@ -737,6 +737,11 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
             <p class="common-notice" role="status"></p>
             <div class="common-on-content"></div>
             <dl class="common-result"></dl>
+          </article>
+          <article class="box common-cooling">
+            <div class="graph-heading"><h2>공통 냉각 곡선</h2><button class="learning-refresh">새로고침</button></div>
+            <p class="cooling-notice" role="status"></p>
+            <div class="common-cooling-content"></div>
           </article>
           <article class="box prediction-accuracy"><h2>누적 예측 정확도</h2>
             <dl><dt>전체 평균 절대 오차</dt><dd data-accuracy="mae">—</dd><dt>전체 비교 횟수</dt><dd data-accuracy="count">—</dd></dl>
@@ -1394,6 +1399,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const summaryLine = [];
     if (numeric(last?.decision_target)) summaryLine.push(`목표 ${temperature(last.decision_target)}`);
     if (last) summaryLine.push(`예상 최고 ${temperature(last.predictions.curve)}`);
+    if (!last && numeric(off.diagnostic_forecast?.predicted_peak)) {
+      summaryLine.push(`진단용 예상 최고 ${temperature(off.diagnostic_forecast.predicted_peak)} · 목표 ${temperature(off.diagnostic_forecast.target)}`);
+    }
     const lastControl = !unavailable ? off.off_control : null;
     const english = /^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
     if (numeric(last?.advance_minutes)) summaryLine.push(afhStopTiming(last, english));
@@ -1786,7 +1794,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     // Display OFF-only evidence without inferring a peak. Related: runtime.py, curve_storage.py, panel.en.js.
     const evidenceFor = cycle => cycle?.analysis?.prediction_comparison ?? cycle?.analysis?.off_snapshot;
     // Older excluded rounds may retain the OFF estimate only in the sunrise baseline. Related: runtime.py.
-    const peakFor = (cycle, record) => record?.predictions?.curve ?? cycle?.analysis?.sunrise_prediction?.predicted_peak
+    // Confirmation estimates are diagnostic only and do not contribute to accuracy; related: runtime.py.
+    const peakFor = (cycle, record) => record?.predictions?.curve ?? record?.diagnostic_forecast?.predicted_peak ?? cycle?.analysis?.sunrise_prediction?.predicted_peak
       ?? (cycle?.accepted === false ? cycle.analysis?.sunrise_peak_excess?.predicted_peak : null);
     const changeFor = cycle => {
       if (!numeric(cycle?.start_temperature) || !numeric(cycle.off_temperature)) return noRecord;
@@ -1806,7 +1815,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       result: !latest ? noRecord : latest.accepted === false
         ? (this.panelEnglish ? "Excluded · " : "제외 · ") + exclusion(latest) : (this.panelEnglish ? "Included" : "반영"),
       change: changeFor(latest),
-      forecast: numeric(predicted) ? temperature(predicted) : noRecord,
+      forecast: numeric(predicted) ? temperature(predicted) + (numeric(comparison?.diagnostic_forecast?.predicted_peak) && !numeric(comparison?.predictions?.curve) ? (this.panelEnglish ? " · diagnostic" : " · 진단용") : "") : noRecord,
       accuracy: status === "ready" ? accuracy?.count > 0 && numeric(accuracy.mean_absolute_error)
         ? `${accuracy.count}회 · 평균 절대오차 ${(accuracy.mean_absolute_error * factor).toFixed(2)} ${unit}`
         : "비교 기록 없음" : noRecord,
@@ -1942,6 +1951,14 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         amount.textContent=temperature(comparison.hybrid_summary_peak);
         list.append(term,amount);
       }
+      if (numeric(comparison?.diagnostic_forecast?.predicted_peak)) {
+        const term=document.createElement("dt"),amount=document.createElement("dd");
+        term.textContent=comparison.diagnostic_forecast.source === "stop_decision"
+          ? (english ? "Stop decision diagnostic" : "종료 판단 시 진단")
+          : (english ? "Confirmation diagnostic" : "OFF 확인 시 진단");
+        amount.textContent=`${temperature(comparison.diagnostic_forecast.predicted_peak)} · ${english ? "target" : "목표"} ${temperature(comparison.diagnostic_forecast.target)}`;
+        list.append(term,amount);
+      }
       const control = comparison?.off_control;
       if (control) {
         const metadata = [["정지 판단",afhOffControlText(control, english).join(" · ")]];
@@ -1957,7 +1974,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           term.textContent=label;amount.textContent=value;list.append(term,amount);
         }
       }
-      for(const [label,value] of [["난방 시작",timestamp(cycle.started_at)],["난방 정지",timestamp(cycle.off_at)],["실제 가동시간",numeric(cycle.heating_duration_minutes)?`${cycle.heating_duration_minutes.toFixed(1)}분`:"기록 없음"],["최고점 시각",timestamp(cycle.peak_at)],["관측 결과",numeric(actual)?"최고온도 기록 있음":"최고온도 기록 없음"],["예측 기록",numeric(predicted)?"당시 저장값":"당시 예측값 기록 없음"],["학습 반영",cycle.accepted?"반영":"제외"]]){
+      const diagnosticLabel = comparison?.diagnostic_forecast?.source === "stop_decision" ? "종료 판단 시 진단용" : "OFF 확인 시 진단용";
+      for(const [label,value] of [["난방 시작",timestamp(cycle.started_at)],["난방 정지",timestamp(cycle.off_at)],["실제 가동시간",numeric(cycle.heating_duration_minutes)?`${cycle.heating_duration_minutes.toFixed(1)}분`:"기록 없음"],["최고점 시각",timestamp(cycle.peak_at)],["관측 결과",numeric(actual)?"최고온도 기록 있음":"최고온도 기록 없음"],["예측 기록",numeric(comparison?.diagnostic_forecast?.predicted_peak)&&!numeric(comparison?.predictions?.curve)?diagnosticLabel:numeric(predicted)?"당시 저장값":"당시 예측값 기록 없음"],["학습 반영",cycle.accepted?"반영":"제외"]]){
         const term=document.createElement("dt"),amount=document.createElement("dd");term.textContent=label;amount.textContent=value;list.append(term,amount);
       }
       details.append(heading,list);rows.append(details);
@@ -2013,7 +2031,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     }, 300000);
     this.historyObserver?.disconnect();
     this.historyObserver = new ResizeObserver(() => {this.positionCycleDetail();this.drawHistory();this.drawLearning();this.drawCycleBuckets();});
-    this.shadowRoot.querySelectorAll(".history-chart,.learning-chart,.common-on").forEach(chart => this.historyObserver.observe(chart));
+    this.shadowRoot.querySelectorAll(".history-chart,.learning-chart,.common-on,.common-cooling").forEach(chart => this.historyObserver.observe(chart));
   }
 
   refreshVisibleLearning() {
@@ -2137,13 +2155,21 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.drawLearning();
     let timeout;
     try {
+      // Keep the existing learning panel responsive when the cooling query is slow.
+      // Related: curve_api.py get_cooling_chart and test_common_cooling_frontend.cjs.
+      const coolingRequest=Promise.resolve().then(()=>this._hass.callWS({type:"adaptive_floor_heating/cooling_chart",entity_id:entry.entity_id})).catch(()=>null);
       const result = await Promise.race([
         this._hass.callWS({type:"adaptive_floor_heating/curve_memory",entity_id:entry.entity_id}),
         new Promise((resolve,reject) => {timeout=setTimeout(()=>reject(new Error("timeout")),15000);}),
       ]);
       if (key!==this.learningKey || request!==this.learningRequest || !this.isConnected) return;
-      this.learningData = result?.status === "ready" ? result : null;
+      this.learningData = result?.status === "ready" ? {...result, cooling_chart:{status:"loading"}} : null;
       this.learningStatus = result?.status === "ready" ? "ready" : "unavailable";
+      if(this.learningData)coolingRequest.then(cooling=>{
+        if(key!==this.learningKey || request!==this.learningRequest || !this.isConnected || !this.learningData)return;
+        this.learningData.cooling_chart=cooling;
+        this.drawCommonCooling();
+      });
     } catch {
       if (key!==this.learningKey || request!==this.learningRequest || !this.isConnected) return;
       this.learningData = null;
@@ -2280,6 +2306,95 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     }
   }
 
+  // Plot independent completed and active post-peak evidence; related: curve_api.py, curve_storage.py.
+  drawCommonCooling() {
+    const box=this.shadowRoot.querySelector("#prediction .common-cooling");
+    if(!box)return;
+    const root=box.querySelector(".common-cooling-content"), notice=box.querySelector(".cooling-notice");
+    const data=this.learningData?.cooling_chart, en=this.panelEnglish;
+    const tr=(ko,english)=>en?english:ko;
+    box.querySelector("button").disabled=!this.learningKey || this.learningStatus==="loading";
+    const plotKey=JSON.stringify([this.learningKey,this.learningStatus,data,en,root.clientWidth,this._hass?.config?.unit_system?.temperature]);
+    if(root.plotKey===plotKey)return;
+    root.plotKey=plotKey;
+    root.replaceChildren();
+    if(this.learningStatus!=="ready" || data?.status!=="ready") {
+      notice.textContent=this.learningStatus==="loading" || data?.status==="loading" ? tr("냉각 곡선을 불러오는 중…","Loading cooling curves…")
+        : tr("공통 냉각 자료를 확인할 수 없습니다.","Common cooling data is unavailable.");
+      return;
+    }
+    const valid=n=>typeof n==="number"&&Number.isFinite(n);
+    const factor=this._hass?.config?.unit_system?.temperature==="°F"?1.8:1;
+    const unit=this._hass?.config?.unit_system?.temperature || "°C";
+    const points=values=>Array.isArray(values)&&values.length
+      ? [[0,0],...values.map((value,index)=>[(index+1)*5,value]).filter(([,v])=>valid(v))] : [];
+    const common=Array.isArray(data.common)?data.common.filter(p=>Array.isArray(p)&&p.length===2&&valid(p[0])&&valid(p[1])):[];
+    const mean=Array.isArray(data.mean)?data.mean.filter(p=>Number.isInteger(p?.index)&&p.index>=0&&valid(p.value)&&p.samples>0):[];
+    const meanPoints=mean.length?[[0,0],...mean.map(p=>[(p.index+1)*5,p.value])]:[];
+    const current=points(data.current?.values), previous=points(data.previous?.values);
+    const series=[
+      [tr("공통 곡선","Common curve"),"var(--primary-color,#0288d1)",common],
+      [tr("실측 평균","Observed mean"),"var(--secondary-text-color,#657588)",meanPoints],
+      [tr("현재 냉각","Current cooling"),"var(--warning-color,#e78227)",current],
+      [tr("직전 냉각","Previous cooling"),"var(--success-color,#43a047)",previous],
+    ].filter(([, ,values])=>values.length>1);
+    const notices=[];
+    if(common.length<2)notices.push(tr("공통 냉각 곡선의 연속 학습 근거가 부족합니다.","Insufficient continuous common cooling evidence."));
+    if(!mean.length)notices.push(tr("보관 중인 실측 평균 자료가 없습니다.","No retained observations for the mean."));
+    if(!current.length)notices.push(tr("현재 냉각 관측이 없거나 최고점 확정 전입니다.","No current cooling observation or peak not confirmed."));
+    if(!previous.length)notices.push(data.previous
+      ? tr("직전 냉각의 연속 원본 관측이 없습니다.","Continuous raw observations for the previous cooling are unavailable.")
+      : tr("직전 냉각 기록이 없습니다.","No previous cooling record."));
+    else if(data.previous?.accepted===false)notices.push(tr("직전 냉각은 학습에서 제외된 기록입니다.","The previous cooling record was excluded from learning."));
+    notices.push(tr(`실측 평균은 보관 중인 학습 반영 기록 기준 (원본 ${data.raw_retention_days}일).`,
+      `Observed mean uses retained accepted records (raw retention: ${data.raw_retention_days} days).`));
+    notice.textContent=notices.join(" ");
+    if(!series.length)return;
+    const ns="http://www.w3.org/2000/svg", svg=(name,attrs,text)=>{
+      const node=document.createElementNS(ns,name);
+      for(const [key,value] of Object.entries(attrs))node.setAttribute(key,value);
+      if(text!==undefined)node.textContent=text;
+      return node;
+    };
+    const width=Math.max(220,root.clientWidth),all=series.flatMap(([, ,values])=>values);
+    const max=Math.max(5,...all.map(p=>p[0])), nums=all.map(p=>p[1]*factor);
+    const low=Math.min(-.1,...nums),high=Math.max(.1,...nums);
+    const x=n=>48+n/max*(width-74),y=n=>154-(n-low)/(high-low)*132;
+    const chart=svg("svg",{viewBox:`0 0 ${width} 196`,role:"img","aria-label":tr("최고점 이후 냉각 변화량","Cooling change after peak")});
+    root.append(chart);
+    for(let i=0;i<=3;i++){
+      const value=low+(high-low)*i/3;
+      chart.append(svg("line",{x1:48,x2:width-26,y1:y(value),y2:y(value),stroke:"var(--divider-color,#e1e6ec)"}),
+                   svg("text",{x:42,y:y(value)+4,"text-anchor":"end"},value.toFixed(2)));
+    }
+    chart.append(svg("text",{x:5,y:12},unit));
+    const step=Math.max(5,Math.ceil(max/(width<440?3:8)/5)*5);
+    for(let minute=0;minute<=max;minute+=step)chart.append(svg("text",{x:x(minute),y:180,"text-anchor":"middle"},`${minute}${tr("분"," min")}`));
+    const legend=document.createElement("div");legend.className="graph-legend";root.append(legend);
+    for(const [label,color,values] of series){
+      let path="",last=null;
+      for(const [minute,delta] of values){
+        path+=(last===null||minute-last>5?" M":" L")+x(minute)+" "+y(delta*factor);last=minute;
+      }
+      chart.append(svg("path",{d:path,fill:"none",stroke:color,"stroke-width":2.5,"data-cooling-series":label}));
+      for(const [minute,delta] of values){
+        const dot=svg("circle",{cx:x(minute),cy:y(delta*factor),r:3,fill:color});
+        dot.append(svg("title",{},`${label} · ${minute}${tr("분"," min")} · ${(delta*factor).toFixed(2)} ${unit}`));
+        chart.append(dot);
+      }
+      const item=document.createElement("span"),swatch=document.createElement("i");
+      swatch.className="swatch";swatch.style.background=color;item.append(swatch,label);legend.append(item);
+    }
+    if(mean.length){
+      const details=document.createElement("details"), summary=document.createElement("summary"),table=document.createElement("table");
+      summary.textContent=tr("실측 평균 구간별 표본","Observed mean interval samples");details.append(summary);table.className="analysis-table";
+      const header=document.createElement("tr");
+      for(const label of [tr("경과시간","Elapsed"),tr("평균 변화량","Mean change"),tr("표본 수","Samples")]){const cell=document.createElement("th");cell.textContent=label;header.append(cell);}table.append(header);
+      for(const point of mean){const row=document.createElement("tr");for(const value of [`${(point.index+1)*5}${tr("분"," min")}`,`${(point.value*factor).toFixed(2)} ${unit}`,String(point.samples)]){const cell=document.createElement("td");cell.textContent=value;row.append(cell);}table.append(row);}
+      details.append(table);root.append(details);
+    }
+  }
+
   drawLearning() {
     this.drawCycleAnalysis(true);
     const curve = this.learningData?.curves?.[this.learningKind];
@@ -2287,6 +2402,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const unit = this._hass?.config?.unit_system?.temperature || "°C";
     const factor = unit === "°F" ? 1.8 : 1;
     this.drawCommonHeating();
+    this.drawCommonCooling();
     const points = layer => Array.isArray(curve?.[layer]) ? curve[layer].filter(point=>Number.isInteger(point?.index)&&point.index>=0&&numeric(point.delta)).map(point=>({...point,minutes:(point.index+1)*5,delta:point.delta*factor})).sort((a,b)=>a.index-b.index) : [];
     const layers = {current:points("current"),long_term:points("long_term")};
     const values = [...layers.current,...layers.long_term].map(point=>point.delta);

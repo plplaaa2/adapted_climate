@@ -209,7 +209,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_hold_records_survive_curve_retention_and_reopen(self):
         now = datetime.now(UTC)
-        start = (now - timedelta(days=35)).timestamp()
+        start = (now - timedelta(days=125)).timestamp()
         tracker = CurveTracker()
         tracker.seed(False, 22, start - 1)
         tracker.switch(True, start, outdoor_temperature=5, hold_settings={"target_temperature": 23})
@@ -654,6 +654,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(self.store.model.runtime_samples, [])
 
     # Cover repeated stop evidence, raw retention, and idempotent restoration; related: curve_learning.py, runtime.py.
+    @patch("custom_components.adaptive_floor_heating.curve_storage.RAW_RETENTION_DAYS", 14)
     async def test_retained_stop_outcomes_relax_only_one_shortfall(self):
         start = 100
         base = CurveResult(
@@ -702,6 +703,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rows["within"]["stop_target_outcome"], "within")
 
     # Accuracy totals outlive the visible five rounds and raw TTL; related: runtime.py, curve_api.py.
+    @patch("custom_components.adaptive_floor_heating.curve_storage.RAW_RETENTION_DAYS", 14)
     async def test_prediction_history_and_all_time_absolute_error_are_durable(self):
         base = CurveResult('forecast', 'WARM_HEATING', 'THRESHOLD_START', 'TARGET_REACHED',
                            'PEAK_CONFIRMED', 'BALANCED', 100, 1900, 3700, 4000,
@@ -842,6 +844,39 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.folder.cleanup()
 
+    # Average only accepted, contiguous retained observations; keep the latest excluded cycle visible.
+    # Related: curve_api.py, frontend/panel.js.
+    async def test_cooling_chart_mean_and_previous_use_real_retained_buckets(self):
+        with closing(sqlite3.connect(self.store.path)) as conn, conn:
+            for cycle_id, accepted, ended, count, pruned in (
+                    ("first", 1, "2026-01-01T00:00:01+00:00", 2, 0),
+                    ("gap", 1, "2026-01-01T00:00:02+00:00", 2, 0),
+                    ("excluded", 0, "2026-01-01T00:00:03+00:00", 2, 0),
+                    ("expired", 0, "2026-01-01T00:00:04+00:00", 2, 1)):
+                conn.execute("""INSERT INTO cycles
+                    (id,curve_type,start_reason,off_reason,end_reason,mode,started_at,off_at,peak_at,
+                     ended_at,accepted,quality_reason,preset,bucket_count,raw_pruned)
+                    VALUES (?,'COOLING','start','stop','NEXT_ON','AUTO',?,?,?, ?,?,'reason','home',?,?)""",
+                    (cycle_id, ended, ended, ended, ended, accepted, count, pruned))
+            conn.executemany("INSERT INTO cycle_buckets VALUES (?,'COOLING',?,?)", [
+                ("first", 0, -.1), ("first", 1, -.2), ("gap", 0, -.3), ("gap", 2, -.8),
+                ("excluded", 0, -.9), ("excluded", 1, -.1)])
+        chart = await self.store.read_cooling_chart()
+        self.assertEqual(chart["raw_retention_days"], 120)
+        self.assertEqual([(p["index"], p["samples"]) for p in chart["mean"]], [(0, 2), (1, 1)])
+        self.assertAlmostEqual(chart["mean"][0]["value"], -.2)
+        self.assertAlmostEqual(chart["mean"][1]["value"], -.3)
+        self.assertEqual(chart["previous"]["id"], "expired")
+        self.assertEqual(chart["previous"]["raw_status"], "expired")
+        self.assertEqual(chart["previous"]["values"], [])
+        chart = await self.store.read_cooling_chart("expired")
+        self.assertEqual(chart["previous"]["id"], "excluded")
+        self.assertFalse(chart["previous"]["accepted"])
+        self.assertAlmostEqual(chart["previous"]["values"][-1], -1)
+        chart = await self.store.read_cooling_chart("first")
+        self.assertEqual([(point["index"], point["samples"]) for point in chart["mean"]], [(0, 1)])
+        self.assertAlmostEqual(chart["mean"][0]["value"], -.3)
+
     # Preserve only completed ON intervals across pruning, reopening, and reset; related: curve_api.py.
     async def test_common_on_curve_bootstrap_deduplication_and_reset(self):
         start = datetime.now(UTC).replace(microsecond=0).timestamp() - 7200
@@ -889,8 +924,8 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertAlmostEqual(rows[0]["rise"], .3)
         self.assertAlmostEqual(rows[1]["observed_mean"], .3)
 
-    # Keep raw evidence through day 14 and expire it afterward; related: curve_storage.py.
-    async def test_raw_buckets_expire_after_fourteen_days(self):
+    # Retain the cycle and raw evidence through day 120; related: curve_storage.py, curve_api.py.
+    async def test_raw_buckets_and_cycle_expire_after_120_days(self):
         ended = datetime.now(UTC).replace(microsecond=0) - timedelta(days=13)
         end = ended.timestamp()
         result = CurveResult(
@@ -900,15 +935,16 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             off_temperature=20.2, peak_temperature=20.6,
         )
         await self.store.save(result)
-        await self.store.cleanup(now=ended + timedelta(days=13))
-        before = (await self.store.read_cycles())["cycles"][0]
+        await self.store.cleanup(now=ended + timedelta(days=120))
+        page = await self.store.read_cycles()
+        self.assertEqual((page["raw_retention_days"], page["cycle_retention_days"]), (120, 120))
+        before = page["cycles"][0]
         self.assertEqual(before["raw_status"], "available")
         self.assertEqual(len(before["buckets"]), 2)
-        await self.store.cleanup(now=ended + timedelta(days=14, seconds=1))
-        after = (await self.store.read_cycles())["cycles"][0]
-        self.assertEqual(after["raw_status"], "expired")
-        self.assertEqual(after["buckets"], [])
-        self.assertEqual(after["id"], result.cycle_id)
+        await self.store.cleanup(now=ended + timedelta(days=120, seconds=1))
+        self.assertEqual((await self.store.read_cycles())["cycles"], [])
+        with closing(sqlite3.connect(self.store.path)) as conn:
+            self.assertEqual(conn.execute("SELECT count(*) FROM cycle_buckets").fetchone()[0], 0)
 
     async def test_operation_history_import_is_idempotent_and_seeds_period(self):
         events = [("heater", 10, {"on": True}), ("heater", 20, {"on": None}),
@@ -975,6 +1011,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             self.assertAlmostEqual(self.store.model.hybrid_duration_memory["GLOBAL"].current[7].mean, 35)
             self.assertIsNone(self.store.model.runtime_samples[0][2])
 
+    @patch("custom_components.adaptive_floor_heating.curve_storage.RAW_RETENTION_DAYS", 14)
     async def test_duplicate_cycle_is_applied_once_and_survives_reopen(self):
         result = CurveResult(
             "same-cycle", "WARM_HEATING", "THRESHOLD_START", "TARGET_REACHED",
@@ -1020,6 +1057,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(reopened.model.runtime_samples), 1)
 
     # Retain failed field evidence and separate raw expiry from missing legacy data; related: curve_api.py.
+    @patch("custom_components.adaptive_floor_heating.curve_storage.RAW_RETENTION_DAYS", 14)
     async def test_cycle_evidence_filters_read_only_and_raw_expiry(self):
         result = CurveResult(
             "accepted", "WARM_HEATING", "THRESHOLD_START", "TARGET_REACHED",
@@ -1080,6 +1118,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
                 await self.store.read_cycles(*arguments)
 
     # Verify contiguous cooling evidence survives raw cleanup and reopening; related: curve_storage.py.
+    @patch("custom_components.adaptive_floor_heating.curve_storage.RAW_RETENTION_DAYS", 14)
     async def test_cooling_decline_evidence_survives_raw_expiry(self):
         result = CurveResult(
             "cooling-decline", "COOLING", "THRESHOLD_START", "TARGET_REACHED",
@@ -1188,6 +1227,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         too_late = replace(result, cycle_id="past-six-hours", peak_at=1800+361*60)
         self.assertEqual(await self.store.save(too_late), (False, "INVALID_PEAK_DELAY"))
 
+    @patch("custom_components.adaptive_floor_heating.curve_storage.RAW_RETENTION_DAYS", 14)
     async def test_off_profiles_survive_raw_cleanup_and_duplicate_save(self):
         result = CurveResult(
             "off-profile", "WARM_HEATING", "THRESHOLD_START", "TARGET_REACHED",
@@ -1269,7 +1309,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cycle_retention_preserves_long_term_and_lifetime_totals(self):
         now = datetime(2026, 11, 10, tzinfo=UTC)
-        boundary = (now - timedelta(days=30)).timestamp()
+        boundary = (now - timedelta(days=120)).timestamp()
         base = CurveResult(
             "expired", "WARM_HEATING", "THRESHOLD_START", "TARGET_REACHED",
             "PEAK_CONFIRMED", "AUTO", boundary - 4000, boundary - 1900,
@@ -1289,7 +1329,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         for _ in range(2):
             data = await self.store.read_cycles()
             self.assertEqual([row["id"] for row in data["cycles"]], ["boundary"])
-            self.assertEqual(data["cycles"][0]["raw_status"], "expired")
+            self.assertEqual(data["cycles"][0]["raw_status"], "available")
             self.assertEqual(data["accuracy"]["count"], 8)
             model = self.store.model
             self.assertEqual(model.accepted["WARM_HEATING"], 9)
@@ -1302,7 +1342,7 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
             await self.store.open()
         self.assertFalse((await self.store.save(replace(base, cycle_id="expired-0")))[0])
         with closing(sqlite3.connect(self.store.path)) as conn:
-            self.assertEqual(conn.execute("SELECT count(*) FROM cycle_buckets").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT count(*) FROM cycle_buckets").fetchone()[0], 2)
         snapshot = data["snapshot"]
         await self.store.cleanup(now=now + timedelta(days=1))
         self.assertEqual((await self.store.read_cycles())["total"], 0)

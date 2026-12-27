@@ -34,9 +34,9 @@ from .const import DEFAULT_PEAK_OBSERVATION_HOURS, OFF_MODELS
 _LOGGER = logging.getLogger(__name__)
 # Keep databases opened by the manual exclusion branch readable. Related: test_curve_storage.py.
 SCHEMA_VERSION = 21
-# Preserve raw five-minute evidence for analysis; related: curve_api.py and panel.js.
-RAW_RETENTION_DAYS = 14
-CYCLE_RETENTION_DAYS = 30
+# Retain raw evidence and its owning cycle together; related: curve_api.py and panel.js.
+RAW_RETENTION_DAYS = 120
+CYCLE_RETENTION_DAYS = 120
 HEATER_HISTORY_BACKFILL = "operation_history_backfill"
 FORECAST_HISTORY_BACKFILL = "operation_forecast_backfill"
 OUTDOOR_COOLING_MEMORY = "outdoor_cooling"
@@ -1209,6 +1209,42 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             safe_evidence=_safe_evidence, raw_retention_days=RAW_RETENTION_DAYS,
             cycle_retention_days=CYCLE_RETENTION_DAYS,
         )
+
+    # Calculate observed cumulative cooling from retained, accepted raw cycles.
+    # Related: curve_api.py, curve_history_query.py, frontend/panel.js.
+    def _read_cooling_chart_sync(self, active_id):
+        uri = self.path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+            conn.execute("BEGIN")
+            rows = conn.execute("""SELECT c.id,c.accepted,c.raw_pruned,c.bucket_count,
+                b.bucket_index,b.delta_c FROM cycles c LEFT JOIN cycle_buckets b
+                ON b.cycle_id=c.id AND b.curve_type=c.curve_type
+                WHERE c.curve_type='COOLING' AND c.peak_at IS NOT NULL
+                ORDER BY c.ended_at DESC,c.rowid DESC,b.bucket_index""").fetchall()
+        cycles = {}
+        for cycle_id, accepted, pruned, count, index, delta in rows:
+            cycle = cycles.setdefault(cycle_id, {"id": cycle_id, "accepted": bool(accepted),
+                "raw_status": "expired" if pruned else "empty" if count == 0 else "unavailable", "values": []})
+            if index is None:
+                continue
+            cycle["raw_status"] = "available"
+            values = cycle["values"]
+            if index == len(values) and type(delta) in (int, float) and isfinite(delta):
+                values.append((values[-1] if values else 0.0) + delta)
+        sums, counts = {}, {}
+        for cycle in cycles.values():
+            if cycle["accepted"] and cycle["id"] != active_id:
+                for index, value in enumerate(cycle["values"]):
+                    sums[index] = sums.get(index, 0.0) + value
+                    counts[index] = counts.get(index, 0) + 1
+        previous = next((row for row in cycles.values() if row["id"] != active_id), None)
+        return {"mean": [{"index": index, "value": sums[index] / counts[index], "samples": counts[index]}
+                         for index in sorted(sums)], "previous": previous,
+                "raw_retention_days": RAW_RETENTION_DAYS}
+
+    async def read_cooling_chart(self, active_id=None):
+        async with self.lock:
+            return await asyncio.to_thread(self._read_cooling_chart_sync, active_id)
 
     # Store independent, idempotent observations. Related: runtime.py and curve_api.py.
     def _write_operation_history(self, events, migration=None):

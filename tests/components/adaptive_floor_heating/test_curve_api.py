@@ -10,7 +10,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from custom_components.adaptive_floor_heating.const import DOMAIN
 from custom_components.adaptive_floor_heating.curve_api import (
     curve_snapshot, get_curve_cycles, get_curve_memory, get_operation_history,
-    heating_curve_preview, register_curve_api, handle_panel_options,
+    heating_curve_preview, register_curve_api, handle_panel_options, get_cooling_chart,
 )
 from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
 from custom_components.adaptive_floor_heating.curve_memory import Bucket
@@ -177,9 +177,48 @@ class CurveApiTests(unittest.TestCase):
         with patch.dict(sys.modules, {"homeassistant.components": components, "homeassistant.core": core, "homeassistant.helpers": helpers}):
             register_curve_api(hass)
             register_curve_api(hass)
-        self.assertEqual(websocket.async_register_command.call_count, 4)
+        self.assertEqual(websocket.async_register_command.call_count, 5)
         self.assertEqual([call.args[1] for call in websocket.async_register_command.call_args_list],
-                         [get_curve_memory, get_curve_cycles, get_operation_history, handle_panel_options])
+                         [get_curve_memory, get_curve_cycles, get_cooling_chart, get_operation_history, handle_panel_options])
+
+    # Read confirmed cooling from either tracker and keep learning data detached.
+    # Related: curve_tracker.py, curve_storage.py, frontend/panel.js.
+    def test_cooling_chart_current_tail_and_stopped_heater(self):
+        memory = self.model.memory["COOLING"]
+        memory.current[0] = Bucket(-.1, 0, 8, 1000, 0)
+        memory.current[1] = Bucket(-.2, 0, 8, 1000, 0)
+        cycle = SimpleNamespace(id="active", peak_at=900, invalid_reason=None,
+                                cooling_buckets={0: -.1, 1: -.2, 3: -.5})
+        store = self.runtime.curve_store
+        store.read_cooling_chart = AsyncMock(return_value={"mean": [], "previous": None, "raw_retention_days": 120})
+        self.runtime.actuator = SimpleNamespace(observed=False)
+        self.runtime.curve_tracker = SimpleNamespace(cycle=cycle, _cooling_tail=None)
+        connection = Mock()
+        with patch("custom_components.adaptive_floor_heating.curve_api._read_runtime", return_value=self.runtime), \
+             patch("custom_components.adaptive_floor_heating.curve_api.time.time", return_value=1000):
+            asyncio.run(get_cooling_chart(None, connection, {"id": 1}))
+        result = connection.send_result.call_args.args[1]
+        self.assertEqual(result["current"]["values"], [-.1, -.3])
+        self.assertAlmostEqual(result["common"][-1][1], -.3)
+        store.read_cooling_chart.assert_awaited_once_with("active")
+        cycle.cooling_buckets[0] = -1
+        self.assertEqual(result["current"]["values"], [-.1, -.3])
+        self.runtime.curve_tracker = SimpleNamespace(cycle=None, _cooling_tail=SimpleNamespace(cycle=cycle))
+        store.read_cooling_chart.reset_mock()
+        with patch("custom_components.adaptive_floor_heating.curve_api._read_runtime", return_value=self.runtime):
+            asyncio.run(get_cooling_chart(None, connection, {"id": 2}))
+        store.read_cooling_chart.assert_awaited_once_with("active")
+        self.runtime.actuator.observed = True
+        store.read_cooling_chart.reset_mock()
+        with patch("custom_components.adaptive_floor_heating.curve_api._read_runtime", return_value=self.runtime):
+            asyncio.run(get_cooling_chart(None, connection, {"id": 3}))
+        self.assertIsNone(connection.send_result.call_args.args[1]["current"])
+        store.read_cooling_chart.assert_awaited_once_with(None)
+        import sqlite3
+        store.read_cooling_chart.side_effect = sqlite3.OperationalError("private storage path")
+        with patch("custom_components.adaptive_floor_heating.curve_api._read_runtime", return_value=self.runtime):
+            asyncio.run(get_cooling_chart(None, connection, {"id": 4}))
+        self.assertEqual(connection.send_error.call_args.args[1:], ("unavailable", "Cooling history unavailable"))
 
     # Ensure diagnostic reads cannot bypass entity authorization; related: curve_api.py, curve_storage.py.
     def test_cycles_permission_ownership_filters_and_storage_errors(self):

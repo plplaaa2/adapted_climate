@@ -107,9 +107,9 @@ class PredictiveOffControl:
         review = morning.get("review")
         elapsed = (now - self.actuator.changed_at) / 60
         standalone = (not plan and review and elapsed >= review["minutes"]
-                      and not self.sunrise_saving_active and self._runtime_off_planned_at is None)
+                      and not self.sunrise_control_active and self._runtime_off_planned_at is None)
         # Never bypass the daylight cap or apply a disabled policy. Related: runtime.py.
-        if (not self.automatic_saving or self.sunrise_saving_active
+        if (not self.automatic_saving or self.sunrise_control_active
                 or morning.get("status") != "ready" or not (plan or standalone) or not forecast
                 or self.controller.mode != "auto" or self.controller.faults or self.controller.sensor_fault
                 or self.actuator.observed is not True or cycle.off_at is not None
@@ -125,7 +125,7 @@ class PredictiveOffControl:
                     or plan.get("off_learning_source") != "global"))):
             return None
         limits = (plan or {}).get("runtime_shutdown_limits") or {}
-        sunrise = self.sunrise_saving_active
+        sunrise = self.sunrise_control_active
         if not standalone and limits.get("prediction_source") != ("sunrise_runtime" if sunrise else "regular_runtime"):
             return None
         self._saving_review_reason = "minimum_runtime"
@@ -272,7 +272,7 @@ class PredictiveOffControl:
         # Never reuse a previous interval's estimate. Related: runtime.py, departure_cooling.py.
         self.morning_plan.pop("extension_target", None)
         workday = (self.automatic_saving and self.morning_plan.get("kind") == "workday"
-                   and self.morning_plan.get("status") == "ready" and not self.sunrise_saving_active)
+                   and self.morning_plan.get("status") == "ready" and not self.sunrise_control_active)
         if (deficit or self.morning_plan.get("review") or workday) and not minimum_on:
             try:
                 morning_target = self._morning_cutoff(now, cycle, plan, forecast, temperature)
@@ -298,6 +298,7 @@ class PredictiveOffControl:
         # Renew only at cutoff, once per new report and completed bucket. Never stack grants.
         # Related: storage.py, runtime.py, frontend/panel.js.
         lag = None
+        # A saving reprice retains the consumed extension budget; related: runtime.py, storage.py.
         if (plan and self._runtime_off_planned_at is not None
                 and self._runtime_off_started_at == self.actuator.changed_at
                 and -2 <= self._plan_seconds_left(self._runtime_off_planned_at, now) <= 300
@@ -319,6 +320,8 @@ class PredictiveOffControl:
                 remaining = min(plan["planned_minutes"] * .2, 720 - plan["planned_minutes"],
                                 (self._maximum_on_deadline - self._runtime_off_planned_at) / 60)
             # No grant may carry a workday reservation past departure. Related: runtime.py.
+            if plan.get("sunrise_prior_extension"):
+                remaining = min(remaining, self._extension_budget(plan, deficit)[1])
             departure = (self.morning_plan["deadline"] if workday else
                          plan.get("workday_deadline") if self.automatic_saving else None)
             if departure is not None:
@@ -422,7 +425,7 @@ class PredictiveOffControl:
 
     # Use saving-only runtime support or a demand-scaled provisional floor; related: curve_storage.py.
     def _off_runtime_limits(self, model, outdoor, start, target):
-        if not self.sunrise_saving_active:
+        if not self.sunrise_control_active:
             return {**model.runtime_shutdown_limits(outdoor, start, target), "mode": "regular",
                     "source": "regular"}
         sunrise = getattr(self.curve_store, "sunrise_runtime_model", None)
@@ -474,7 +477,7 @@ class PredictiveOffControl:
             rate = .20 if count < 10 else .10 + .01 * min(5, int((deficit or 0) * 10 + 1e-8))
         original = plan.get("original_planned_minutes", plan["planned_minutes"])
         cap = original * rate
-        remaining = max(0.0, cap - plan.get("extension_minutes", 0.0))
+        remaining = max(0.0, cap - plan.get("extension_minutes", 0.0) - plan.get("sunrise_prior_extension", 0.0))
         if self._maximum_on_deadline is not None and self._runtime_off_planned_at is not None:
             remaining = min(remaining, max(0.0, (self._maximum_on_deadline - self._runtime_off_planned_at) / 60))
         return cap, remaining
@@ -484,7 +487,7 @@ class PredictiveOffControl:
         reserved = (self.runtime_off_plan or {}).get("runtime_shutdown_limits")
         if reserved and self._runtime_off_started_at == self.actuator.changed_at:
             return reserved.get("shortfall_minimum", 0), reserved.get("shortfall_relief_minutes", 0)
-        if self.sunrise_saving_active:
+        if self.sunrise_control_active:
             return 0.0, 0.0
         # Use the same evidence cutoff with and without relief; related: curve_learning.py.
         original = model.shortfall_minimum(
@@ -760,6 +763,9 @@ class PredictiveOffControl:
             }
             if limits := (self.off_prediction or {}).get("runtime_shutdown_limits"):
                 self.runtime_off_plan["runtime_shutdown_limits"] = limits
+            if self._reprice_extension_spent:
+                self.runtime_off_plan.update(sunrise_no_extension=True,
+                                             sunrise_prior_extension=self._reprice_extension_spent)
         if source is not None:
             self.runtime_off_plan["off_learning_source"] = source
         self.heating_prediction_info = dict(self.runtime_off_plan)

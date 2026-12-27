@@ -228,6 +228,36 @@ async def get_curve_cycles(hass, connection, msg: dict) -> None:
         connection.send_result(msg["id"], result)
 
 
+# Compare the learned cooling path with actual post-peak observations.
+# Related: curve_tracker.py, curve_storage.py, frontend/panel.js.
+async def get_cooling_chart(hass, connection, msg: dict) -> None:
+    runtime = _read_runtime(hass, connection, msg)
+    if runtime is None:
+        return
+    store = getattr(runtime, "curve_store", None)
+    if not getattr(runtime, "started", False) or store is None:
+        connection.send_result(msg["id"], {"status": "unavailable"})
+        return
+    tracker = getattr(runtime, "curve_tracker", None)
+    cycle = getattr(tracker, "cycle", None)
+    if cycle is None or getattr(cycle, "peak_at", None) is None:
+        cycle = getattr(getattr(tracker, "_cooling_tail", None), "cycle", None)
+    current = None
+    if (cycle is not None and getattr(cycle, "peak_at", None) is not None
+            and not getattr(cycle, "invalid_reason", None)
+            and getattr(getattr(runtime, "actuator", None), "observed", None) is False):
+        current = {"id": cycle.id, "peak_at": cycle.peak_at,
+                   "values": _rises_from_buckets(cycle.cooling_buckets)}
+    try:
+        data = await store.read_cooling_chart(current["id"] if current else None)
+    except (sqlite3.Error, OSError):
+        connection.send_error(msg["id"], "unavailable", "Cooling history unavailable")
+        return
+    common = cooling_prediction(runtime, 0, 0, time.time())["trajectory"]
+    connection.send_result(msg["id"], {"status": "ready", "common": common,
+                                      "current": current, **data})
+
+
 # Read timestamped per-entry evidence with the same entity permissions as curves.
 # Related: curve_storage.py and frontend/panel.js.
 async def get_operation_history(hass, connection, msg: dict) -> None:
@@ -293,6 +323,11 @@ def register_curve_api(hass) -> None:
         vol.Optional("heating_holds"): bool,
     })(websocket_api.async_response(get_curve_cycles))
     websocket_api.async_register_command(hass, cycle_handler)
+    cooling_handler = websocket_api.websocket_command({
+        vol.Required("type"): f"{DOMAIN}/cooling_chart",
+        vol.Required("entity_id"): cv.entity_id,
+    })(websocket_api.async_response(get_cooling_chart))
+    websocket_api.async_register_command(hass, cooling_handler)
     operation_handler = websocket_api.websocket_command({
         vol.Required("type"): f"{DOMAIN}/operation_history",
         vol.Required("entity_id"): cv.entity_id,
