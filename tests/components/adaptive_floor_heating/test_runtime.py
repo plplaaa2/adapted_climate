@@ -226,12 +226,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(runtime._observe_solar_gain(100, 1000), 3700)
         self.assertIsNone(runtime._solar_observation)
         temperatures = (22, 22.15, 22.4, 22.25, 22.1, 22.55, 22.4, 22.25) + (22.25,) * 6
+        # Capture changing raw weather without affecting the existing observation timeline.
+        # Related: solar_observation.py, frontend/panel.js.
+        weather_states = ("sunny", None, "cloudy", "rainy", "snowy", "snowy-rainy", "partlycloudy",
+                          "pouring", "hail", "lightning-rainy", "fog", "unknown", "unavailable", "windy")
         for index, temperature in enumerate(temperatures):
             runtime.controller.temperature = temperature
-            if index == 1:
-                runtime._sensor_samples["weather.home"] = None
-            elif index == 2:
-                runtime._sensor_samples["weather.home"] = SimpleNamespace(state="cloudy")
+            state = weather_states[index]
+            runtime._sensor_samples["weather.home"] = SimpleNamespace(state=state) if state else None
             deadline = runtime._observe_solar_gain(3700 + index * 300, 4600 + index * 300)
             if index < 13:
                 self.assertEqual(deadline, 3700 + (index + 1) * 300)
@@ -247,6 +249,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(solar.solar_observation["rise_detected_at"], 5200)
         self.assertEqual(solar.solar_observation["window_seconds"], 3600)
         self.assertEqual([x["sunny"] for x in solar.solar_samples[:3]], [1, None, 0])
+        self.assertEqual([x["weather_state"] for x in solar.solar_samples], list(weather_states))
+        self.assertEqual([x["weather_pattern"] for x in solar.solar_samples],
+                         ["sunny", None, "cloudy", "rain_snow", "rain_snow", "rain_snow", "cloudy",
+                          "rain_snow", "rain_snow", "rain_snow", "cloudy", None, None, None])
         self.assertEqual(solar.solar_samples[0]["outdoor_temperature"], -3.5)
         self.assertEqual(solar.solar_samples[0]["heater_off_at"], 3500)
         self.assertEqual(runtime._observe_solar_gain(8810, 9710), 90100)
@@ -1436,6 +1442,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         from test_natural_cooling import observer
         await self.runtime.async_start()
         r=self.runtime
+        # Keep manual confirmation inside a test-local deadline on Windows; related: actuator.py, runtime.py.
+        r.actuator._timeout=1
         at=datetime.now(UTC).replace(hour=16,minute=0,second=0,microsecond=0).timestamp()
         r.natural_cooling=observer(at)
         self.confirm_commands=False
@@ -1445,9 +1453,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             r.set_mode("heat")
             await self.settle()
             self.assertEqual(r.natural_cooling.pending,[])
-            self.write("switch.heater","on")
-            await self.settle()
+            self.assertIs(r.actuator.pending,True)
+            self.assertTrue(r.actuator.busy)
+            self.assertNotIn("actuation_fault",r.controller.faults)
+            self.assertEqual(self.calls[-1],("switch","turn_on","switch.heater"))
+            # Exercise the real freeze path rather than an external ON; related: natural_cooling.py.
+            with patch.object(r.natural_cooling,"freeze",wraps=r.natural_cooling.freeze) as freeze_record:
+                self.write("switch.heater","on")
+                await self.settle()
+                freeze_record.assert_called_once()
         self.assertTrue(r.actuator.observed)
+        self.assertNotIn("external_override",r.controller.faults)
         self.assertEqual(len(r.natural_cooling.pending),1)
         row=r.natural_cooling.pending[0]
         self.assertEqual(row["confirmed_at"],at)
@@ -1487,11 +1503,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(r._natural_cooling_overlap())
         tracker._below_target_cooling=None
 
+    # Confirm real overlap rejection before tracker replacement; related: runtime.py, natural_cooling.py, actuator.py.
     async def test_natural_cooling_overlap_is_checked_before_on_replaces_tracker(self):
         import time
         from test_natural_cooling import observer
         await self.runtime.async_start()
         r=self.runtime
+        r.actuator._timeout=1
         at=datetime.now(UTC).replace(hour=16,minute=0,second=0,microsecond=0).timestamp()
         r.natural_cooling=observer(at)
         self.confirm_commands=False
@@ -1500,18 +1518,28 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.write("sensor.room","18")
             r.set_mode("heat")
             await self.settle()
+            self.assertIs(r.actuator.pending,True)
+            self.assertTrue(r.actuator.busy)
+            self.assertNotIn("actuation_fault",r.controller.faults)
+            self.assertEqual(self.calls[-1],("switch","turn_on","switch.heater"))
             # switch() removes the old observer: the exclusion must have been captured beforehand.
             active={"value":True}
             original=r.curve_tracker.switch
             def switch(*args,**kwargs):
+                overlap.assert_called()
                 result=original(*args,**kwargs)
                 active["value"]=False
                 return result
-            with patch.object(r,"_natural_cooling_overlap",side_effect=lambda:active["value"]), \
-                    patch.object(r.curve_tracker,"switch",side_effect=switch):
+            with patch.object(r,"_natural_cooling_overlap",side_effect=lambda:active["value"]) as overlap, \
+                    patch.object(r.curve_tracker,"switch",side_effect=switch) as tracker_switch, \
+                    patch.object(r.natural_cooling,"freeze",wraps=r.natural_cooling.freeze) as freeze_record:
                 self.write("switch.heater","on")
                 await self.settle()
+                tracker_switch.assert_called_once()
+                freeze_record.assert_called_once()
+                self.assertFalse(active["value"])
         self.assertTrue(r.actuator.observed)
+        self.assertNotIn("external_override",r.controller.faults)
         self.assertEqual(r.natural_cooling.pending,[])
 
     # Exercise the HA button, queued writes, and persistence across reload; related: button.py, storage.py.

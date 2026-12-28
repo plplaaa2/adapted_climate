@@ -529,6 +529,33 @@ class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(7, self.store.model.hybrid_residual_memory["-5"].long_term)
         self.assertIn(7, self.store.model.runtime_rise_memory["0"].long_term)
 
+    # Keep weather diagnostics intact through SQLite/API reads and preserve legacy omissions.
+    # Related: solar_observation.py, curve_api.py, departure_cooling.py.
+    async def test_solar_weather_patterns_survive_reopen_with_legacy_records(self):
+        from custom_components.adaptive_floor_heating.solar_observation import SolarGainObservation
+
+        observation = SolarGainObservation(datetime.now(UTC).timestamp() - 7200)
+        states = ("sunny", "cloudy", "rainy", "snowy", "unknown", "unavailable", None) * 2
+        for i, state in enumerate(states):
+            sunny = None if state in (None, "unknown", "unavailable") else int(state == "sunny")
+            observation.sample(observation.starts_at + i * 300, 22 if i == 0 else 22.2, 10,
+                               sunny, weather_state=state, outdoor_temperature=3)
+        modern = observation.result(observation.window_ended_at, "AUTO", "home")
+        legacy_samples = [{key: value for key, value in sample.items()
+                           if key not in ("weather_state", "weather_pattern")}
+                          for sample in modern.solar_samples]
+        legacy = replace(modern, cycle_id="solar-legacy", solar_samples=legacy_samples)
+        self.assertTrue((await self.store.save(modern))[0])
+        self.assertTrue((await self.store.save(legacy))[0])
+        await self.store.open()
+        rows = {row["id"]: row for row in (await self.store.read_cycles(curve_type="SOLAR_GAIN"))["cycles"]}
+        self.assertEqual(rows[modern.cycle_id]["analysis"]["solar_samples"], modern.solar_samples)
+        self.assertEqual(rows[legacy.cycle_id]["analysis"]["solar_samples"], legacy_samples)
+        self.assertTrue(any(row["solar_samples"] == modern.solar_samples for row in self.store.solar_history))
+        self.assertTrue(any(row["solar_samples"] == legacy_samples for row in self.store.solar_history))
+        self.assertEqual(self.store.model.runtime_samples, [])
+        self.assertEqual(self.store.model.peak_samples, [])
+
     async def test_sunrise_learning_survives_reopen_without_entering_control_training(self):
         tracker = CurveTracker()
         tracker.seed(False, 22.5, 0)
