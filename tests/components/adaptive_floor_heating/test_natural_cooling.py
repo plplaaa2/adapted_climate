@@ -3,13 +3,18 @@ from copy import deepcopy
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from contextlib import closing
+from unittest.mock import AsyncMock
+import asyncio
+import sqlite3
+import threading
 import tempfile
 import unittest
 
 from custom_components.adaptive_floor_heating.natural_cooling import NaturalCooling, valid_record
 from custom_components.adaptive_floor_heating.controller import Settings
 from custom_components.adaptive_floor_heating.curve_storage import CurveStore
-from custom_components.adaptive_floor_heating.storage import decode_state
+from custom_components.adaptive_floor_heating.storage import decode_state, RuntimeStore
 
 ZONE = timezone(timedelta(hours=9))
 AT = datetime(2026,12,28,16,tzinfo=ZONE).timestamp()
@@ -136,6 +141,23 @@ class NaturalCoolingTests(unittest.TestCase):
         for value in (11,19,15.5,True,"15",None,float("nan")):
             with self.assertRaises(ValueError):Settings.from_options({"natural_cooling_start_hour":value})
 
+    # A corrupt optional number must not reset otherwise valid AUTO intent. Related: storage.py.
+    def test_huge_optional_numbers_preserve_valid_intent(self):
+        huge=10**1000
+        for number in (huge,-huge,float("inf"),float("nan")):
+            for field in ("off_since","last_transition"):
+                state=dict(schema_version=1,mode="auto",target=24,faults=[],natural_cooling={field:number})
+                restored=decode_state(state)
+                self.assertEqual((restored["mode"],restored["target"]),("auto",24))
+                self.assertIsNone(restored["natural_cooling"][field])
+        state=observer().snapshot()
+        state["points"][0]["temperature"]=huge
+        state["pending"]=[dict(record(),confirmed_at=huge)]
+        restored=decode_state(dict(schema_version=1,mode="auto",target=24,faults=[],natural_cooling=state))
+        self.assertEqual((restored["mode"],restored["target"]),("auto",24))
+        self.assertEqual(restored["natural_cooling"]["points"],[])
+        self.assertEqual(restored["natural_cooling"]["pending"],[])
+
 
 class NaturalCoolingStorageTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -170,3 +192,60 @@ class NaturalCoolingStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.store.save_natural_cooling(record())
         await self.store.cleanup(now=datetime.fromtimestamp(AT,timezone.utc)+timedelta(days=121))
         self.assertEqual((await self.store.read_natural_cooling())["total"],0)
+
+    async def test_runtime_store_does_not_fallback_off_for_corrupt_optional_data(self):
+        store=RuntimeStore.__new__(RuntimeStore)
+        store._store=SimpleNamespace(async_load=AsyncMock(return_value=dict(
+            schema_version=1,mode="auto",target=24,preset="home",faults=[],
+            natural_cooling=dict(off_since=10**1000))))
+        restored=await store.load()
+        self.assertEqual((restored["mode"],restored["target"]),("auto",24))
+
+    # A concurrent writer may reset between SELECT statements; one SQL snapshot must survive.
+    # Related: curve_storage.py _read_natural_cooling.
+    async def test_read_snapshot_stays_consistent_with_external_delete(self):
+        row=record();await self.store.save_natural_cooling(row)
+        original=self.store._connect
+        deleted=[]
+        def connect():
+            conn=original()
+            def trace(sql):
+                if sql.startswith("SELECT payload FROM natural_cooling") and not deleted:
+                    with closing(sqlite3.connect(self.store.path)) as writer, writer:
+                        writer.execute("DELETE FROM natural_cooling")
+                    deleted.append(True)
+            conn.set_trace_callback(trace)
+            return conn
+        self.store._connect=connect
+        result=await self.store.read_natural_cooling()
+        self.assertEqual(deleted,[True])
+        self.assertEqual(result["total"],1)
+        self.assertEqual(result["records"],[row])
+        self.store._connect=original
+        self.assertEqual((await self.store.read_natural_cooling())["total"],0)
+
+    async def test_read_serializes_with_learning_reset(self):
+        row=record();await self.store.save_natural_cooling(row)
+        entered=threading.Event();release=threading.Event()
+        original=self.store._read_natural_cooling
+        def paused(*args):
+            entered.set()
+            if not release.wait(5):raise TimeoutError("test reader was not released")
+            return original(*args)
+        self.store._read_natural_cooling=paused
+        read=asyncio.create_task(self.store.read_natural_cooling())
+        reset=None
+        try:
+            self.assertTrue(await asyncio.wait_for(asyncio.to_thread(entered.wait,3),4))
+            reset=asyncio.create_task(self.store.reset())
+            await asyncio.sleep(0)
+            self.assertFalse(reset.done())
+            release.set()
+            result=await read
+            self.assertEqual((result["total"],result["records"]),(1,[row]))
+            await reset
+            self.store._read_natural_cooling=original
+            self.assertEqual((await self.store.read_natural_cooling())["total"],0)
+        finally:
+            release.set()
+            await asyncio.gather(read,*([reset] if reset else []),return_exceptions=True)

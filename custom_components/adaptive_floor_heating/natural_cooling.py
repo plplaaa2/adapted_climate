@@ -11,7 +11,9 @@ MAX_PENDING = 32
 
 
 def finite(value):
-    return type(value) in (int, float) and isfinite(value) and abs(value) < 1e12
+    # Bound integers before float conversion so corrupt diagnostics cannot break intent restore.
+    # Related: storage.py decode_state, test_natural_cooling.py.
+    return type(value) in (int, float) and abs(value) < 1e12 and isfinite(value)
 
 
 def valid_point(row):
