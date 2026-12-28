@@ -1288,7 +1288,10 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
         if (type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0
                 or (snapshot is not None and (type(snapshot) is not int or snapshot < 0))):
             raise ValueError("Invalid natural cooling query")
-        with closing(self._connect()) as conn:
+        # Keep count and payloads in one snapshot even across other SQLite connections.
+        # Related: runtime.py learning reset/cleanup, curve_api.py and test_natural_cooling.py.
+        with closing(self._connect()) as conn, conn:
+            conn.execute("BEGIN")
             snapshot = snapshot if snapshot is not None else conn.execute(
                 "SELECT COALESCE(max(id),0) FROM natural_cooling").fetchone()[0]
             total = conn.execute("SELECT count(*) FROM natural_cooling WHERE id<=?", (snapshot,)).fetchone()[0]
@@ -1298,7 +1301,9 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                     records=[json.loads(row[0]) for row in rows], prediction_applied=False)
 
     async def read_natural_cooling(self, limit=30, offset=0, snapshot=None):
-        return await asyncio.to_thread(self._read_natural_cooling, limit, offset, snapshot)
+        # Match existing cycle reads: serialize with writes, cleanup and reset. Related: curve_api.py.
+        async with self.lock:
+            return await asyncio.to_thread(self._read_natural_cooling, limit, offset, snapshot)
 
     async def read_cycles(self, limit: int = 30, curve_type: str | None = None,
                           accepted: bool | None = None, offset: int = 0,
