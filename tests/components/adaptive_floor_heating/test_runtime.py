@@ -3520,7 +3520,10 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.controller.mode = "auto"
         with patch.object(r, "_queue_operation", side_effect=OSError("test write failure")), \
                 self.assertLogs("custom_components.adaptive_floor_heating.runtime", level="WARNING"):
-            r.evaluate()
+            # Exercise a real review write, not an intentionally excluded polling row.
+            # Related: extension_history.py.
+            r._extension_review_context = dict(status="blocked", reason="NO_NEW_REPORT", path="none")
+            r._record_extension_review(r.decision, self.hass.loop.time(), time.time())
         self.assertTrue(r.decision.heating)
         self.assertFalse(r.controller.faults)
         self.assertTrue(r.actuator.desired)

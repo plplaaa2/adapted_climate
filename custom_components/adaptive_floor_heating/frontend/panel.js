@@ -1759,6 +1759,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       NO_NEW_REPORT:["새 측정값 없음","No new report"],NO_DEFICIT:["예상 온도 부족 없음","No peak deficit"],STALE_REPORT:["온도 측정값 오래됨","Stale temperature report"],
       MISSING_INTERVAL:["측정 구간 누락","Missing interval"],TOO_FEW_COMMON_SAMPLES:["공통곡선 표본 부족","Insufficient common samples"],
       COMMON_EVIDENCE_UNAVAILABLE:["공통곡선 근거 부족","Common evidence unavailable"],OUTSIDE_REVIEW_WINDOW:["연장 검토 구간 전후","Outside review window"],
+      NO_RUNTIME_PLAN:["기존 가동시간 예약 없음","No existing runtime reservation"],
       PREDICTION_NOT_REVIEWED:["예측 검토 미실시","Prediction not reviewed"],MAXIMUM_RUNTIME_LIMIT:["최대 가동시간 제한","Maximum runtime limit"]};
     const reason=value=>typeof value==="string"?(labels[value]?tr(...labels[value]):`${tr("기타 사유","Other reason")} (${value})`):missing;
     const history=control?.extension_history, reviews=Array.isArray(history?.reviews)?history.reviews.filter(row=>row && typeof row==="object"):[];
@@ -1777,7 +1778,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const stamp=value=>Number.isFinite(value)?new Date(value*1000).toLocaleString(this._hass?.locale?.language || (en?"en":"ko"),
       {timeZone:this._hass?.config?.time_zone}):missing;
     for(const change of unique.slice(-12))rows.push([`${tr("예약 변경","Reservation change")} · ${stamp(change.at)}`,changeText(change)]);
-    for(const review of reviews.slice(-12))rows.push([`${tr("연장 검토","Extension review")} · ${stamp(review.at)}`,
+    // Legacy polling rows remain readable without implying an actual review. Related: extension_history.py.
+    for(const review of reviews.slice(-12))rows.push([`${review.status==="not_evaluated"?tr("연장 상태 확인 · 검토 미실시","Extension status · Not evaluated"):tr("연장 검토","Extension review")} · ${stamp(review.at)}`,
       `${reason(review.reason)} · ${tr("이번","This review")} ${minutes(review.granted_minutes)} / ${tr("누적","Total")} ${minutes(review.extension_minutes)} · ${minutes(review.previous_plan)} → ${minutes(review.planned_minutes)}`]);
     if(!reviews.length)rows.push([tr("연장 검토 이력","Extension reviews"),missing]);
     if(reviews.length>12 || unique.length>12 || history?.dropped)rows.push([tr("표시 범위","Displayed history"),
