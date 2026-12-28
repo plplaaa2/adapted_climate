@@ -56,7 +56,8 @@
           "minimum_off_multiplier": "최소 정지 시간 배율",
           "sensor_timeout": "학습 관측 온도 보고 간격 한도 (초)",
           "heater_unavailable_grace": "난방기 통신 끊김 학습 유예 시간 (초)",
-          "external_override_auto_recovery_minutes": "외부 조작 자동 복귀 (분, 0=사용 안 함)"
+          "external_override_auto_recovery_minutes": "외부 조작 자동 복귀 (분, 0=사용 안 함)",
+          "natural_cooling_start_hour": "자연냉각 수집 시작 시각 (12~18시, 기본 15시·저장 전용)"
         }
       },
       "preset_temperatures": {
@@ -124,7 +125,8 @@
           "minimum_off_multiplier": "최소 정지 시간 배율",
           "sensor_timeout": "학습 관측 온도 보고 간격 한도 (초)",
           "heater_unavailable_grace": "난방기 통신 끊김 학습 유예 시간 (초)",
-          "external_override_auto_recovery_minutes": "외부 조작 자동 복귀 (분, 0=사용 안 함)"
+          "external_override_auto_recovery_minutes": "외부 조작 자동 복귀 (분, 0=사용 안 함)",
+          "natural_cooling_start_hour": "자연냉각 수집 시작 시각 (12~18시, 기본 15시·저장 전용)"
         }
       },
       "preset_temperatures": {

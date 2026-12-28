@@ -1429,6 +1429,91 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertTrue(self.runtime.actuator.observed)
 
+    # Freeze only a confirmed local ON and retry diagnostic writes independently of actuation.
+    # Related: natural_cooling.py, curve_storage.py, storage.py.
+    async def test_natural_cooling_confirmed_on_and_retry(self):
+        import time
+        from test_natural_cooling import observer
+        await self.runtime.async_start()
+        r=self.runtime
+        at=datetime.now(UTC).replace(hour=16,minute=0,second=0,microsecond=0).timestamp()
+        r.natural_cooling=observer(at)
+        self.confirm_commands=False
+        with patch("custom_components.adaptive_floor_heating.runtime.time.time",return_value=at):
+            self.report_time=datetime.fromtimestamp(at-10,UTC)
+            self.write("sensor.room","18")
+            r.set_mode("heat")
+            await self.settle()
+            self.assertEqual(r.natural_cooling.pending,[])
+            self.write("switch.heater","on")
+            await self.settle()
+        self.assertTrue(r.actuator.observed)
+        self.assertEqual(len(r.natural_cooling.pending),1)
+        row=r.natural_cooling.pending[0]
+        self.assertEqual(row["confirmed_at"],at)
+        self.assertFalse(row["prediction_applied"])
+        self.assertEqual(len(row["points"]),13)
+        self.assertEqual(row["status"],"complete")
+        saved=AsyncMock(side_effect=OSError("diagnostic storage unavailable"))
+        r.curve_store=SimpleNamespace(save_natural_cooling=saved)
+        try:
+            with self.assertLogs("custom_components.adaptive_floor_heating.runtime",level="WARNING"):
+                r._flush_natural_cooling()
+                await asyncio.gather(*tuple(r._curve_tasks))
+            self.assertEqual(len(r.natural_cooling.pending),1)
+            self.assertTrue(r.actuator.observed)
+            saved.side_effect=None
+            r._flush_natural_cooling()
+            await asyncio.gather(*tuple(r._curve_tasks))
+            self.assertEqual(r.natural_cooling.pending,[])
+            self.assertEqual(saved.await_count,2)
+        finally:
+            r.curve_store=None
+
+    # Both the active tracker and detached observers exclude natural cooling. Related: natural_cooling.py.
+    def test_natural_cooling_overlap_includes_residual_tail_and_below_target(self):
+        r=self.runtime
+        tracker=r.curve_tracker
+        self.assertFalse(r._natural_cooling_overlap())
+        tracker.cycle=SimpleNamespace(off_at=100,peak_at=None)
+        self.assertTrue(r._natural_cooling_overlap())
+        tracker.cycle=None
+        tracker._cooling_tail=SimpleNamespace(cycle=SimpleNamespace(off_at=100))
+        self.assertTrue(r._natural_cooling_overlap())
+        tracker._cooling_tail=SimpleNamespace(cycle=None,_below_target_cooling=object())
+        self.assertTrue(r._natural_cooling_overlap())
+        tracker._cooling_tail=None
+        tracker._below_target_cooling=object()
+        self.assertTrue(r._natural_cooling_overlap())
+        tracker._below_target_cooling=None
+
+    async def test_natural_cooling_overlap_is_checked_before_on_replaces_tracker(self):
+        import time
+        from test_natural_cooling import observer
+        await self.runtime.async_start()
+        r=self.runtime
+        at=datetime.now(UTC).replace(hour=16,minute=0,second=0,microsecond=0).timestamp()
+        r.natural_cooling=observer(at)
+        self.confirm_commands=False
+        with patch("custom_components.adaptive_floor_heating.runtime.time.time",return_value=at):
+            self.report_time=datetime.fromtimestamp(at-10,UTC)
+            self.write("sensor.room","18")
+            r.set_mode("heat")
+            await self.settle()
+            # switch() removes the old observer: the exclusion must have been captured beforehand.
+            active={"value":True}
+            original=r.curve_tracker.switch
+            def switch(*args,**kwargs):
+                result=original(*args,**kwargs)
+                active["value"]=False
+                return result
+            with patch.object(r,"_natural_cooling_overlap",side_effect=lambda:active["value"]), \
+                    patch.object(r.curve_tracker,"switch",side_effect=switch):
+                self.write("switch.heater","on")
+                await self.settle()
+        self.assertTrue(r.actuator.observed)
+        self.assertEqual(r.natural_cooling.pending,[])
+
     # Exercise the HA button, queued writes, and persistence across reload; related: button.py, storage.py.
     async def test_learning_reset_button_clears_only_its_entry_and_drains_writes(self):
         import tempfile

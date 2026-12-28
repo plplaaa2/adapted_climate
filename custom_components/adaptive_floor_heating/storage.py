@@ -7,6 +7,7 @@ from typing import Any
 from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, valid_forecast
 from .extension_history import restored_plan_changes, restored_extension_history, valid_extension_history
 from .departure_cooling import restored_departure_state
+from .natural_cooling import NaturalCooling
 
 from .const import (
     DEFAULT_HOME_TEMPERATURE, DEFAULT_PREDICTION_MODE, DOMAIN, LATCHED_FAULTS,
@@ -529,6 +530,8 @@ def decode_state(
         "departure_time": _decode_sunrise_time(data.get("departure_time")) or "00:00:00",
         "departure_history": data.get("departure_history"),
         "departure_state": restored_departure_state(data.get("departure_state")),
+        # Optional diagnostic state cannot invalidate thermostat intent. Related: natural_cooling.py, runtime.py.
+        "natural_cooling": NaturalCooling(data.get("natural_cooling")).snapshot(),
         # Older snapshots have no recorded AUTO origin; related: runtime.py, controller.py.
         "auto_external_override": (mode == "off" and "external_override" in faults
                                    and data.get("auto_external_override") is True),

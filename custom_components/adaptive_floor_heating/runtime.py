@@ -35,6 +35,7 @@ from .predictive_off_control import PredictiveOffControl
 from .start_feedback import shadow_feedback
 from .start_learning import StartTrace, below_prediction, compare_delay, delay_context, start_delay
 from .start_minimum import minimum_forecast
+from .natural_cooling import NaturalCooling
 from .departure_cooling import DepartureObserver, morning_runtime, regular_coverage, safe_until, solar_deadline
 from .storage import RuntimeStore, ThermalLearningStore
 from . import startup_diagnostics
@@ -99,6 +100,9 @@ class HeatingRuntime(PredictiveOffControl):
         # Follow the selected indoor sensor after the safe reload; related: __init__.py, config_flow.py.
         self.sensor = entry.options.get(CONF_TEMPERATURE_SENSOR, entry.data[CONF_TEMPERATURE_SENSOR])
         self.temperature_last_reported = None
+        # Collection-only observer; never queried by a predictor. Related: natural_cooling.py, storage.py.
+        self.natural_cooling = NaturalCooling()
+        self._natural_cooling_writes = set()
         options = entry.options
         self.outdoor_sensor = options.get(CONF_OUTDOOR_TEMPERATURE_SENSOR)
         self.sunrise_weather_entity = options.get(CONF_SUNRISE_WEATHER_ENTITY)
@@ -352,6 +356,7 @@ class HeatingRuntime(PredictiveOffControl):
         self.sunrise_enabled = data["sunrise_enabled"]
         self.departure_time = ClockTime.fromisoformat(data.get("departure_time", "00:00:00"))
         self.departure = DepartureObserver(data.get("departure_history"), state=data.get("departure_state"))
+        self.natural_cooling = NaturalCooling(data.get("natural_cooling"), restart=True)
         self._departure_event_sequence = self.departure.sequence
         self.automatic_saving = data.get("automatic_saving") is True
         self._predictive_stop = None
@@ -1111,6 +1116,9 @@ class HeatingRuntime(PredictiveOffControl):
                     )
                     # Share the configured stop tolerance with curve_learning.py and curve_storage.py.
                     stop_tolerance = self.controller.stop_tolerance()
+                    # Capture overlap before switch() closes or replaces the old cooling cycle.
+                    # Related: natural_cooling.py, curve_tracker.py.
+                    natural_post_heat = self._natural_cooling_overlap()
                     self.curve_tracker.switch(
                         aggregate, wall_now, start_reason=start_reason,
                         off_reason=off_reason, mode=self.prediction_mode.upper(),
@@ -1147,6 +1155,15 @@ class HeatingRuntime(PredictiveOffControl):
                             tracked.start_request = self._start_request
                         # Bind only an acknowledged local start. Related: curve_tracker.py, curve_storage.py.
                         if tracked is not None and tracked.started_at == wall_now and start_reason != "UNKNOWN":
+                            # Freeze passive observations before clearing OFF continuity. Related: natural_cooling.py.
+                            try:
+                                self._observe_natural_cooling(wall_now, False, post_heat=natural_post_heat)
+                                zone = getattr(getattr(self.hass, "config", None), "time_zone", None)
+                                self.natural_cooling.freeze(tracked.id, wall_now, ZoneInfo(zone) if zone else UTC,
+                                    self.controller.settings.natural_cooling_start_hour, self.controller.mode,
+                                    self.preset, start_reason, self.controller.target, self.controller.settings.sensor_timeout)
+                            except Exception as err:
+                                _LOGGER.warning("Natural cooling snapshot unavailable (%s)", type(err).__name__)
                             tracked.start_trace = self._start_trace.confirmed(tracked.id, start_reason, wall_now)
                             if tracked.start_trace:
                                 self._queue_operation("on_prediction", wall_now, tracked.start_trace)
@@ -1167,6 +1184,11 @@ class HeatingRuntime(PredictiveOffControl):
                     if external:
                         self.curve_tracker.invalidate("EXTERNAL_OVERRIDE")
                     self._queue_curve_results()
+                    self.natural_cooling.transition(aggregate, wall_now)
+                    # Mark an overlap at its OFF edge even if it ends before the next five-minute sample.
+                    # Related: natural_cooling.py; do not reuse pre-ON samples across a short heating pulse.
+                    if aggregate is False and self._natural_cooling_overlap():
+                        self.natural_cooling.observe(wall_now, None, None, None, None, False, post_heat=True)
                 if external and (self.controller.mode != "off" or self.climate_targets is not None):
                     self.observation.invalidate_cycle(aggregate)
                 else:
@@ -1179,6 +1201,7 @@ class HeatingRuntime(PredictiveOffControl):
                         )
                     self.observation.observe_heater(aggregate, learning_now, temperature)
             elif aggregate is None:
+                self.natural_cooling.transition(None, time.time())
                 if self._learning_outage_deadline is None and self.curve_tracker.heater is not None:
                     self._learning_outage_deadline = now + self.controller.settings.heater_unavailable_grace
                 if self._heater_unavailable_started is None:
@@ -1471,6 +1494,49 @@ class HeatingRuntime(PredictiveOffControl):
             self._track_operation(self.curve_store.save_operation_history([(kind, stamp, deepcopy(payload))]))
             return True
         return False
+
+    # Keep post-heat exclusion independent of the control and curve learners. Related: natural_cooling.py.
+    def _natural_cooling_overlap(self):
+        """Exclude existing post-OFF observation windows; related: curve_tracker.py, natural_cooling.py."""
+        tracker = self.curve_tracker
+        tail = getattr(tracker, "_cooling_tail", None)
+        return (any(cycle is not None and cycle.off_at is not None
+                    for cycle in (tracker.cycle, getattr(tail, "cycle", None)))
+                or getattr(tracker, "_below_target_cooling", None) is not None
+                or getattr(tail, "_below_target_cooling", None) is not None)
+
+    # Capture actual report provenance without modifying shared control samples. Related: natural_cooling.py.
+    def _observe_natural_cooling(self, at, heater, *, post_heat=None):
+        def reading(entity):
+            state = self.hass.states.get(entity) if entity else None
+            value = self._temperature(state)
+            reported = getattr(state, "last_reported", None)
+            stamp = reported.timestamp() if isinstance(reported, datetime) else None
+            return value, stamp
+        indoor, report = reading(self.sensor)
+        outdoor, outdoor_report = reading(self.outdoor_sensor)
+        self.natural_cooling.observe(at, indoor, outdoor, report, outdoor_report, heater,
+            post_heat=self._natural_cooling_overlap() if post_heat is None else post_heat)
+
+    # Retry bounded frozen snapshots after transient storage failures; related: curve_storage.py, storage.py.
+    def _flush_natural_cooling(self):
+        if (self.curve_store is None or self._curve_storage_failed or self._learning_reset_in_progress
+                or self._learning_reset_pending):
+            return
+        for row in tuple(self.natural_cooling.pending):
+            key = row["cycle_id"]
+            if key in self._natural_cooling_writes:
+                continue
+            self._natural_cooling_writes.add(key)
+            async def write(record=deepcopy(row), cycle_id=key):
+                try:
+                    await self.curve_store.save_natural_cooling(record)
+                    self.natural_cooling.pending = [r for r in self.natural_cooling.pending if r["cycle_id"] != cycle_id]
+                finally:
+                    self._natural_cooling_writes.discard(cycle_id)
+                    if not self._closed:
+                        self.store.schedule(self.snapshot())
+            self._track_operation(write())
 
     # Keep plan transitions outside predictor arithmetic, including rejected trials. Related: predictive_off_control.py, storage.py.
     def _note_plan_change(self, before, after, reason, *, force=False):
@@ -2535,6 +2601,7 @@ class HeatingRuntime(PredictiveOffControl):
                                   or self.departure.pending["target"] != self.controller.target else "COOLING_HOLD_ENDED",
                                   at=wall_now)
         if not self._learning_reset_in_progress:
+            self._flush_natural_cooling()
             self._flush_decision_evidence(wall_now)
             self.store.schedule(self.snapshot())
         self._notify()
@@ -2828,6 +2895,10 @@ class HeatingRuntime(PredictiveOffControl):
             return
         # Apply the same checked snapshot to control and learning; related: controller.py.
         self.controller.report_temperature(temperature, now)
+        try:
+            self._observe_natural_cooling(wall_now, self.actuator.observed)
+        except Exception as err:
+            _LOGGER.warning("Natural cooling sample unavailable (%s)", type(err).__name__)
         if self._tracker_restore_ready():
             self._resolve_pending_tracker_restore(wall_now, self.actuator.observed, temperature)
         optional_retry_only = in_settle and any_missing and was_sensor_ready and now < self._next_learning_sample
@@ -3237,6 +3308,7 @@ class HeatingRuntime(PredictiveOffControl):
             "departure_time": self.departure_time.isoformat(),
             "departure_history": list(self.departure.history),
             "departure_state": self.departure.snapshot(),
+            "natural_cooling": self.natural_cooling.snapshot(),
             "automatic_saving": self.automatic_saving,
             "last_peak_comparison": self.last_peak_comparison,
             "last_cooling_prediction": self.last_cooling_prediction,
@@ -3296,6 +3368,7 @@ class HeatingRuntime(PredictiveOffControl):
     async def _finish_learning_reset(self) -> None:
         """Resume idempotently after an interrupted reset; related: storage.py."""
         self.departure = DepartureObserver()
+        self.natural_cooling = NaturalCooling()
         self._departure_event_sequence = 0
         if self._curve_storage_failed and self.curve_store is None:
             raise OSError("Curve storage is unavailable")

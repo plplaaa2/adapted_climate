@@ -60,6 +60,8 @@ const assert=require("node:assert/strict"),path=require("node:path");
           if(query.type==="adaptive_floor_heating/curve_memory")return {status:"ready",curves};
           // Keep the independent cooling chart outside full cycle-query assertions. Related: panel.js.
           if(query.type==="adaptive_floor_heating/cooling_chart")return {status:"unavailable"};
+          // Independent collection-only pages do not consume cycle-query assertions. Related: natural_cooling.py.
+          if(query.natural_cooling)return {status:"ready",records:window.naturalRecords||[],total:(window.naturalRecords||[]).length,snapshot:1};
           window.calls.push(query);
           if(window.fail)throw Error("unauthorized");if(window.unavailable)return {status:"unavailable",cycles:[]};
           if(window.hold)return new Promise(resolve=>window.pending.push({query,resolve}));
@@ -118,6 +120,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
     await panel.locator(".room-actions .learning-download").click();
     await page.waitForFunction(()=>window.exports.length===1);
     assert.equal(await page.evaluate(()=>window.exports[0].data.schema),"adaptive_floor_heating.learning_export.v1");
+    assert.equal(await page.evaluate(()=>window.exports[0].data.natural_cooling.prediction_applied),false);
     assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.included),205);
     assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.rows[204].id),"export-204");
     assert.equal(await page.evaluate(()=>window.exports[0].data.heating_holds.rows[0].outdoor_end),2);

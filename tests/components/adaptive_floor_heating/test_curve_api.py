@@ -24,6 +24,22 @@ class CurveApiTests(unittest.TestCase):
         asyncio.run(handle_panel_options(None, connection, {"id": 1}))
         connection.send_error.assert_called_once_with(1, "unauthorized", "Administrator required")
 
+    # Reuse the authenticated read path for collection-only records. Related: natural_cooling.py, curve_storage.py.
+    def test_natural_cooling_query_is_separate_and_handles_unavailable_storage(self):
+        import sqlite3
+        reader=AsyncMock(return_value=dict(status="ready",records=[],snapshot=0,total=0,prediction_applied=False))
+        self.runtime.curve_store.read_natural_cooling=reader
+        connection=Mock()
+        with patch("custom_components.adaptive_floor_heating.curve_api._read_runtime",return_value=self.runtime):
+            asyncio.run(get_curve_cycles(None,connection,dict(id=1,natural_cooling=True,limit=10,offset=20,snapshot=40)))
+        reader.assert_awaited_once_with(10,20,40)
+        self.assertEqual(connection.send_result.call_args.args[1]["records"],[])
+        reader.side_effect=sqlite3.OperationalError("private path")
+        with patch("custom_components.adaptive_floor_heating.curve_api._read_runtime",return_value=self.runtime):
+            asyncio.run(get_curve_cycles(None,connection,dict(id=2,natural_cooling=True)))
+        self.assertEqual(connection.send_error.call_args.args[1],"unavailable")
+        self.assertNotIn("private",connection.send_error.call_args.args[2])
+
     def setUp(self):
         self.model = CurveStandards()
         memory = self.model.memory["WARM_HEATING"]

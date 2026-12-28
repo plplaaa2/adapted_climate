@@ -213,7 +213,9 @@ async def get_curve_cycles(hass, connection, msg: dict) -> None:
         return
     try:
         # Filter heating rounds in storage so Cooling cannot consume the five history slots; related: panel.js.
-        if msg.get("heating_holds"):
+        if msg.get("natural_cooling"):
+            result = await store.read_natural_cooling(msg.get("limit",30), msg.get("offset",0), msg.get("snapshot"))
+        elif msg.get("heating_holds"):
             result = await store.read_heating_holds(msg.get("limit", 30), msg.get("offset", 0), msg.get("snapshot"))
         else:
             options = {"heating_only": msg["heating_only"]} if "heating_only" in msg else {}
@@ -321,6 +323,7 @@ def register_curve_api(hass) -> None:
         vol.Optional("accepted"): bool,
         vol.Optional("heating_only"): bool,
         vol.Optional("heating_holds"): bool,
+        vol.Optional("natural_cooling"): bool,
     })(websocket_api.async_response(get_curve_cycles))
     websocket_api.async_register_command(hass, cycle_handler)
     cooling_handler = websocket_api.websocket_command({

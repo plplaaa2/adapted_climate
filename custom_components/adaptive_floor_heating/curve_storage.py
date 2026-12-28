@@ -33,7 +33,7 @@ from .const import DEFAULT_PEAK_OBSERVATION_HOURS, OFF_MODELS
 
 _LOGGER = logging.getLogger(__name__)
 # Keep databases opened by the manual exclusion branch readable. Related: test_curve_storage.py.
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 # Retain raw evidence and its owning cycle together; related: curve_api.py and panel.js.
 RAW_RETENTION_DAYS = 120
 CYCLE_RETENTION_DAYS = 120
@@ -190,6 +190,10 @@ class CurveStore:
                     PRIMARY KEY(kind, recorded_at)
                 );
                 CREATE INDEX IF NOT EXISTS operation_history_time ON operation_history(recorded_at);
+                CREATE TABLE IF NOT EXISTS natural_cooling (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, cycle_id TEXT NOT NULL UNIQUE,
+                    confirmed_at REAL NOT NULL, payload TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS cycles (
                     id TEXT NOT NULL, curve_type TEXT NOT NULL,
                     start_reason TEXT NOT NULL, off_reason TEXT NOT NULL,
@@ -1266,6 +1270,36 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
     async def read_operation_history(self, start, end):
         return await asyncio.to_thread(self._read_operation_history, start, end)
 
+    # Persist collection-only evidence at ON, independent of cycle completion and model rebuilds.
+    # Related: natural_cooling.py, runtime.py, curve_api.py.
+    def _save_natural_cooling(self, record):
+        from .natural_cooling import valid_record
+        if not valid_record(record):
+            raise ValueError("Invalid natural cooling record")
+        with closing(self._connect()) as conn, conn:
+            conn.execute("INSERT OR IGNORE INTO natural_cooling(cycle_id,confirmed_at,payload) VALUES (?,?,?)",
+                         (record["cycle_id"], record["confirmed_at"], json.dumps(record, allow_nan=False)))
+
+    async def save_natural_cooling(self, record):
+        async with self.lock:
+            await asyncio.to_thread(self._save_natural_cooling, deepcopy(record))
+
+    def _read_natural_cooling(self, limit=30, offset=0, snapshot=None):
+        if (type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or offset < 0
+                or (snapshot is not None and (type(snapshot) is not int or snapshot < 0))):
+            raise ValueError("Invalid natural cooling query")
+        with closing(self._connect()) as conn:
+            snapshot = snapshot if snapshot is not None else conn.execute(
+                "SELECT COALESCE(max(id),0) FROM natural_cooling").fetchone()[0]
+            total = conn.execute("SELECT count(*) FROM natural_cooling WHERE id<=?", (snapshot,)).fetchone()[0]
+            rows = conn.execute("SELECT payload FROM natural_cooling WHERE id<=? ORDER BY id DESC LIMIT ? OFFSET ?",
+                                (snapshot,limit,offset)).fetchall()
+        return dict(status="ready", total=total, snapshot=snapshot,
+                    records=[json.loads(row[0]) for row in rows], prediction_applied=False)
+
+    async def read_natural_cooling(self, limit=30, offset=0, snapshot=None):
+        return await asyncio.to_thread(self._read_natural_cooling, limit, offset, snapshot)
+
     async def read_cycles(self, limit: int = 30, curve_type: str | None = None,
                           accepted: bool | None = None, offset: int = 0,
                           snapshot: int | None = None, heating_only: bool = False) -> dict:
@@ -1315,6 +1349,8 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                 (SELECT id,curve_type FROM cycles WHERE ended_at < ?)""", (cutoff,))
             conn.execute("DELETE FROM cycles WHERE ended_at < ?", (cutoff,))
             conn.execute("DELETE FROM operation_history WHERE recorded_at < ?",
+                         (datetime.fromisoformat(cutoff).timestamp(),))
+            conn.execute("DELETE FROM natural_cooling WHERE confirmed_at < ?",
                          (datetime.fromisoformat(cutoff).timestamp(),))
             return cutoff, self._profile_rows(conn), self._control_feedback(conn)
 
@@ -1384,6 +1420,7 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             conn.execute("DELETE FROM cycles")
             conn.execute("DELETE FROM cycle_counts")
             conn.execute("DELETE FROM heating_holds")
+            conn.execute("DELETE FROM natural_cooling")
             conn.execute("DELETE FROM curve_buckets")
             conn.execute("DELETE FROM outdoor_cooling_buckets")
             conn.execute("DELETE FROM curve_features")

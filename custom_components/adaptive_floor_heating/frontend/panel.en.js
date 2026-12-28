@@ -1,5 +1,9 @@
 // English panel copy; related: panel.js, panel.py.
 export default {
+  // Collection-only options; related: natural_cooling.py, config_flow.py, panel.js.
+  "자연냉각 기록": "Natural cooling records",
+  "수집 시작 시각 (시)": "Collection start hour",
+  "지역 시간 12~18시 중 선택합니다. 기본 15시이며 16시부터 온전한 1시간 기록을 수집합니다. 자정까지 수집하며 예측에는 사용하지 않습니다.": "Select a local start hour from 12 to 18. The default is 15, allowing complete one-hour records from 16. Collection ends at midnight and is not used for prediction.",
   // Learning chart averages. Related: panel.js.
   "최근 커브 평균 신뢰도": "Recent curve average confidence",
   "장기 커브 평균 신뢰도": "Long-term curve average confidence",
