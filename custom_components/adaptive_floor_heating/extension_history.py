@@ -144,11 +144,18 @@ class ExtensionHistory:
         # Timer drift is not a new report; target/gate transitions are useful evidence.
         keys = ("interval", "temperature_report_at", "report_at", "bucket", "status", "reason", "dynamic_reason", "path",
                 "decision", "command", "target", "previous_plan", "planned_minutes", "granted_minutes")
-        return tuple(row.get(key) for key in keys) + tuple(evidence_signature(row.get(key)) for key in sorted(EVIDENCE_FIELDS))
+        # Forecast interpolation alone is not a new review. Related: runtime.py, panel.js.
+        return tuple(row.get(key) for key in keys) + tuple(evidence_signature(row.get(key))
+            for key in ("common", "saving", "plan_changes"))
 
     def append(self, row):
         if not valid_review(row) or self.data is None:
             raise ValueError("Invalid optional extension review")
+        # Keep actual attempts and reservation transitions, not pre-review polling.
+        # Related: predictive_off_control.py, runtime.py, frontend/panel.js.
+        if (row.get("status") == "not_evaluated" and not row.get("plan_changes")
+                and row.get("command") != "off"):
+            return False
         rows = self.data["reviews"]
         if rows and self._signature(rows[-1]) == self._signature(row):
             return False

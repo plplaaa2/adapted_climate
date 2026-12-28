@@ -20,6 +20,31 @@ def example_history():
 
 
 class ExtensionHistoryTests(unittest.TestCase):
+    # Preserve attempts and plan changes while excluding polling. Related: runtime.py, panel.js.
+    def test_polling_and_interpolation_do_not_consume_review_history(self):
+        history = ExtensionHistory()
+        history.ensure("cycle-1", 100)
+        row = dict(example_history()["reviews"][0], status="not_evaluated",
+                   reason="OUTSIDE_REVIEW_WINDOW", granted_minutes=0)
+        for index in range(300):
+            self.assertFalse(history.append(dict(row, at=3000+index,
+                forecast=dict(predicted_peak=22+index/100))))
+        self.assertEqual(history.snapshot()["reviews"], [])
+        self.assertTrue(history.append(dict(row, command="off", decision="MAXIMUM_RUNTIME_LIMIT")))
+        change = dict(at=3000, reason="RESERVATION_CREATED", before=None,
+                      after=dict(planned_minutes=51))
+        self.assertTrue(history.append(dict(row, plan_changes=[change])))
+        attempt = dict(row, status="blocked", reason="NO_NEW_REPORT",
+                       dynamic_reason="NO_NEW_REPORT", forecast=dict(predicted_peak=23))
+        self.assertTrue(history.append(attempt))
+        self.assertFalse(history.append(dict(attempt, at=3015, forecast=dict(predicted_peak=23.1))))
+        restored = ExtensionHistory(history.snapshot())
+        self.assertFalse(restored.append(attempt))
+        self.assertTrue(restored.append(dict(attempt, interval=11)))
+        self.assertTrue(restored.append(dict(attempt, interval=11, reason="NO_NEW_INTERVAL")))
+        self.assertTrue(restored.append(dict(attempt, interval=11, temperature_report_at=3100)))
+        self.assertEqual(restored.snapshot()["dropped"], 0)
+
     # Optional nested evidence never changes valid intent or the legacy history format. Related: storage.py.
     def test_nested_diagnostics_and_pending_plan_validation(self):
         from custom_components.adaptive_floor_heating.extension_history import restored_plan_changes
@@ -52,6 +77,8 @@ class ExtensionHistoryTests(unittest.TestCase):
         self.assertFalse(history.append(row))
         row["reason"] = "NOT_DUE"
         row["status"] = "not_evaluated"
+        self.assertFalse(history.append(row))
+        row["status"] = "blocked"
         self.assertTrue(history.append(row))
         for index in range(MAX_REVIEWS + 3):
             history.append(dict(row, interval=index + 10))

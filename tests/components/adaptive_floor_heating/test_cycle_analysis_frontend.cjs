@@ -145,18 +145,23 @@ const assert=require("node:assert/strict"),path=require("node:path");
       const result=window.panel.reservationEvidence(control);
       const integrated=window.panel.predictionStopRows({off_control:control},"°C");
       const empty=window.panel.reservationEvidence({});
+      const polling=window.panel.reservationEvidence({extension_history:{reviews:[
+        {status:"not_evaluated",reason:"OUTSIDE_REVIEW_WINDOW",at:3000,granted_minutes:0}
+      ]}});
       const language=window.panel._hass.language;
       window.panel._hass.language="en";
       const english=window.panel.reservationEvidence(control);
       window.panel._hass.language=language;
       window.panel.operationEvents=saved;
-      return {result,integrated,empty,english};
+      return {result,integrated,empty,english,polling};
     });
     assert.match(evidence.result.latest,/51\.0분 → 예약 없음/);
     assert.ok(!JSON.stringify(evidence.result).includes("99.0"));
     assert.ok(evidence.integrated.some(row=>String(row[1]).includes("연장 검토")));
     assert.ok(JSON.stringify(evidence.result).includes("이번 5.0분"));
     assert.equal(evidence.empty.latest,"기록 없음");
+    assert.ok(evidence.polling.rows.some(row=>String(row[0]).includes("검토 미실시")));
+    assert.ok(!evidence.polling.rows.some(row=>String(row[0]).startsWith("연장 검토 ·")));
     assert.match(evidence.english.latest,/No reservation/);
     assert.equal(await page.evaluate(()=>window.exports[0].data.climate.attributes.departure_observation_history.history.length),30);
     assert.equal(await page.evaluate(()=>window.exports[1].data.climate.attributes.departure_observation_history.history.length),30);
