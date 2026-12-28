@@ -2300,8 +2300,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const en=/^en(?:-|$)/i.test(this._hass?.language||this._hass?.locale?.language||""),tr=(ko,english)=>en?english:ko;
     root.querySelector("h2").textContent=tr("난방 전 자연냉각 기록","Pre-heating natural cooling");
     root.querySelector("button").textContent=tr("새로고침","Refresh");
-    root.querySelector(".natural-note").textContent=tr("직전 1시간 · 저장 전용 · 예측·학습에 사용하지 않음 · 외기는 원본 보관, 향후 비교 범위 최대 ±5°C",
-      "Previous hour · Stored only · Not used for prediction or learning · Actual outdoor readings retained; future matching within ±5°C");
+    root.querySelector(".natural-note").textContent=tr("지정 시각 이후 온전한 1시간 · 기존 난방 후 관측과 겹치는 구간 제외 · 저장 전용 · 예측·학습에 사용하지 않음 · 외기는 원본 보관, 향후 비교 범위 최대 ±5°C",
+      "A complete hour after the configured start · No overlap with post-heating observation · Stored only · Not used for prediction or learning · Actual outdoor readings retained; future matching within ±5°C");
     const records=root.querySelector(".natural-records"),pages=root.querySelector(".natural-pages");records.replaceChildren();pages.replaceChildren();
     const add=(parent,tag,text)=>{const el=document.createElement(tag);el.textContent=text;parent.append(el);return el;};
     const data=this.naturalData;

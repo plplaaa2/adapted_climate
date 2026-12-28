@@ -42,6 +42,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
     const card=panel.locator(".natural-cooling");
     assert.equal(await card.locator("details").count(),30);
     assert.match(await card.textContent(),/저장 전용.*예측·학습에 사용하지 않음/);
+    assert.match(await card.textContent(),/온전한 1시간.*기존 난방 후 관측과 겹치는 구간 제외/);
     await card.locator("summary").first().click();
     assert.match(await card.locator("details").first().textContent(),/온도 누락·관측 공백.*온도 반등/);
     assert.equal(await card.locator("details").first().locator("table tr").count(),14);

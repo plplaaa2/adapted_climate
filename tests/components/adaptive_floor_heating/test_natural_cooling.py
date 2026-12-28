@@ -53,7 +53,7 @@ class NaturalCoolingTests(unittest.TestCase):
             at=datetime(2026,12,28,hour+1,tzinfo=ZONE).timestamp()
             self.assertEqual(freeze(observer(at),at,hour)["status"],"complete")
             early=at-1
-            self.assertIn("BEFORE_COLLECTION_START",freeze(observer(early),early,hour)["reasons"])
+            self.assertIsNone(freeze(observer(early),early,hour))
         for hour in (0,11,14):
             at=datetime(2026,12,29,hour,tzinfo=ZONE).timestamp()
             self.assertIsNone(freeze(observer(at),at))
@@ -71,13 +71,44 @@ class NaturalCoolingTests(unittest.TestCase):
         self.assertEqual(row["status"],"complete")
         obs=observer()
         for point in obs.points:point["report_at"]=AT-10000
-        self.assertEqual(freeze(obs)["status"],"incomplete")
+        self.assertIsNone(freeze(obs))
         obs=observer();obs.observe(AT+700,22,0,AT+700,AT+700,False)
         row=freeze(obs,AT+700)
-        self.assertIn("OFF_WINDOW_INCOMPLETE",row["reasons"])
-        self.assertIn("MISSING_TEMPERATURE",row["reasons"])
+        self.assertIsNone(row)
         obs=observer();obs.transition(None,AT-1)
-        self.assertEqual(freeze(obs)["status"],"incomplete")
+        self.assertIsNone(freeze(obs))
+
+    # Even a short overlap requires a new full clean hour. Related: runtime.py _natural_cooling_overlap.
+    def test_post_heat_overlap_clears_window_and_requires_full_clean_hour(self):
+        obs=observer()
+        obs.observe(AT,22.7,0,AT,AT,False,post_heat=True)
+        self.assertIsNone(freeze(obs))
+        self.assertEqual(obs.points,[])
+        for i in range(13):
+            at=AT+300+i*300
+            obs.observe(at,22.7-i*.01,0,at,at,False)
+            if i<12:self.assertIsNone(freeze(obs,at,cycle_id=f"early-{i}"))
+        self.assertEqual(freeze(obs,AT+3900)["status"],"complete")
+        self.assertEqual(len(obs.pending),1)
+
+    def test_missing_grid_point_is_not_saved_but_legacy_incomplete_is_readable(self):
+        obs=observer()
+        obs.points[6]["temperature"]=None
+        self.assertIsNone(freeze(obs))
+        legacy=record()
+        legacy.update(status="incomplete",reasons=["BEFORE_COLLECTION_START"])
+        self.assertTrue(valid_record(legacy))
+        self.assertEqual(NaturalCooling({"pending":[legacy]},restart=True).pending,[legacy])
+
+    def test_short_heating_pulse_cannot_reuse_pre_on_samples(self):
+        obs=observer()
+        obs.transition(True,AT)
+        self.assertEqual(obs.points,[])
+        self.assertIsNone(obs.off_since)
+        obs.transition(False,AT+10)
+        obs.observe(AT+10,None,None,None,None,False,post_heat=True)
+        self.assertIsNone(obs.off_since)
+        self.assertIsNone(freeze(obs,AT+3610))
 
     def test_optional_restore_and_restart_continuity(self):
         obs=observer();freeze(obs)

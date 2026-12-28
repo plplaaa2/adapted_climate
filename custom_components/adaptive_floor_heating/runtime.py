@@ -1116,6 +1116,9 @@ class HeatingRuntime(PredictiveOffControl):
                     )
                     # Share the configured stop tolerance with curve_learning.py and curve_storage.py.
                     stop_tolerance = self.controller.stop_tolerance()
+                    # Capture overlap before switch() closes or replaces the old cooling cycle.
+                    # Related: natural_cooling.py, curve_tracker.py.
+                    natural_post_heat = self._natural_cooling_overlap()
                     self.curve_tracker.switch(
                         aggregate, wall_now, start_reason=start_reason,
                         off_reason=off_reason, mode=self.prediction_mode.upper(),
@@ -1154,7 +1157,7 @@ class HeatingRuntime(PredictiveOffControl):
                         if tracked is not None and tracked.started_at == wall_now and start_reason != "UNKNOWN":
                             # Freeze passive observations before clearing OFF continuity. Related: natural_cooling.py.
                             try:
-                                self._observe_natural_cooling(wall_now, False)
+                                self._observe_natural_cooling(wall_now, False, post_heat=natural_post_heat)
                                 zone = getattr(getattr(self.hass, "config", None), "time_zone", None)
                                 self.natural_cooling.freeze(tracked.id, wall_now, ZoneInfo(zone) if zone else UTC,
                                     self.controller.settings.natural_cooling_start_hour, self.controller.mode,
@@ -1182,6 +1185,10 @@ class HeatingRuntime(PredictiveOffControl):
                         self.curve_tracker.invalidate("EXTERNAL_OVERRIDE")
                     self._queue_curve_results()
                     self.natural_cooling.transition(aggregate, wall_now)
+                    # Mark an overlap at its OFF edge even if it ends before the next five-minute sample.
+                    # Related: natural_cooling.py; do not reuse pre-ON samples across a short heating pulse.
+                    if aggregate is False and self._natural_cooling_overlap():
+                        self.natural_cooling.observe(wall_now, None, None, None, None, False, post_heat=True)
                 if external and (self.controller.mode != "off" or self.climate_targets is not None):
                     self.observation.invalidate_cycle(aggregate)
                 else:
@@ -1488,8 +1495,18 @@ class HeatingRuntime(PredictiveOffControl):
             return True
         return False
 
+    # Keep post-heat exclusion independent of the control and curve learners. Related: natural_cooling.py.
+    def _natural_cooling_overlap(self):
+        """Exclude existing post-OFF observation windows; related: curve_tracker.py, natural_cooling.py."""
+        tracker = self.curve_tracker
+        tail = getattr(tracker, "_cooling_tail", None)
+        return (any(cycle is not None and cycle.off_at is not None
+                    for cycle in (tracker.cycle, getattr(tail, "cycle", None)))
+                or getattr(tracker, "_below_target_cooling", None) is not None
+                or getattr(tail, "_below_target_cooling", None) is not None)
+
     # Capture actual report provenance without modifying shared control samples. Related: natural_cooling.py.
-    def _observe_natural_cooling(self, at, heater):
+    def _observe_natural_cooling(self, at, heater, *, post_heat=None):
         def reading(entity):
             state = self.hass.states.get(entity) if entity else None
             value = self._temperature(state)
@@ -1498,7 +1515,8 @@ class HeatingRuntime(PredictiveOffControl):
             return value, stamp
         indoor, report = reading(self.sensor)
         outdoor, outdoor_report = reading(self.outdoor_sensor)
-        self.natural_cooling.observe(at, indoor, outdoor, report, outdoor_report, heater)
+        self.natural_cooling.observe(at, indoor, outdoor, report, outdoor_report, heater,
+            post_heat=self._natural_cooling_overlap() if post_heat is None else post_heat)
 
     # Retry bounded frozen snapshots after transient storage failures; related: curve_storage.py, storage.py.
     def _flush_natural_cooling(self):

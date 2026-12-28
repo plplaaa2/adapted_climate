@@ -69,7 +69,7 @@ class NaturalCooling:
         return deepcopy(dict(points=self.points, off_since=self.off_since, last_state=self.last_state,
                              last_transition=self.last_transition, pending=self.pending))
 
-    def observe(self, at, temperature, outdoor, report_at, outdoor_report_at, heater):
+    def observe(self, at, temperature, outdoor, report_at, outdoor_report_at, heater, *, post_heat=False):
         if self.points and at < self.points[-1]["at"]:
             self.points.clear()
             self.off_since = None
@@ -77,7 +77,9 @@ class NaturalCooling:
             # A restart or missing timer interval cannot prove continuous OFF observation.
             self.points.clear()
             self.off_since = None
-        if heater is not False:
+        # Exclude all existing post-OFF observers, including residual, cooling tail and below-target cooling.
+        # Related: runtime.py _natural_cooling_overlap and curve_tracker.py.
+        if heater is not False or post_heat:
             self.off_since = None
             self.points.clear()
             return
@@ -98,7 +100,7 @@ class NaturalCooling:
             self.last_state = heater
             if heater is False:
                 self.off_since = at
-            elif heater is None:
+            elif heater is not False:
                 self.off_since = None
                 self.points.clear()
 
@@ -112,10 +114,10 @@ class NaturalCooling:
             return None
         start = at - 3600
         reasons = []
-        if start < window_start:
-            reasons.append("BEFORE_COLLECTION_START")
-        if self.off_since is None or self.off_since > start + .01:
-            reasons.append("OFF_WINDOW_INCOMPLETE")
+        # Only persist a complete eligible hour; keep legacy incomplete records readable via valid_record.
+        # Related: runtime.py, curve_storage.py, frontend/panel.js.
+        if start < window_start or self.off_since is None or self.off_since > start + .01:
+            return None
         points=[]
         for i in range(13):
             tick = start + i * 300
@@ -131,16 +133,15 @@ class NaturalCooling:
             points.append(point)
         temps = [p["temperature"] for p in points]
         if any(t is None for t in temps):
-            reasons.append("MISSING_TEMPERATURE")
+            return None
         if any(a is not None and b is not None and b > a + 1e-6 for a,b in zip(temps,temps[1:])):
             reasons.append("TEMPERATURE_REBOUND")
         weather = [p["outdoor"] for p in points]
         if any(t is None for t in weather):
             reasons.append("OUTDOOR_UNAVAILABLE")
-        blocking = set(reasons) - {"TEMPERATURE_REBOUND", "OUTDOOR_UNAVAILABLE"}
         record = dict(version=1, cycle_id=cycle_id, started_at=start, confirmed_at=at,
                       start_hour=start_hour, mode=mode, preset=preset, start_reason=start_reason,
-                      target=target, points=points, reasons=reasons, status="incomplete" if blocking else "complete",
+                      target=target, points=points, reasons=reasons, status="complete",
                       drop=temps[0]-temps[-1] if all(t is not None for t in temps) else None,
                       outdoor_mean=sum(weather)/13 if all(t is not None for t in weather) else None,
                       outdoor_radius_limit=5, prediction_applied=False)
