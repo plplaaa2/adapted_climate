@@ -5,6 +5,7 @@ from math import isfinite
 from typing import Any
 
 from .const import (
+    CONF_NATURAL_COOLING_START_HOUR, DEFAULT_NATURAL_COOLING_START_HOUR,
     CONF_MIN_OFF_MULTIPLIER, DEFAULT_MIN_OFF_MULTIPLIER, MAX_MIN_OFF_MULTIPLIER,
     CONF_CLIMATE_COMMAND_WAIT, DEFAULT_CLIMATE_COMMAND_WAIT, MAX_CLIMATE_COMMAND_WAIT,
     CONF_COLD_TOLERANCE, CONF_HOT_TOLERANCE, CONF_MIN_OFF, CONF_MIN_ON,
@@ -46,6 +47,8 @@ class Settings:
     # Minutes inside daylight. Related: runtime.py, config_flow.py.
     sunrise_delay_minutes: int = 60
     sunset_advance_minutes: int = 60
+    # Diagnostic collection only; related: natural_cooling.py, config_flow.py.
+    natural_cooling_start_hour: int = DEFAULT_NATURAL_COOLING_START_HOUR
     # Zero keeps manual reset after an external override; related: runtime.py, config_flow.py.
     external_override_auto_recovery_minutes: int = DEFAULT_EXTERNAL_OVERRIDE_AUTO_RECOVERY_MINUTES
 
@@ -54,6 +57,7 @@ class Settings:
         """Reject invalid settings before starting any actuator."""
         values = {}
         for key, lower, upper, integer in (
+            (CONF_NATURAL_COOLING_START_HOUR, 12, 18, True),
             ("sunrise_delay_minutes", 0, 180, True),
             ("sunset_advance_minutes", 0, 180, True),
             (CONF_COLD_TOLERANCE, 0.1, 2.0, False),

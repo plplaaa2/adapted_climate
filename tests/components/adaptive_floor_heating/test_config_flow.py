@@ -165,6 +165,19 @@ class ConfigFlowTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(saved["values"]["external_override_auto_recovery_minutes"], 30)
         self.assertEqual(entry.options["external_override_auto_recovery_minutes"], 30)
 
+    # The options form and panel share storage-only collection limits. Related: natural_cooling.py.
+    def test_natural_cooling_collection_option(self):
+        entry = SimpleNamespace(data=self.pair(1), options={})
+        self.hass.config_entries = SimpleNamespace(
+            async_update_entry=lambda target, options: setattr(target, "options", options))
+        edit = self.flow_module.panel_options
+        before = edit(self.hass, entry)["values"]
+        self.assertEqual(before["natural_cooling_start_hour"],15)
+        for invalid in (11,19,15.5,True):
+            self.assertIn("error",edit(self.hass,entry,{"natural_cooling_start_hour":invalid},before))
+        saved=edit(self.hass,entry,{"natural_cooling_start_hour":18},before)
+        self.assertEqual(saved["values"]["natural_cooling_start_hour"],18)
+
     def new_flow(self, flow_id):
         flow = self.flow_module.ConfigFlow()
         flow.hass, flow.flow_id, flow.context = self.hass, flow_id, {}

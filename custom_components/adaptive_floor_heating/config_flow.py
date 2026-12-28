@@ -19,6 +19,7 @@ from homeassistant.const import (
 from homeassistant.helpers import entity_registry, selector
 
 from .const import (
+    CONF_NATURAL_COOLING_START_HOUR,
     CONF_AWAY_TEMPERATURE,
     CONF_COLD_TOLERANCE,
     CONF_PEAK_OBSERVATION_HOURS,
@@ -631,6 +632,8 @@ _HEATING_SETTING_FIELDS = (
     (CONF_HEAT_HOT_TOLERANCE, 0.0, 2.0, 0.1, "°C"),
 )
 _OPERATING_TIME_FIELDS = (
+    # Save pre-ON evidence after this local hour; related: natural_cooling.py, frontend/panel.js.
+    (CONF_NATURAL_COOLING_START_HOUR, 12, 18, 1, "h"),
     (CONF_MIN_ON, 0, 60, 0.01, "min"),
     (CONF_INITIAL_MAX_ON_MINUTES, MIN_INITIAL_MAX_ON_MINUTES, MAX_INITIAL_MAX_ON_MINUTES, 1, "min"),
     (CONF_MIN_OFF, MIN_CONFIG_MIN_OFF // 60, 60, 0.01, "min"),

@@ -56,7 +56,8 @@
           "minimum_off_multiplier": "Minimum off time multiplier",
           "sensor_timeout": "Learning observation report gap limit (seconds)",
           "heater_unavailable_grace": "Heater outage grace period for learning (seconds)",
-          "external_override_auto_recovery_minutes": "Auto-recover after external override (minutes, 0 = off)"
+          "external_override_auto_recovery_minutes": "Auto-recover after external override (minutes, 0 = off)",
+          "natural_cooling_start_hour": "Natural cooling collection start (12–18h, default 15h; storage only)"
         }
       },
       "preset_temperatures": {
@@ -125,7 +126,8 @@
           "minimum_off_multiplier": "Minimum off time multiplier",
           "sensor_timeout": "Learning observation report gap limit (seconds)",
           "heater_unavailable_grace": "Heater outage grace period for learning (seconds)",
-          "external_override_auto_recovery_minutes": "Auto-recover after external override (minutes, 0 = off)"
+          "external_override_auto_recovery_minutes": "Auto-recover after external override (minutes, 0 = off)",
+          "natural_cooling_start_hour": "Natural cooling collection start (12–18h, default 15h; storage only)"
         }
       },
       "preset_temperatures": {

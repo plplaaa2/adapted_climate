@@ -40,6 +40,9 @@ DEFAULT_MIN_ON = 900
 DEFAULT_MIN_OFF = 1800
 MIN_CONFIG_MIN_OFF = 1800
 DEFAULT_SENSOR_TIMEOUT = 900
+# Collection-only pre-ON cooling window. Related: controller.py, config_flow.py, natural_cooling.py.
+CONF_NATURAL_COOLING_START_HOUR = "natural_cooling_start_hour"
+DEFAULT_NATURAL_COOLING_START_HOUR = 15
 # Configure learning-only outage tolerance; related: controller.py, runtime.py.
 DEFAULT_HEATER_UNAVAILABLE_GRACE = 60
 MAX_HEATER_UNAVAILABLE_GRACE = 300

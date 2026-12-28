@@ -1429,6 +1429,45 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.settle()
         self.assertTrue(self.runtime.actuator.observed)
 
+    # Freeze only a confirmed local ON and retry diagnostic writes independently of actuation.
+    # Related: natural_cooling.py, curve_storage.py, storage.py.
+    async def test_natural_cooling_confirmed_on_and_retry(self):
+        import time
+        from test_natural_cooling import observer
+        await self.runtime.async_start()
+        r=self.runtime
+        at=datetime.now(UTC).replace(hour=16,minute=0,second=0,microsecond=0).timestamp()
+        r.natural_cooling=observer(at)
+        self.confirm_commands=False
+        with patch("custom_components.adaptive_floor_heating.runtime.time.time",return_value=at):
+            self.write("sensor.room","18")
+            r.set_mode("heat")
+            await self.settle()
+            self.assertEqual(r.natural_cooling.pending,[])
+            self.write("switch.heater","on")
+            await self.settle()
+        self.assertTrue(r.actuator.observed)
+        self.assertEqual(len(r.natural_cooling.pending),1)
+        row=r.natural_cooling.pending[0]
+        self.assertEqual(row["confirmed_at"],at)
+        self.assertFalse(row["prediction_applied"])
+        self.assertEqual(len(row["points"]),13)
+        saved=AsyncMock(side_effect=OSError("diagnostic storage unavailable"))
+        r.curve_store=SimpleNamespace(save_natural_cooling=saved)
+        try:
+            with self.assertLogs("custom_components.adaptive_floor_heating.runtime",level="WARNING"):
+                r._flush_natural_cooling()
+                await asyncio.gather(*tuple(r._curve_tasks))
+            self.assertEqual(len(r.natural_cooling.pending),1)
+            self.assertTrue(r.actuator.observed)
+            saved.side_effect=None
+            r._flush_natural_cooling()
+            await asyncio.gather(*tuple(r._curve_tasks))
+            self.assertEqual(r.natural_cooling.pending,[])
+            self.assertEqual(saved.await_count,2)
+        finally:
+            r.curve_store=None
+
     # Exercise the HA button, queued writes, and persistence across reload; related: button.py, storage.py.
     async def test_learning_reset_button_clears_only_its_entry_and_drains_writes(self):
         import tempfile
