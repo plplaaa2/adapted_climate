@@ -124,6 +124,24 @@ Each accepts 0–180 minutes. Set both to zero for full daylight.
 - **Common cooling curve:** A comparison of cooling after Peak; the comparison graph itself does not change control.
 - **Forecast error:** A comparison after an outcome is available, separate from sample counts or model confidence.
 
+Refreshing Learning Analysis for the same room, learning type and filters preserves the selected cycle and expanded details. If the selected cycle is no longer in the results, another cycle may be selected. Changing the room, learning type or filters clears the previous results before querying again.
+
+Results retained alongside a query failure notice come from the last successful query. Refresh to check for current data. The common cooling curve is queried independently, so other curves remain available if that query does not respond. [Query troubleshooting](troubleshooting.en.md#learning-and-prediction)
+
+<details>
+<summary>Error signs and formulas</summary>
+
+| Metric | Formula | Positive / negative means |
+| --- | --- | --- |
+| Prediction error | Predicted peak − measured peak | Prediction above / below the measurement |
+| Stop error | Measured peak − stop threshold saved for that cycle | Above / below the threshold |
+
+A predicted peak of 23.8°C and measured peak of 23.5°C give a prediction error of +0.3°C. If the saved stop threshold was 23.3°C, the stop error is +0.2°C. Read historical cycles against their saved thresholds even if the current target has changed. Tooltips also show the formulas.
+
+An unavailable error is not zero. Mean absolute error (MAE) averages error magnitudes without their signs and does not indicate the direction of the error.
+
+</details>
+
 ---
 
 ## When you need more detail
@@ -176,6 +194,7 @@ Three cycles do not guarantee support for every outdoor temperature or runtime. 
 - The **blue dashed line** is the common cooling curve saved when the peak was confirmed. The chart summary reports the live predicted minimum separately. Below-target cooling, outdoor adjustments and recent slope estimates can produce a different minimum.
 - A temperature **at or below target minus the active start differential** takes normal-heating priority. Use the mode table above for that differential. Predictive ON is blocked at or above target and can advance an idle start only above the normal threshold and below target. This also applies to AWAY-to-HOME and target changes.
 - **Predictive OFF** schedules a stop from measured runtimes. A supported residual forecast at or above the target can advance the stop. When residual evidence is insufficient, AUTO follows the scheduled stop. If no valid schedule is available, basic temperature control continues collecting observations.
+- **Residual wait release:** When the measured temperature falls more than 0.5°C below its value at OFF, both individual-forecast and average-residual waits are released. A fall of exactly 0.5°C does not meet this condition. Release does not immediately start heating: minimum OFF time and other start and safety conditions still apply.
 - **Earliest predictive stop** shows when a hybrid forecast can first advance the scheduled stop. Up to half the increase due to previous shortfall can be recovered. If a 37-minute estimate became a 42-minute reservation, the earliest stop is 39 minutes 30 seconds unless another floor applies. Minimum ON time and protective controls still apply.
 - **Hybrid prediction** estimates the peak if heating stops now. It adds the shared residual rise for the elapsed runtime to the current room temperature. Outdoor temperature and heating response can each adjust the estimate by up to ±0.3°C. Hybrid errors contribute only to accuracy statistics. Historical records may still show the correction applied at the time. The outdoor/response adjustment is capped at ±0.5°C and the base residual rise at 0–5°C. The measured common curve adjustment is applied separately; check its own term in the displayed forecast. Each adjustment is optional, so prediction can work without an outdoor sensor. If the shared curve cannot interpolate the elapsed runtime, the hybrid prediction is withheld.
 - **Runtime extension** is evaluated in AUTO during the final five minutes of a scheduled run. If stopping now would leave the predicted peak below the current goal, heating can continue for up to five additional minutes per evaluation. An unavailable regular residual forecast leaves the deadline unchanged unless the separate common curve lag review below qualifies at cutoff. Normal early stops remain available during an extension.
