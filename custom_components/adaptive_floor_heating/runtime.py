@@ -1808,8 +1808,10 @@ class HeatingRuntime(PredictiveOffControl):
                          else self.curve_tracker.last_off_at)
         heater_peak_at = heat_cycle.peak_at if heat_cycle is not None else None
         heater_peak_temperature = heat_cycle.peak_temperature if heat_cycle is not None else None
+        # Preserve each sampled weather state for collection-only patterns; related: solar_observation.py.
         finished = observation.sample(
             wall_now, temperature, elevation, sunny, outdoor_temperature=outdoor_temperature,
+            weather_state=weather.state if weather is not None else None,
             heater_off_at=heater_off_at, heater_peak_at=heater_peak_at,
             heater_peak_temperature=heater_peak_temperature,
         )

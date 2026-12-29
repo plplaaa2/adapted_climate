@@ -8,6 +8,66 @@ from custom_components.adaptive_floor_heating.curve_learning import (
 
 
 class CurveLearningTests(unittest.TestCase):
+    # Preserve original states and unknowns without deriving patterns from legacy sunny flags.
+    # Related: solar_observation.py, runtime.py, departure_cooling.py.
+    def test_solar_weather_patterns_preserve_raw_states_and_legacy_flags(self):
+        from custom_components.adaptive_floor_heating.solar_observation import SolarGainObservation
+
+        groups = {
+            "sunny": ("sunny",),
+            "cloudy": ("partlycloudy", "cloudy", "fog", "windy-variant"),
+            "rain_snow": ("rainy", "pouring", "snowy", "snowy-rainy", "hail",
+                          "lightning", "lightning-rainy"),
+            None: (None, "unknown", "unavailable", "clear-night", "windy", "exceptional", "custom"),
+        }
+        for pattern, states in groups.items():
+            for state in states:
+                with self.subTest(state=state):
+                    observation = SolarGainObservation(1000)
+                    sunny = None if state in (None, "unknown", "unavailable") else int(state == "sunny")
+                    observation.sample(4600, 22, 10, sunny, weather_state=state)
+                    sample, = observation.samples
+                    self.assertEqual(sample["weather_state"], state)
+                    self.assertEqual(sample["weather_pattern"], pattern)
+                    self.assertEqual(sample["sunny"], sunny)
+        legacy = SolarGainObservation(1000)
+        legacy.sample(4600, 22, 10, 0)
+        self.assertIsNone(legacy.samples[0]["weather_pattern"])
+
+    # Weather diagnostics must not affect observed rise timing, buckets or sunny-only forecasts.
+    # Related: solar_observation.py, departure_cooling.py.
+    def test_solar_weather_changes_do_not_change_observation_or_prediction(self):
+        from custom_components.adaptive_floor_heating.solar_observation import SolarGainObservation
+        from custom_components.adaptive_floor_heating.departure_cooling import solar_deadline
+
+        reference, recorded = SolarGainObservation(1000), SolarGainObservation(1000)
+        states = ("sunny", "cloudy", "rainy", "snowy", None, "unavailable", "partlycloudy") * 2
+        for i, state in enumerate(states):
+            at, temperature = 4600 + i * 300, 22 if i == 0 else 22.2
+            sunny = int(state == "sunny") if state not in (None, "unavailable") else None
+            args = dict(outdoor_temperature=3)
+            self.assertEqual(reference.sample(at, temperature, 10, sunny, **args),
+                             recorded.sample(at, temperature, 10, sunny, weather_state=state, **args))
+        before, after = reference.result(at, "AUTO", "home"), recorded.result(at, "AUTO", "home")
+        self.assertEqual(before.solar_observation, after.solar_observation)
+        self.assertEqual(before.buckets, after.buckets)
+        self.assertEqual(before.started_at, after.started_at)
+        self.assertEqual(before.ended_at, after.ended_at)
+        for sunny in (0, 1, None):
+            legacy = {"solar_observation": before.solar_observation,
+                      "solar_samples": [dict(sample, sunny=sunny) for sample in before.solar_samples]}
+            modern = {"solar_observation": after.solar_observation,
+                      "solar_samples": [dict(sample, sunny=sunny) for sample in after.solar_samples]}
+            def prior_days(record):
+                return [{"solar_observation": dict(record["solar_observation"],
+                            sunrise_at=1000 - shift, rise_started_at=4900 - shift),
+                         "solar_samples": [dict(sample, at=sample["at"] - shift)
+                                           for sample in record["solar_samples"]]}
+                        for shift in (0, 86400, 172800)]
+            expected = solar_deadline(prior_days(legacy), 87400, 3)
+            self.assertEqual(solar_deadline(prior_days(modern), 87400, 3), expected)
+            self.assertEqual(expected, 91300 if sunny == 1 else None)
+
     # Keep hold completion separate from cooling admission; related: curve_tracker.py, curve_storage.py.
     def test_restart_ends_hold_but_preserves_valid_cooling(self):
         from dataclasses import replace

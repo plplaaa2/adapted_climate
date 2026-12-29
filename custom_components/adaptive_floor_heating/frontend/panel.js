@@ -631,6 +631,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         .analysis-table { width:100%; border-collapse:collapse; font-size:12px; color:var(--primary-text-color,#253549); }
         .analysis-table th,.analysis-table td { padding:11px 8px; text-align:left; border-bottom:1px solid var(--divider-color,#e1e6ec); overflow-wrap:anywhere; }
         .analysis-table th { color:var(--secondary-text-color); font-weight:500; }
+        /* Keep solar sample values readable with local scrolling; related: solar_observation.py. */
+        .solar-weather-samples .analysis-table { min-width:1000px; }
+        .solar-weather-samples th,.solar-weather-samples td { white-space:nowrap; }
         .analysis-detail { min-width:0; }
         .analysis-bucket-chart svg { display:block; width:100%; height:200px; }
         .analysis-bucket-chart text { font-size:11px; fill:var(--secondary-text-color,#657588); }
@@ -3337,19 +3340,24 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       rows.forEach(cells=>{const row=node("tr");cells.forEach(text=>row.append(node("td",String(text))));body.append(row);});element.append(head,body);wrap.append(element);return wrap;
     };
     if (solar && Array.isArray(cycle.analysis?.solar_samples)) {
-      const samples = node("details");
+      const samples = node("details",undefined,"solar-weather-samples");
       const solarElapsed=sample=>solarObservation?.rise_started_at != null
         ? `${((sample.at-solarObservation.rise_started_at)/60).toFixed(0)}` : "—";
       const heaterElapsed=sample=>numeric(sample.heater_off_at)
         ? `${((sample.at-sample.heater_off_at)/60).toFixed(0)}` : "—";
       const heaterPeakElapsed=sample=>numeric(sample.heater_peak_at)
         ? `${((sample.at-sample.heater_peak_at)/60).toFixed(0)}` : "—";
+      // Display recorded patterns; never infer cloud/rain from legacy non-sunny evidence.
+      // Related: solar_observation.py, runtime.py, panel.en.js.
+      const solarWeather=sample=>Object.hasOwn(sample,"weather_pattern")
+        ? ({sunny:"맑음",cloudy:"흐림",rain_snow:"비·눈"})[sample.weather_pattern] || "미상"
+        : sample.sunny === 1 ? "맑음" : sample.sunny === 0 ? "맑지 않음 (기존 기록)" : "미상";
       samples.append(node("summary","일출 5분 관측"), table(
-        ["시각","상승 시작 후 분","실내온도","외기온도","태양 고도","맑음","난방 OFF 후 분","난방 최고점 후 분","난방 최고온도"],
+        ["시각","상승 시작 후 분","실내온도","외기온도","태양 고도","날씨 분류","원본 날씨","난방 OFF 후 분","난방 최고점 후 분","난방 최고온도"],
         cycle.analysis.solar_samples.map(sample => [
           this.cycleTime(new Date(sample.at * 1000).toISOString()), solarElapsed(sample),
           value(sample.temperature,unit,true), value(sample.outdoor_temperature,unit,true),
-          value(sample.elevation,"°"), sample.sunny === 0 || sample.sunny === 1 ? sample.sunny : "—",
+          value(sample.elevation,"°"), solarWeather(sample), sample.weather_state || "—",
           heaterElapsed(sample), heaterPeakElapsed(sample), value(sample.heater_peak_temperature,unit,true),
         ])));
       root.append(samples);

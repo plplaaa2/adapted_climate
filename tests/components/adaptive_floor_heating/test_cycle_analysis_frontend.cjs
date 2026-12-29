@@ -1,7 +1,7 @@
 // Verify cycle investigation, immutable evidence, compressed history and stale reads; related: panel.js, curve_api.py.
 // Usage: node test_cycle_analysis_frontend.cjs <playwright-module-path> [screenshot-path]
 const {chromium}=require(process.argv[2]||"playwright");
-const assert=require("node:assert/strict"),path=require("node:path");
+const assert=require("node:assert/strict"),path=require("node:path"),fs=require("node:fs");
 (async()=>{
   const browser=await chromium.launch({channel:"msedge",headless:true});
   try{
@@ -77,6 +77,21 @@ const assert=require("node:assert/strict"),path=require("node:path");
     await page.waitForFunction(()=>window.panel.cyclesStatus==="ready");
     assert.match(await panel.locator(".cycle-retention").innerText(),/회차·진단 최근 30일 · 원시 5분 관측 최근 14일 보관/);
     await page.evaluate(()=>{window.exportCycles=Array.from({length:205},(_,index)=>({...window.cycles[0],id:`export-${index}`}));window.exports=[];window.panel.downloadJsonFile=(data,name)=>window.exports.push({data,name});});
+    // Retain each recorded pattern/raw state and legacy omissions in the learning export.
+    // Related: solar_observation.py, panel.js, panel.en.js.
+    await page.evaluate(()=>{
+      window.solarSamples=[
+        {weather_pattern:"sunny",weather_state:"sunny",sunny:1},
+        {weather_pattern:"cloudy",weather_state:"partlycloudy",sunny:0},
+        {weather_pattern:"rain_snow",weather_state:"rainy",sunny:0},
+        {weather_pattern:"rain_snow",weather_state:"snowy",sunny:0},
+        {weather_pattern:null,weather_state:"unavailable",sunny:null},
+        {weather_pattern:null,weather_state:"windy",sunny:0},
+        {sunny:0},{sunny:1},{sunny:null},
+      ].map((sample,i)=>({...sample,at:4900+i*300,temperature:22,elevation:10,outdoor_temperature:3}));
+      window.exportCycles[2]={...window.exportCycles[2],curve_type:"SOLAR_GAIN",
+        analysis:{solar_samples:window.solarSamples}};
+    });
     // Verify comparison, unconfirmed OFF and legacy exports. Related: frontend/panel.js.
     await page.evaluate(()=>{
       const saving={applied:true,reason:"saving_off"};
@@ -127,6 +142,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
     assert.equal(await page.evaluate(()=>window.exports[0].data.heating_holds.rows[0].automatic_saving.reason),"saving_off");
     assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.rows[1].analysis.off_snapshot.off_control.automatic_saving.applied),false);
     assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.rows[2].analysis.prediction_comparison),undefined);
+    assert.deepEqual(await page.evaluate(()=>window.exports[0].data.cycles.rows[2].analysis.solar_samples),await page.evaluate(()=>window.solarSamples));
     assert.match(await analysis.locator(".learning-download-status").textContent(),/205건/);
     await page.evaluate(()=>{window.exportCycles=window.cycles;});
     await page.evaluate(()=>window.panel.downloadPredictionData());
@@ -324,9 +340,54 @@ const assert=require("node:assert/strict"),path=require("node:path");
     await page.waitForFunction(()=>window.panel.cyclesStatus==="unavailable");
     await page.evaluate(()=>{window.unavailable=false;});await analysis.locator(".analysis-refresh").click();
     await page.waitForFunction(()=>window.panel.cyclesStatus==="ready");
+    // Exercise the actual recorded sample table in both languages and temperature units.
+    // Related: solar_observation.py, panel.en.js.
+    await page.setViewportSize({width:320,height:1100});
+    await page.evaluate(()=>{
+      window.solarCycle={...window.cycles[0],id:"solar-weather",curve_type:"SOLAR_GAIN",
+        analysis:{solar_samples:window.solarSamples}};
+      window.panel.cyclesData={cycles:[window.solarCycle],total:1};
+      window.panel.selectedCycle=window.panel.cycleKey(window.solarCycle);
+      window.panel.drawCycleAnalysis();
+    });
+    let weatherTable=detail.locator("table").filter({hasText:"원본 날씨"});
+    const column=async index=>weatherTable.locator("tbody tr").evaluateAll((rows,i)=>rows.map(row=>row.cells[i].textContent),index);
+    assert.deepEqual(await column(5),["맑음","흐림","비·눈","비·눈","미상","미상","맑지 않음 (기존 기록)","맑음","미상"]);
+    assert.deepEqual(await column(6),["sunny","partlycloudy","rainy","snowy","unavailable","windy","—","—","—"]);
+    assert.match(await weatherTable.textContent(),/22\.00 °C/);
+    await weatherTable.evaluate(table=>{table.closest("details").open=true;});
+    assert.equal(await weatherTable.isVisible(),true);
+    assert.equal(await analysis.evaluate(element=>element.scrollWidth<=element.clientWidth+1),true,"expanded solar weather table stays inside the mobile panel");
+    assert.equal(await weatherTable.evaluate(table=>table.clientWidth>=1000&&table.rows[1].clientHeight<100),true,"solar evidence stays readable instead of wrapping one character per line");
+    assert.equal(await weatherTable.evaluate(table=>{
+      table.parentElement.scrollLeft=400;
+      return table.parentElement.scrollLeft>0;
+    }),true,"mobile solar evidence can be scrolled horizontally");
+    if(process.argv[3])await page.screenshot({path:process.argv[3].replace(/\.png$/,"-solar-weather.png"),fullPage:true});
+    const englishCopy=fs.readFileSync(path.resolve(__dirname,"../../../custom_components/adaptive_floor_heating/frontend/panel.en.js"),"utf8");
+    await page.addScriptTag({content:englishCopy.replace("export default", "window.solarEnglishCopy =")});
+    await page.evaluate(async()=>{
+      window.panel.panelEnglishCopy=window.solarEnglishCopy;
+      window.panel._hass.language="en";
+      await window.panel.syncPanelLanguage();
+    });
+    weatherTable=detail.locator("table").filter({hasText:"Original weather"});
+    assert.deepEqual(await column(5),["Sunny","Cloudy","Rain / Snow","Rain / Snow","Unknown","Unknown","Not sunny (legacy record)","Sunny","Unknown"]);
+    assert.deepEqual(await column(6),["sunny","partlycloudy","rainy","snowy","unavailable","windy","—","—","—"]);
+    await page.evaluate(()=>{
+      window.panel._hass.config.unit_system.temperature="°F";
+      window.panel.drawCycleDetail(window.solarCycle);
+    });
+    await page.waitForFunction(()=>document.querySelector("adaptive-floor-heating-panel").shadowRoot.querySelector(".analysis-detail-body").textContent.includes("Original weather"));
+    assert.match(await weatherTable.textContent(),/71\.60 °F/);
+    assert.deepEqual(await column(5),["Sunny","Cloudy","Rain / Snow","Rain / Snow","Unknown","Unknown","Not sunny (legacy record)","Sunny","Unknown"]);
+    await page.evaluate(async()=>{
+      window.panel._hass.language="ko";
+      await window.panel.syncPanelLanguage();
+    });
     await page.evaluate(()=>{window.hass.connection.connected=false;window.panel.hass={...window.hass};});
     assert.equal(await analysis.locator(".analysis-record").count(),0);assert.equal(await detail.locator("table").count(),0);
     assert.deepEqual(errors,[]);
-    console.log("PASS: cycle summary/list, quality measurements/limits, timestamp timezone, accepted before/after/promotion, legacy omissions, raw expiry, filters, gap-safe buckets, Fahrenheit, compressed state/attribute carry-forward, mobile layout, stale room response, failure/retry/unavailable/disconnect and no control commands.");
+    console.log("PASS: cycle summary/list, quality measurements/limits, timestamp timezone, accepted before/after/promotion, legacy omissions, raw expiry, filters, gap-safe buckets, Fahrenheit, compressed state/attribute carry-forward, mobile layout, solar weather patterns/raw states/export/bilingual units, stale room response, failure/retry/unavailable/disconnect and no control commands.");
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});

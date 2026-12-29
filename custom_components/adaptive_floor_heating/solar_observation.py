@@ -9,6 +9,17 @@ SOLAR_RISE_MINIMUM_C = 0.1
 SOLAR_RISE_MINIMUM_SPAN_SECONDS = 10 * 60
 SOLAR_RISE_WINDOW_SECONDS = 3600
 
+# Record three weather patterns without changing sunny-only prediction evidence.
+# Related: runtime.py, departure_cooling.py, frontend/panel.js, curve_storage.py.
+SOLAR_WEATHER_PATTERNS = {
+    "sunny": "sunny",
+    "partlycloudy": "cloudy", "cloudy": "cloudy", "fog": "cloudy",
+    "windy-variant": "cloudy",
+    "rainy": "rain_snow", "pouring": "rain_snow", "snowy": "rain_snow",
+    "snowy-rainy": "rain_snow", "hail": "rain_snow",
+    "lightning": "rain_snow", "lightning-rainy": "rain_snow",
+}
+
 # Collect one continuously covered early-rise window; related: runtime.py, curve_storage.py.
 # Preserve weather and recent heating context for Issue #31; related: runtime.py, curve_api.py.
 @dataclass
@@ -28,12 +39,15 @@ class SolarGainObservation:
     def starts_at(self) -> float:
         return self.sunrise_at + SOLAR_START_DELAY_SECONDS
 
-    def sample(self, now, temperature, elevation, sunny, *, outdoor_temperature=None,
+    # Add optional weather diagnostics while preserving existing timing and sunny evidence.
+    # Related: runtime.py, curve_storage.py, frontend/panel.js.
+    def sample(self, now, temperature, elevation, sunny, *, weather_state=None, outdoor_temperature=None,
                heater_off_at=None, heater_peak_at=None, heater_peak_temperature=None):
         if self.window_ended_at is not None:
             return True
         sample = {
             "at": now, "temperature": temperature, "elevation": elevation, "sunny": sunny,
+            "weather_state": weather_state, "weather_pattern": SOLAR_WEATHER_PATTERNS.get(weather_state),
             "outdoor_temperature": outdoor_temperature, "heater_off_at": heater_off_at,
             "heater_peak_at": heater_peak_at, "heater_peak_temperature": heater_peak_temperature,
         }

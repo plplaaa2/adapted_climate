@@ -180,6 +180,13 @@ export default {
   "일출 5분 관측": "Five-minute sunrise observations",
   "태양 고도": "Solar elevation",
   "맑음": "Sunny",
+  // Recorded solar weather patterns and legacy evidence; related: panel.js, solar_observation.py.
+  "날씨 분류": "Weather pattern",
+  "원본 날씨": "Original weather",
+  "흐림": "Cloudy",
+  "비·눈": "Rain / Snow",
+  "미상": "Unknown",
+  "맑지 않음 (기존 기록)": "Not sunny (legacy record)",
   "학습 기록을 복구하는 중입니다…": "Recovering learning history…",
   "학습 저장소를 사용할 수 없습니다.": "Learning storage is unavailable.",
   "다른 학습 작업이 진행 중입니다.": "Another learning operation is in progress.",
