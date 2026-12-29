@@ -3,6 +3,7 @@
 from datetime import time
 import logging
 from math import isfinite
+from sys import float_info
 from typing import Any
 from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, valid_forecast
 from .extension_history import restored_plan_changes, restored_extension_history, valid_extension_history
@@ -18,10 +19,15 @@ from .const import (
 _LOGGER = logging.getLogger(__name__)
 
 
+# Reject unrepresentable integers before float conversion in optional prediction evidence.
+# Related: peak_prediction.py, runtime.py and test_restart_resume.py.
+def _finite_number(value: Any, minimum: float = -float_info.max, maximum: float = float_info.max) -> bool:
+    return type(value) in (int, float) and minimum <= value <= maximum and isfinite(value)
+
+
 # Validate optional recorder metadata independently of thermostat intent; related: runtime.py, diagnostics.py.
 def _valid_wall_time(value: Any) -> bool:
-    return (not isinstance(value, bool) and isinstance(value, (int, float))
-            and isfinite(value) and 0 <= value <= 253402300799)
+    return _finite_number(value, 0, 253402300799)
 
 
 # Keep optional per-cycle saving diagnostics bounded. Related: runtime.py, curve_storage.py.
@@ -33,7 +39,7 @@ def _valid_saving_evidence(data) -> bool:
     return (isinstance(data, dict) and set(data) == flags | times | numbers | labels
             and all(type(data[key]) is bool for key in flags)
             and all(data[key] is None or _valid_wall_time(data[key]) for key in times)
-            and all(data[key] is None or (type(data[key]) in (int, float) and isfinite(data[key]))
+            and all(data[key] is None or _finite_number(data[key])
                     for key in numbers)
             and all(data[key] is None or (isinstance(data[key], str) and len(data[key]) <= 64)
                     for key in labels))
@@ -58,7 +64,7 @@ def _valid_runtime_limits(value) -> bool:
     return (isinstance(value, dict) and set(labels).issubset(value)
             and all(value[key] in allowed for key, allowed in labels.items())
             and all(key in numbers and (number is None or (
-                type(number) in (int, float) and isfinite(number) and number >= 0
+                _finite_number(number, 0)
             )) for key, number in value.items() if key not in labels))
 
 
@@ -74,10 +80,10 @@ def _valid_off_control(value) -> bool:
             and required <= set(value) <= required | optional | extension | goals | {"automatic_saving", "extension_history"}
             and ("extension_history" not in value or valid_extension_history(value["extension_history"]))
             and (not goals.intersection(value) or (goals <= value.keys()
-                 and all(type(value[k]) in (float, int) and isfinite(value[k]) for k in goals)
+                 and all(_finite_number(value[k], -10, 50) for k in goals)
                  and -10 <= value["workday_target"] <= value["normal_target"] <= 50))
             and ("automatic_saving" not in value or _valid_saving_evidence(value["automatic_saving"]))
-            and all(type(value[key]) in (int, float) and isfinite(value[key]) and value[key] >= 0
+            and all(_finite_number(value[key], 0)
                     for key in extension & value.keys())
             and all(_valid_runtime_limits(value[key]) for key in optional & value.keys())
             and value["action"] in ("early_off", "plan_off", "extend_plan", "keep_plan", "base_control")
@@ -87,8 +93,7 @@ def _valid_off_control(value) -> bool:
             and type(value["comparable_cycles"]) is int and 0 <= value["comparable_cycles"] <= 60
             and type(value["forecast_available"]) is bool
             and (value["planned_minutes"] is None or (
-                type(value["planned_minutes"]) in (int, float)
-                and isfinite(value["planned_minutes"]) and value["planned_minutes"] > 0)))
+                _finite_number(value["planned_minutes"], 0) and value["planned_minutes"] > 0)))
 
 
 # Corrupt optional evidence must not invalidate intent or reservations. Related: extension_history.py, runtime.py.
@@ -106,7 +111,7 @@ def _restore_extension_evidence(record):
 def _restore_hybrid_summary(record: dict) -> None:
     """Drop invalid optional shadow evidence without losing existing diagnostics."""
     value = record.get("hybrid_summary_peak")
-    if record.get("off_model") != "hybrid" or type(value) not in (int, float) or not isfinite(value) or abs(value) > 100:
+    if record.get("off_model") != "hybrid" or not _finite_number(value, -100, 100):
         record.pop("hybrid_summary_peak", None)
 
 
@@ -116,9 +121,7 @@ def _decode_prediction_bias(data: Any) -> dict[str, float]:
     if data is None:
         return default
     if (not isinstance(data, dict) or set(data) != set(PERSISTED_LEARNING_MODELS)
-            or any(isinstance(value, bool) or not isinstance(value, (int, float))
-                   or not isfinite(value) or not -0.5 <= value <= 0.5
-                   for value in data.values())):
+            or any(not _finite_number(value, -.5, .5) for value in data.values())):
         _LOGGER.warning("Discarding invalid Peak prediction bias")
         return default
     return {model: float(data[model]) for model in PERSISTED_LEARNING_MODELS}
@@ -131,8 +134,7 @@ def _decode_prediction_errors(data: Any) -> dict[str, list[float]]:
         return default
     if (not isinstance(data, dict) or set(data) != set(PERSISTED_LEARNING_MODELS)
             or any(not isinstance(rows, list) or len(rows) > 20 or any(
-                isinstance(value, bool) or not isinstance(value, (int, float))
-                or not isfinite(value) or abs(value) > 100 for value in rows
+                not _finite_number(value, -100, 100) for value in rows
             ) for rows in data.values())):
         _LOGGER.warning("Discarding invalid Peak prediction errors")
         return default
@@ -143,8 +145,23 @@ def _decode_prediction_errors(data: Any) -> dict[str, list[float]]:
 def _valid_diagnostic_forecast(value: Any) -> bool:
     return (isinstance(value, dict) and set(value) == {"predicted_peak", "generated_at", "target", "source"}
             and value["source"] in ("off_confirmation", "stop_decision") and _valid_wall_time(value["generated_at"])
-            and all(type(value[k]) in (int, float) and isfinite(value[k]) and abs(value[k]) <= 100
+            and all(_finite_number(value[k], -100, 100)
                     for k in ("predicted_peak", "target")))
+
+
+# Validate original stop metadata identically before and after measured Peak confirmation.
+# Related: runtime.py _record_peak_comparison, peak_prediction.py and test_curve_storage.py.
+def _valid_stop_metadata(data: dict) -> bool:
+    return (all(key not in data or _finite_number(data[key], -100, 100)
+                for key in ("heating_start_temperature", "decision_target"))
+            and ("advance_minutes" not in data or _finite_number(data["advance_minutes"]))
+            and ("peak_forecast" not in data or valid_forecast(data["peak_forecast"]))
+            and ("decision_forecast" not in data or (
+                isinstance(data["decision_forecast"], dict)
+                and set(data["decision_forecast"]) == {"cycle_id", "generated_at", "forecast"}
+                and isinstance(data["decision_forecast"]["cycle_id"], str)
+                and _valid_wall_time(data["decision_forecast"]["generated_at"])
+                and valid_forecast(data["decision_forecast"]["forecast"]))))
 
 
 def _decode_off_prediction(data: Any) -> dict | None:
@@ -159,10 +176,8 @@ def _decode_off_prediction(data: Any) -> dict | None:
             and isinstance(data["predictions"], dict) and isinstance(data["confidences"], dict)
             and set(data["predictions"]) == set(data["confidences"])
             and set(data["predictions"]).issubset(PERSISTED_LEARNING_MODELS)
-            and all(not isinstance(v, bool) and isinstance(v, (int, float))
-                    and isfinite(v) and abs(v) <= 100 for v in data["predictions"].values())
-            and all(v is None or (not isinstance(v, bool) and isinstance(v, (int, float))
-                    and isfinite(v) and 0 <= v <= 1) for v in data["confidences"].values())
+            and all(_finite_number(v, -100, 100) for v in data["predictions"].values())
+            and all(v is None or _finite_number(v, 0, 1) for v in data["confidences"].values())
             and set(data).issubset({"off_at", "predictions", "confidences", "selected_model",
                                     "comparison_counts", "runtime_sample_count", "runtime_curve_range",
                                     "runtime_extrapolated", "peak_forecast", "decision_forecast", "off_model",
@@ -173,27 +188,12 @@ def _decode_off_prediction(data: Any) -> dict | None:
             and ("diagnostic_forecast" not in data or _valid_diagnostic_forecast(data["diagnostic_forecast"]))
             and all(key not in data or type(data[key]) is bool
                     for key in ("sunrise_anticipated", "sunrise_daylight_at_decision"))
-            # Accept the optional measured ON baseline without inventing legacy values. Related: runtime.py, frontend/panel.js.
-            and ("heating_start_temperature" not in data or (
-                type(data["heating_start_temperature"]) in (int, float)
-                and isfinite(data["heating_start_temperature"]) and abs(data["heating_start_temperature"]) <= 100))
+            and _valid_stop_metadata(data)
             and ("off_control" not in data or _valid_off_control(data["off_control"]))
             and ("residual_preview" not in data or valid_forecast(data["residual_preview"]))
-            and ("advance_minutes" not in data or (
-                type(data["advance_minutes"]) in (int, float) and isfinite(data["advance_minutes"])))
-            and ("decision_target" not in data or (
-                type(data["decision_target"]) in (int, float)
-                and isfinite(data["decision_target"]) and abs(data["decision_target"]) <= 100))
             and ("outdoor_conditioned" not in data or type(data["outdoor_conditioned"]) is bool)
             and ("sunrise_saving" not in data or type(data["sunrise_saving"]) is bool)
             and ("off_model" not in data or data["off_model"] in OFF_MODELS)
-            and ("peak_forecast" not in data or valid_forecast(data["peak_forecast"]))
-            and ("decision_forecast" not in data or (
-                isinstance(data["decision_forecast"], dict)
-                and set(data["decision_forecast"]) == {"cycle_id", "generated_at", "forecast"}
-                and isinstance(data["decision_forecast"]["cycle_id"], str)
-                and _valid_wall_time(data["decision_forecast"]["generated_at"])
-                and valid_forecast(data["decision_forecast"]["forecast"])))
             and ("comparison_counts" not in data or (
                 isinstance(data["comparison_counts"], dict)
                 and set(data["comparison_counts"]) == set(data["predictions"])
@@ -219,8 +219,7 @@ def _decode_cooling_prediction(data: Any) -> dict | None:
         return None
     if (not _valid_wall_time(data.get("peak_at")) or not _valid_wall_time(data.get("generated_at"))
             or data["generated_at"] < data["peak_at"]
-            or isinstance(data.get("temperature"), bool) or not isinstance(data.get("temperature"), (int, float))
-            or not isfinite(data["temperature"]) or abs(data["temperature"]) > 100
+            or not _finite_number(data.get("temperature"), -100, 100)
             or data.get("status") not in ("ready", "insufficient_data")):
         return None
     points = data.get("trajectory")
@@ -228,7 +227,7 @@ def _decode_cooling_prediction(data: Any) -> dict | None:
         return None
     for index, point in enumerate(points):
         if (not isinstance(point, list) or len(point) != 2
-                or any(isinstance(v, bool) or not isinstance(v, (int, float)) or not isfinite(v) for v in point)
+                or any(not _finite_number(v) for v in point)
                 or point[0] != index * 5 or abs(point[1]) > 100):
             return None
     if points[0] != [0, 0] or (data["status"] == "ready") != (len(points) > 1):
@@ -239,9 +238,9 @@ def _decode_cooling_prediction(data: Any) -> dict | None:
 # Keep each residual algorithm's feedback independent, including older snapshots without a model selection.
 def _decode_residual_feedback(data: Any) -> dict:
     if (not isinstance(data, dict) or set(data) != {"bias", "errors"}
-            or type(data["bias"]) not in (int, float) or not isfinite(data["bias"]) or abs(data["bias"]) > .5
+            or not _finite_number(data["bias"], -.5, .5)
             or not isinstance(data["errors"], list) or len(data["errors"]) > 20
-            or any(type(value) not in (int, float) or not isfinite(value) or abs(value) > 100
+            or any(not _finite_number(value, -100, 100)
                    for value in data["errors"])):
         return {"bias": 0.0, "errors": []}
     return {"bias": float(data["bias"]), "errors": list(data["errors"])}
@@ -251,7 +250,7 @@ def _decode_last_temperature(data: dict) -> tuple[float | None, float | None]:
     """Validate optional last known indoor temperature independently of thermostat intent."""
     temp = data.get("last_temperature")
     recorded_at = data.get("last_temperature_at")
-    if (type(temp) not in (int, float) or not isfinite(temp) or not -10 <= temp <= 50
+    if (not _finite_number(temp, -10, 50)
             or not _valid_wall_time(recorded_at)):
         return None, None
     return float(temp), float(recorded_at)
@@ -280,7 +279,7 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     if "sunrise_no_extension" in data or "sunrise_prior_extension" in data:
         prior = data.get("sunrise_prior_extension")
         if (data.get("sunrise_no_extension") is not True
-                or type(prior) not in (int, float) or not isfinite(prior) or not 0 < prior <= 720):
+                or not _finite_number(prior, 0, 720) or prior <= 0):
             return None
     minutes = data.get("planned_minutes")
     planned_off_at = data.get("planned_off_at")
@@ -290,18 +289,23 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     original = data.get("original_planned_minutes")
     extension = data.get("extension_minutes")
     check = data.get("extension_check")
-    if (type(minutes) not in (int, float) or not isfinite(minutes) or not 0 < minutes <= 720
+    # Invalid optional plans cannot propagate numeric conversion failures into valid intent.
+    # Related: _decode_operating_state and test_restart_resume.py.
+    if (not _finite_number(minutes, 0, 720) or minutes <= 0
             or not _valid_wall_time(planned_off_at)
             or source not in (None, "global", "long_term")
-            or (outdoor is not None and (type(outdoor) not in (int, float)
-                                         or not isfinite(outdoor) or not -80 <= outdoor <= 80))
+            or (outdoor is not None and not _finite_number(outdoor, -80, 80))
             or (limits is not None and not _valid_runtime_limits(limits))):
+        return None
+    # Reject a corrupt accumulated extension before common/dynamic grant arithmetic.
+    # Related: _decode_operating_state, RuntimeStore.load and test_restart_resume.py.
+    if extension is not None and not _finite_number(extension, 0):
         return None
     renewed = 0
     if common & data.keys():
         if (not common <= data.keys() or not _valid_wall_time(data["common_report"])
                 or type(data["common_bucket"]) is not int or not 2 <= data["common_bucket"] <= minutes / 5
-                or any(type(data[k]) not in (int, float) or not isfinite(data[k])
+                or any(not _finite_number(data[k])
                        for k in ("common_gap", "common_extension"))
                 or data["common_gap"] < .2 or type(extension) not in (int, float)
                 or not 0 < data["common_extension"] <= min(extension, (data["common_bucket"] - 1) * 5)):
@@ -319,8 +323,8 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
         count = (limits or {}).get("accepted_cycles") or 0
         # Accept prior plans and the maximum deficit allowance; related: predictive_off_control.py.
         cap = .2 if count < 10 else .15
-        if (type(original) not in (int, float) or not isfinite(original) or not 0 < original <= minutes
-                or type(extension) not in (int, float) or not isfinite(extension) or extension < 0
+        if (not _finite_number(original, 0, minutes) or original <= 0
+                or not _finite_number(extension, 0)
                 or extension - renewed > original * cap + 1e-6 or abs(original + extension - minutes) > 1e-6
                 or (check is not None and not _valid_wall_time(check))):
             return None
@@ -363,11 +367,10 @@ def _decode_predictive_stop(data: Any) -> dict | None:
     sunrise_saving = data.get("sunrise_saving")
     response = data.get("sunrise_response_minutes")
     if (not isinstance(cycle_id, str) or not cycle_id
-            or type(target) not in (int, float) or not isfinite(target) or abs(target) > 100
+            or not _finite_number(target, -100, 100)
             or not isinstance(forecast, dict) or not forecast
             or type(sunrise_saving) is not bool
-            or (response is not None and (type(response) not in (int, float)
-                                          or not isfinite(response) or not 0 < response <= 720))):
+            or (response is not None and (not _finite_number(response, 0, 720) or response <= 0))):
         return None
     return {
         "cycle_id": cycle_id, "target": float(target), "forecast": dict(_restore_extension_evidence(forecast)),
@@ -398,7 +401,7 @@ def _decode_operating_state(data: Any) -> dict | None:
         "minimum_off_until": wall("minimum_off_until"),
         "actuator_changed_at": wall("actuator_changed_at"),
         "actuator_observed": observed if type(observed) is bool else None,
-        "reprice_extension_spent": spent if type(spent) in (int, float) and isfinite(spent) and 0 <= spent <= 720 else 0.0,
+        "reprice_extension_spent": spent if _finite_number(spent, 0, 720) else 0.0,
         "confirmed_on_since": wall("confirmed_on_since"),
         "maximum_on_deadline": wall("maximum_on_deadline"),
         "runtime_limit_stop_pending": data.get("runtime_limit_stop_pending") is True,
@@ -414,6 +417,55 @@ def _decode_operating_state(data: Any) -> dict | None:
         "predictive_stop": _decode_predictive_stop(data.get("predictive_stop")),
         "sunrise_coast": data.get("sunrise_coast") is True,
     }
+
+
+# Restore measured comparisons as optional diagnostics, retaining their original stop evidence.
+# Related: runtime.py _record_peak_comparison and test_restart_resume.py.
+def _decode_peak_comparison(data: Any) -> dict | None:
+    comparison = _restore_extension_evidence(data)
+    if comparison is None:
+        return None
+    if (not isinstance(comparison, dict)
+            or not {"actual_peak", "predictions", "errors"}.issubset(comparison)
+            or not set(comparison).issubset({"actual_peak", "predictions", "errors", "confidences",
+                                           "comparison_counts", "off_at", "peak_at", "completed_at", "off_model",
+                                           "hybrid_summary_peak", "off_learning_source", "sunrise_saving",
+                                           "off_control", "forecast_kind", "diagnostic_forecast",
+                                           "advance_minutes", "decision_target", "decision_forecast",
+                                           "peak_forecast", "heating_start_temperature"})
+            or not _valid_stop_metadata(comparison)
+            or ("diagnostic_forecast" in comparison and not _valid_diagnostic_forecast(comparison["diagnostic_forecast"]))
+            or ("off_control" in comparison and not _valid_off_control(comparison["off_control"]))
+            or ("forecast_kind" in comparison and comparison["forecast_kind"] not in (WEIGHTED_VERSION, HYBRID_VERSION))
+            or ("off_model" in comparison and comparison["off_model"] not in OFF_MODELS)
+            or ("sunrise_saving" in comparison and type(comparison["sunrise_saving"]) is not bool)
+            or not isinstance(comparison["predictions"], dict)
+            or not isinstance(comparison["errors"], dict)
+            or set(comparison["predictions"]) != set(comparison["errors"])
+            or ("confidences" in comparison and (
+                not isinstance(comparison["confidences"], dict)
+                or set(comparison["confidences"]) != set(comparison["predictions"])
+                or any(value is not None and not _finite_number(value, 0, 1)
+                       for value in comparison["confidences"].values())))
+            or ("comparison_counts" in comparison and (
+                not isinstance(comparison["comparison_counts"], dict)
+                or set(comparison["comparison_counts"]) != set(comparison["predictions"])
+                or any(type(value) is not int or value < 0 for value in comparison["comparison_counts"].values())))
+            or not set(comparison["predictions"]).issubset(PERSISTED_LEARNING_MODELS)):
+        _LOGGER.warning("Discarding invalid Peak comparison diagnostics")
+        return None
+    values = [comparison["actual_peak"], *comparison["predictions"].values(), *comparison["errors"].values()]
+    if any(not _finite_number(value, -100, 100) for value in values):
+        _LOGGER.warning("Discarding invalid Peak comparison values")
+        return None
+    comparison = dict(comparison)
+    _restore_hybrid_summary(comparison)
+    if comparison.get("off_learning_source") != "long_term" or comparison.get("off_model") not in ("hybrid", "runtime"):
+        comparison.pop("off_learning_source", None)
+    for key in ("off_at", "peak_at", "completed_at"):
+        if key in comparison and comparison[key] is not None and not _valid_wall_time(comparison[key]):
+            comparison.pop(key)
+    return comparison
 
 
 def decode_state(
@@ -437,50 +489,7 @@ def decode_state(
     prediction_on = data.get("prediction_on")
     if prediction_on is None:
         prediction_on = prediction_mode != "eco"
-    comparison = _restore_extension_evidence(data.get("last_peak_comparison"))
-    if comparison is not None:
-        if (not isinstance(comparison, dict)
-                or not {"actual_peak", "predictions", "errors"}.issubset(comparison)
-                or not set(comparison).issubset({"actual_peak", "predictions", "errors", "confidences",
-                                                 "comparison_counts", "off_at", "peak_at", "completed_at", "off_model",
-                                                 "hybrid_summary_peak", "off_learning_source", "sunrise_saving",
-                                                 "off_control", "forecast_kind", "diagnostic_forecast"})
-                or ("diagnostic_forecast" in comparison and not _valid_diagnostic_forecast(comparison["diagnostic_forecast"]))
-                or ("off_control" in comparison and not _valid_off_control(comparison["off_control"]))
-                or ("forecast_kind" in comparison and comparison["forecast_kind"] not in (WEIGHTED_VERSION, HYBRID_VERSION))
-                or ("off_model" in comparison and comparison["off_model"] not in OFF_MODELS)
-                or ("sunrise_saving" in comparison and type(comparison["sunrise_saving"]) is not bool)
-                or not isinstance(comparison["predictions"], dict)
-                or not isinstance(comparison["errors"], dict)
-                or set(comparison["predictions"]) != set(comparison["errors"])
-                or ("confidences" in comparison and (
-                    not isinstance(comparison["confidences"], dict)
-                    or set(comparison["confidences"]) != set(comparison["predictions"])
-                    or any(value is not None and (isinstance(value, bool)
-                        or not isinstance(value, (int, float)) or not isfinite(value)
-                        or not 0 <= value <= 1) for value in comparison["confidences"].values())
-                ))
-                or ("comparison_counts" in comparison and (
-                    not isinstance(comparison["comparison_counts"], dict)
-                    or set(comparison["comparison_counts"]) != set(comparison["predictions"])
-                    or any(isinstance(value, bool) or not isinstance(value, int) or value < 0
-                           for value in comparison["comparison_counts"].values())
-                ))
-                or not set(comparison["predictions"]).issubset(PERSISTED_LEARNING_MODELS)):
-            raise ValueError("Invalid Peak comparison")
-        values = [comparison["actual_peak"], *comparison["predictions"].values(), *comparison["errors"].values()]
-        if any(isinstance(value, bool) or not isinstance(value, (int, float))
-               or not isfinite(value) or abs(value) > 100 for value in values):
-            raise ValueError("Invalid Peak comparison values")
-        # Additive wall-clock metadata keeps legacy comparison records valid.
-        # Related: diagnostics.py; malformed optional timestamps cannot discard saved intent.
-        comparison = dict(comparison)
-        _restore_hybrid_summary(comparison)
-        if comparison.get("off_learning_source") != "long_term" or comparison.get("off_model") not in ("hybrid", "runtime"):
-            comparison.pop("off_learning_source", None)
-        for key in ("off_at", "peak_at", "completed_at"):
-            if key in comparison and comparison[key] is not None and not _valid_wall_time(comparison[key]):
-                comparison.pop(key)
+    comparison = _decode_peak_comparison(data.get("last_peak_comparison"))
     preset_temperature = data.get("preset_temperature")
     if (isinstance(target, bool) or not isinstance(target, (int, float))
             or not isfinite(target) or not MIN_TARGET <= target <= MAX_TARGET

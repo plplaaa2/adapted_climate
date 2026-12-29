@@ -287,12 +287,13 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now,
 # Keep historical weighted and additive snapshots readable. Related: storage.py and frontend/panel.js.
 def valid_forecast(value):
     """Validate optional durable breakdown without discarding older diagnostics; related: storage.py."""
+    # Bound integers before isfinite's float conversion; related: test_peak_prediction.py and storage.py.
     if not isinstance(value, dict):
         return False
     if value.get("kind") == WEIGHTED_VERSION:
         return (set(value) == {"kind", "temperature", "base_residual", "predicted_peak",
                                "sample_count", "nearby_samples", "weight_sum"}
-                and all(type(value[key]) in (int, float) and isfinite(value[key]) and abs(value[key]) <= 100
+                and all(type(value[key]) in (int, float) and abs(value[key]) <= 100 and isfinite(value[key])
                         for key in ("temperature", "base_residual", "predicted_peak", "weight_sum"))
                 and type(value["nearby_samples"]) is int and type(value["sample_count"]) is int
                 and 2 <= value["nearby_samples"] <= value["sample_count"] <= 60
@@ -325,13 +326,13 @@ def valid_forecast(value):
                 or not 10 <= value["common_curve_minutes"] <= 720
                 or type(value["common_curve_samples"]) is not int
                 or not 3 <= value["common_curve_samples"] <= 2147483647
-                or any(type(value[key]) not in (int, float) or not isfinite(value[key])
-                       or abs(value[key]) > 100 for key in common_numbers)
+                or any(type(value[key]) not in (int, float) or abs(value[key]) > 100
+                       or not isfinite(value[key]) for key in common_numbers)
                 or abs(value["common_curve_correction"]) > 5):
             return False
     return (set(value) - selection - common == {"kind", *numeric, *counts, "outdoor_status", "duration_extrapolated"}
             and all(not isinstance(value[k], bool) and isinstance(value[k], (int, float))
-                    and isfinite(value[k]) and abs(value[k]) <= 100 for k in numeric)
+                    and abs(value[k]) <= 100 and isfinite(value[k]) for k in numeric)
             and all(type(value[k]) is int and 0 <= value[k] <= 60 for k in counts)
             and value["outdoor_status"] in ("missing", "untrained", "extrapolated", "learned")
             and type(value["duration_extrapolated"]) is bool

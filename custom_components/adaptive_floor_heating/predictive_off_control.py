@@ -290,7 +290,10 @@ class PredictiveOffControl:
             if decision.state == "HEATING":
                 if (cycle is not None and cycle.off_at is not None and cycle.peak_at is None
                         and not model.memory[cycle.curve_type].responses
-                        and not model.off_profiles[cycle.curve_type]):
+                        and not model.off_profiles[cycle.curve_type]
+                        # A measured release also binds the legacy average fallback.
+                        # Related: _wait_after_off, runtime.py and test_runtime.py.
+                        and not self._measured_off_cooling(cycle.off_temperature, temperature)):
                     rise = model.residual_rise(cycle.curve_type)
                     delay = model.peak_delay_minutes(cycle.curve_type)
                     if rise is not None and delay is not None and cycle.off_temperature is not None:
@@ -950,6 +953,12 @@ class PredictiveOffControl:
                 self._off_peak_deadlines["existing"] = now + existing.peak_minutes * 60
         return predictions
 
+    # Share the measured release across every residual-wait path without changing its threshold.
+    # Related: runtime.py _apply_learned_prediction and test_runtime.py.
+    @staticmethod
+    def _measured_off_cooling(baseline: float | None, temperature: float | None) -> bool:
+        return baseline is not None and temperature is not None and temperature < baseline - 0.5
+
     def _wait_after_off(self, now: float, model: str) -> Decision | None:
         """Reuse the OFF-baseline prediction without adding already observed rise twice."""
         if self.observation.off_at is None:
@@ -960,7 +969,7 @@ class PredictiveOffControl:
         # Release a forecast when measured cooling exceeds a plausible small initial dip.
         # Related: history.py sustained Peak confirmation; sensor/actuator safety still takes precedence.
         baseline, temperature = self.observation.off_temperature, self.controller.temperature
-        if baseline is not None and temperature is not None and temperature < baseline - 0.5:
+        if self._measured_off_cooling(baseline, temperature):
             self._note_residual_wait(model, "MEASURED_COOLING", now, peak, deadline, baseline)
             return None
         target = self.controller.stop_target("auto")

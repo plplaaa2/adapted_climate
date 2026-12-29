@@ -1,5 +1,10 @@
 // English panel copy; related: panel.js, panel.py.
 export default {
+  // Use the same signed error definitions on dashboard points and prediction cards.
+  // Related: panel.js drawDashboardCycleCharts and test_cycle_frontend.cjs.
+  "정지 오차 (실제 − 기준)": "Stop error (measured − threshold)",
+  // Identify retained cycle data after refresh failures; related: panel.js and cycle-analysis tests.
+  "이전 조회 결과를 표시하고 있습니다.": "Showing results from the previous read.",
   // Collection-only options; related: natural_cooling.py, config_flow.py, panel.js.
   "자연냉각 기록": "Natural cooling records",
   "수집 시작 시각 (시)": "Collection start hour",

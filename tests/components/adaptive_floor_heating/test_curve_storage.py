@@ -18,6 +18,53 @@ from custom_components.adaptive_floor_heating.curve_storage import (
 
 
 class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
+    # Preserve original OFF metadata in confirmed comparisons without changing accuracy or legacy data.
+    # Related: runtime.py _record_peak_comparison, storage.py and frontend/panel.js exports.
+    @patch("custom_components.adaptive_floor_heating.curve_storage.RAW_RETENTION_DAYS", 14)
+    async def test_original_stop_metadata_survives_reopen_raw_expiry_and_duplicate(self):
+        from copy import deepcopy
+        from custom_components.adaptive_floor_heating.peak_prediction import forecast, sample
+
+        start = datetime.now(UTC).timestamp()-7200
+        off = start+1800
+        peak = forecast([sample(22, 23, 23.5, minutes, 0, off-(i+1)*86400)
+                         for i, minutes in enumerate((20, 30, 40))],
+                        start=22, temperature=23, minutes=30, outdoor=0, now=off)
+        metadata = {"advance_minutes": 3, "decision_target": 23.3, "heating_start_temperature": 22,
+                    "peak_forecast": peak,
+                    "decision_forecast": {"cycle_id": "stop-metadata", "generated_at": off-2, "forecast": peak}}
+        result = CurveResult("stop-metadata", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+                             "PEAK_CONFIRMED", "BALANCED", start, off, off+600, off+1200,
+                             {i: .1 for i in range(8)}, .4, None,
+                             start_temperature=22, off_temperature=23, peak_temperature=23.4,
+                             target_peak_temperature=23.3)
+        comparison = {"off_at": off, "actual_peak": 23.4, "predictions": {"curve": 23.5},
+                      "errors": {"curve": .1}, "off_model": "hybrid", "forecast_kind": "hybrid_v1",
+                      **deepcopy(metadata)}
+        original = deepcopy(comparison)
+        self.assertTrue((await self.store.save(result, comparison))[0])
+        self.assertFalse((await self.store.save(result, comparison))[0])
+        legacy = replace(result, cycle_id="legacy-stop-metadata")
+        self.assertTrue((await self.store.save(legacy, {key: value for key, value in comparison.items()
+                                                     if key not in metadata}))[0])
+        self.assertEqual(comparison, original)
+        for expired in (False, True):
+            if expired:
+                await self.store.cleanup(now=datetime.fromtimestamp(off+1200, UTC)+timedelta(days=15))
+            await self.store.open()
+            history = await self.store.read_cycles(100, heating_only=True)
+            rows = {row["id"]: row for row in history["cycles"]}
+            recorded = rows[result.cycle_id]["analysis"]["prediction_comparison"]
+            for key, value in metadata.items():
+                self.assertEqual(recorded[key], value)
+            old = rows[legacy.cycle_id]["analysis"]["prediction_comparison"]
+            self.assertTrue(all(key not in old for key in metadata))
+            self.assertEqual(history["accuracy"]["count"], 2)
+            self.assertAlmostEqual(history["accuracy"]["mean_absolute_error"], .1)
+            self.assertEqual(history["accuracy_by_model"]["hybrid"]["count"], 2)
+            if expired:
+                self.assertEqual(rows[result.cycle_id]["raw_status"], "expired")
+
     # Keep same-timestamp diagnostics without duplicates or schema changes. Related: operation_history_storage.py.
     async def test_plan_and_departure_events_merge_and_survive_reopen(self):
         for kind, field in (("off_plan_change", "changes"), ("departure_observation", "events")):

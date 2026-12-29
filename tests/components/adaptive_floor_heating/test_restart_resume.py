@@ -31,6 +31,187 @@ from tests.components.adaptive_floor_heating.test_runtime import FakeBus, bounda
 
 
 class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
+    # Validate accumulated extensions before any common/dynamic arithmetic and isolate bad plans.
+    # Related: storage.py _decode_runtime_off_plan, decode_state and RuntimeStore.load.
+    async def test_invalid_dynamic_extension_total_preserves_intent_and_timers(self):
+        from copy import deepcopy
+        from custom_components.adaptive_floor_heating.storage import _decode_runtime_off_plan
+
+        wall = time.time()
+        dynamic = {"model": "runtime", "planned_minutes": 40, "original_planned_minutes": 35,
+                   "extension_minutes": 5, "planned_off_at": wall+600, "off_learning_source": "global",
+                   "dynamic_report": wall, "dynamic_bucket": 6, "dynamic_extension": 5}
+        combined = {**dynamic, "common_report": wall, "common_bucket": 6, "common_gap": .2,
+                    "common_extension": 3, "dynamic_extension": 2}
+        invalid = (10**400, -(10**400), -1, float("nan"), float("inf"), float("-inf"),
+                   True, False, "bad", [], {}, None)
+        runtime = self.make_runtime()
+        for plan in (dynamic, combined):
+            base = {"schema_version": 1, "mode": "auto", "target": 24, "preset": "home", "faults": [],
+                    "operating_state": {"actuator_observed": True, "actuator_changed_at": wall-1800,
+                        "confirmed_on_since": wall-1800, "maximum_on_deadline": wall+1800,
+                        "minimum_off_until": wall+60, "held_on": True,
+                        "runtime_off_started_at": wall-1800, "runtime_off_planned_at": wall+600,
+                        "runtime_off_plan": plan}}
+            expected = decode_state(base)["operating_state"]
+            self.assertIsNotNone(expected["runtime_off_plan"])
+            for missing, bad in [(False, value) for value in invalid]+[(True, None)]:
+                with self.subTest(combined="common_extension" in plan, missing=missing,
+                                  value_type=type(bad).__name__):
+                    saved = deepcopy(base)
+                    broken = saved["operating_state"]["runtime_off_plan"]
+                    if missing:
+                        broken.pop("extension_minutes")
+                    else:
+                        broken["extension_minutes"] = bad
+                    self.assertIsNone(_decode_runtime_off_plan(broken))
+                    decoded = decode_state(saved)
+                    self.hass.saved["adaptive_floor_heating.room2.runtime"] = saved
+                    loaded = await runtime.store.load()
+                    for restored in (decoded, loaded):
+                        self.assertEqual((restored["mode"], restored["target"]), ("auto", 24))
+                        self.assertEqual(restored["operating_state"], {**expected, "runtime_off_plan": None})
+
+    # Preserve valid grant totals and legacy omissions while moving the validation gate earlier.
+    # Related: storage.py _decode_runtime_off_plan and predictive_off_control.py grant budgets.
+    def test_valid_dynamic_common_and_legacy_reservations_remain_compatible(self):
+        from copy import deepcopy
+        from custom_components.adaptive_floor_heating.storage import _decode_runtime_off_plan
+
+        wall = time.time()
+        legacy = {"model": "runtime", "planned_minutes": 40, "planned_off_at": wall+600,
+                  "off_learning_source": "global"}
+        extended = {**legacy, "original_planned_minutes": 35, "extension_minutes": 5}
+        common = {"common_report": wall, "common_bucket": 6, "common_gap": .2, "common_extension": 5}
+        dynamic = {"dynamic_report": wall, "dynamic_bucket": 6, "dynamic_extension": 5}
+        cases = (legacy, {**legacy, "extension_minutes": None},
+                 {**legacy, "original_planned_minutes": 40, "extension_minutes": 0},
+                 extended, {**extended, **common}, {**extended, **dynamic},
+                 {**extended, **common, **dynamic, "common_extension": 3, "dynamic_extension": 2})
+        for plan in cases:
+            with self.subTest(fields=tuple(sorted(plan))):
+                before = deepcopy(plan)
+                restored = _decode_runtime_off_plan(plan)
+                self.assertIsNotNone(restored)
+                self.assertEqual(plan, before)
+                expected = {**legacy, "planned_minutes": 40.0, "outdoor_temperature": None}
+                if "original_planned_minutes" in plan:
+                    expected.update(original_planned_minutes=float(plan["original_planned_minutes"]),
+                                    extension_minutes=float(plan["extension_minutes"]), extension_check=None)
+                    for key in (*common, *dynamic):
+                        if key in plan:
+                            expected[key] = plan[key]
+                self.assertEqual(restored, expected)
+
+    # A corrupt reservation must not reset AUTO or erase the active run's maximum-ON guard.
+    # Related: storage.py RuntimeStore, runtime.py startup restore and actuator.py.
+    async def test_corrupt_dynamic_plan_startup_preserves_maximum_runtime_protection(self):
+        wall = time.time()
+        self.write("switch.heater", "on", sample=False)
+        self.hass.saved["adaptive_floor_heating.room2.runtime"] = {
+            "schema_version": 1, "mode": "auto", "target": 24, "preset": "home", "faults": [],
+            "operating_state": {"actuator_observed": True, "actuator_changed_at": wall-600,
+                "confirmed_on_since": wall-600, "maximum_on_deadline": wall+900, "held_on": True,
+                "runtime_off_started_at": wall-600, "runtime_off_planned_at": wall+600,
+                "runtime_off_plan": {"model": "runtime", "planned_minutes": 20,
+                    "original_planned_minutes": 15, "extension_minutes": 10**400,
+                    "planned_off_at": wall+600, "off_learning_source": "global",
+                    "dynamic_report": wall, "dynamic_bucket": 3, "dynamic_extension": 5}},
+        }
+        runtime = self.make_runtime(Settings(minimum_on_time=0, minimum_off_time=600))
+        await runtime.async_start()
+        await self.settle()
+        self.assertEqual((runtime.controller.mode, runtime.controller.target), ("auto", 24))
+        self.assertIsNone(runtime.runtime_off_plan)
+        self.assertTrue(runtime.actuator.observed)
+        self.assertAlmostEqual(runtime._maximum_on_deadline-self.hass.loop.time(), 900, delta=5)
+        self.assertAlmostEqual(self.hass.loop.time()-runtime._confirmed_on_since, 600, delta=5)
+        with patch.object(self.hass.loop, "time", return_value=runtime._maximum_on_deadline+1):
+            runtime.evaluate()
+            self.assertEqual(runtime.decision.state, "MAXIMUM_RUNTIME_LIMIT")
+        await self.settle()
+        self.assertFalse(runtime.actuator.observed)
+        self.assertEqual([(domain, action) for domain, action, _ in self.calls], [("switch", "turn_off")])
+
+    # Isolate damaged prediction evidence from valid intent, safety timers and reservations.
+    # Related: storage.py _finite_number/_decode_peak_comparison and peak_prediction.py.
+    async def test_corrupt_prediction_diagnostics_preserve_intent_timers_and_plan(self):
+        from copy import deepcopy
+        from custom_components.adaptive_floor_heating.peak_prediction import forecast, sample
+
+        wall = time.time()
+        peak = forecast([sample(22, 23, 23.5, minutes, 0, wall-(i+1)*86400)
+                         for i, minutes in enumerate((20, 30, 40))],
+                        start=22, temperature=23, minutes=30, outdoor=0, now=wall)
+        off = {"off_at": wall-600, "selected_model": "curve", "predictions": {"curve": 23.5},
+               "confidences": {"curve": .5}, "comparison_counts": {"curve": 3}, "off_model": "hybrid",
+               "peak_forecast": peak, "residual_preview": peak, "advance_minutes": 3,
+               "decision_target": 23.3, "heating_start_temperature": 22,
+               "decision_forecast": {"cycle_id": "restore-review", "generated_at": wall-601, "forecast": peak},
+               "diagnostic_forecast": {"predicted_peak": 23.5, "generated_at": wall-600, "target": 23.3,
+                                       "source": "stop_decision"}}
+        comparison = {"actual_peak": 23.4, "predictions": {"curve": 23.5}, "errors": {"curve": .1}}
+        control = {"actuator_observed": True, "actuator_changed_at": wall-1800,
+                   "confirmed_on_since": wall-1800, "maximum_on_deadline": wall+1800,
+                   "minimum_off_until": wall+60, "held_on": True,
+                   "runtime_off_started_at": wall-1800, "runtime_off_planned_at": wall+600,
+                   "runtime_off_plan": {"model": "runtime", "planned_minutes": 40,
+                                        "planned_off_at": wall+600, "off_learning_source": "global"}}
+        base = {"schema_version": 1, "mode": "auto", "target": 24, "preset": "home", "faults": [],
+                "last_off_prediction": off, "last_peak_comparison": comparison, "operating_state": control}
+        paths = (("last_off_prediction", "predictions", "curve"),
+                 ("last_off_prediction", "confidences", "curve"), ("last_off_prediction", "off_at"),
+                 ("last_off_prediction", "advance_minutes"), ("last_off_prediction", "decision_target"),
+                 ("last_off_prediction", "heating_start_temperature"),
+                 ("last_off_prediction", "peak_forecast", "predicted_peak"),
+                 ("last_off_prediction", "residual_preview", "temperature"),
+                 ("last_off_prediction", "decision_forecast", "forecast", "temperature"),
+                 ("last_off_prediction", "diagnostic_forecast", "predicted_peak"),
+                 ("last_peak_comparison", "actual_peak"), ("last_peak_comparison", "predictions", "curve"),
+                 ("last_peak_comparison", "errors", "curve"))
+        runtime = self.make_runtime()
+        expected = decode_state(base)["operating_state"]
+        for path in paths:
+            for bad in (10**400, -(10**400), float("nan"), float("inf"), True, "bad"):
+                with self.subTest(path=path, value_type=type(bad).__name__):
+                    saved = deepcopy(base)
+                    item = saved
+                    for key in path[:-1]:
+                        item = item[key]
+                    item[path[-1]] = bad
+                    self.hass.saved["adaptive_floor_heating.room2.runtime"] = saved
+                    restored = await runtime.store.load()
+                    self.assertEqual((restored["mode"], restored["target"]), ("auto", 24))
+                    self.assertEqual(restored["operating_state"], expected)
+                    self.assertIsNone(restored[path[0]])
+        saved = deepcopy(base)
+        saved["last_peak_comparison"] = {"unexpected": "invalid"}
+        self.assertIsNone(decode_state(saved)["last_peak_comparison"])
+        for key, value in (("mode", "invalid"), ("target", True), ("target", 100)):
+            with self.subTest(invalid_intent=key, value=value):
+                saved = {**base, key: value}
+                with self.assertRaises(ValueError):
+                    decode_state(saved)
+
+    # Verify startup consumes valid AUTO intent even when the last OFF forecast is corrupt.
+    # Related: runtime.py async_start, storage.py RuntimeStore and actuator.py.
+    async def test_startup_discards_corrupt_forecast_without_resetting_auto(self):
+        wall = time.time()
+        self.hass.saved["adaptive_floor_heating.room2.runtime"] = {
+            "schema_version": 1, "mode": "auto", "target": 24, "preset": "home", "faults": [],
+            "last_off_prediction": {"off_at": wall-60, "selected_model": "curve",
+                                    "predictions": {"curve": 10**400}, "confidences": {"curve": None}},
+            "operating_state": {"actuator_observed": False, "actuator_changed_at": wall-60,
+                                "minimum_off_until": wall+600},
+        }
+        runtime = self.make_runtime()
+        await runtime.async_start()
+        await self.settle()
+        self.assertEqual((runtime.controller.mode, runtime.controller.target), ("auto", 24))
+        self.assertIsNone(runtime.last_off_prediction)
+        self.assertGreater(runtime._minimum_off_deadline(), self.hass.loop.time()+500)
+        self.assertNotIn(("switch", "turn_on", "switch.heater"), self.calls)
+
     @classmethod
     def setUpClass(cls):
         cls.module_patch = patch.dict(sys.modules, boundary_modules())

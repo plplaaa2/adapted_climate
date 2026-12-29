@@ -53,6 +53,74 @@ const assert=require("node:assert/strict"),path=require("node:path");
   assert.equal(await dashboard("difference").textContent(),"+0.30 °C");
   assert.equal(await dashboard("residual").textContent(),"0.45 °C");
   await assertUnified();
+  // Match signed graph/card errors for the same measurements in both languages and units.
+  // Related: panel.js drawDashboardCycleCharts/predictionCycleView and panel.en.js.
+  const signEnglishCopy=(await import("data:text/javascript;base64,"+Buffer.from(require("node:fs").readFileSync(
+    path.resolve(__dirname,"../../../custom_components/adaptive_floor_heating/frontend/panel.en.js"),"utf8")).toString("base64"))).default;
+  await page.evaluate(copy=>{
+    window.panel.panelEnglishCopy=copy;
+    window.originalErrorHistory=window.panel.predictionHistory;
+    window.originalAcceptedHistory=window.panel.dashboardCycleHistory;
+  },signEnglishCopy);
+  for(const language of ["ko","en"]){
+    for(const unit of ["°C","°F"]){
+      for(const [predicted,actual] of [[23.5,23.2],[23.2,23.5],[23.2,23.2],[23.5,22.8],[23.5,23.1],[null,23.2],[23.5,null]]){
+        const result=await page.evaluate(async({language,unit,predicted,actual})=>{
+          const panel=window.panel;
+          panel._hass.language=language;panel._hass.config.unit_system.temperature=unit;
+          await panel.syncPanelLanguage();
+          const cycle=structuredClone(window.originalErrorHistory.cycles[0]);
+          cycle.peak_temperature=actual;
+          cycle.target_peak_temperature=23.1;
+          cycle.stop_target_error=Number.isFinite(actual)?actual-23.1:null;
+          cycle.stop_target_outcome="within";
+          cycle.analysis.off_setpoint=23;cycle.analysis.off_stop_tolerance=.1;
+          cycle.analysis.prediction_comparison.predictions=Number.isFinite(predicted)?{curve:predicted}:{};
+          cycle.analysis.prediction_comparison.actual_peak=actual;
+          const before=JSON.stringify(cycle);
+          panel.predictionHistory={...window.originalErrorHistory,cycles:[cycle]};
+          panel.dashboardCycleHistory={...window.originalAcceptedHistory,cycles:[cycle]};
+          panel.drawPredictionHistory();
+          const root=panel.shadowRoot;
+          return {prediction:root.querySelector('.previous-stop [data-cycle-value="difference"]').textContent,
+            stop:root.querySelector('.previous-stop [data-cycle-value="stop_error"]').textContent,
+            point:root.querySelector('[data-cycle-chart="difference"] .cycle-point')?.getAttribute('aria-label')||"",
+            unchanged:JSON.stringify(cycle)===before,count:panel.predictionHistory.accuracy.count};
+        },{language,unit,predicted,actual});
+        const factor=unit==="°F"?1.8:1;
+        const check=(value,card,label)=>{
+          if(!Number.isFinite(value))return;
+          const number=(value*factor).toFixed(2)+" "+unit;
+          assert.ok(card.startsWith((value>0?"+":"")+number),`${language}/${unit}: ${card}`);
+          assert.ok(result.point.includes(label+" "+number),`${language}/${unit}: ${result.point}`);
+        };
+        if(Number.isFinite(predicted)&&Number.isFinite(actual)){
+          check(predicted-actual,result.prediction,language==="en"?"Prediction error (predicted − measured)":"예측 오차 (예상 − 실제)");
+        }else assert.doesNotMatch(result.point,/예측 오차|Prediction error/);
+        if(Number.isFinite(actual)){
+          check(actual-23.1,result.stop,language==="en"?"Stop error (measured − threshold)":"정지 오차 (실제 − 기준)");
+        }else assert.equal(result.point,"");
+        assert.equal(result.unchanged,true,"display conversions do not rewrite saved measurements");
+        assert.equal(result.count,123,"signed display changes do not alter cumulative MAE comparisons");
+      }
+    }
+  }
+  await page.evaluate(async()=>{
+    window.panel._hass.language="ko";window.panel._hass.config.unit_system.temperature="°C";
+    await window.panel.syncPanelLanguage();
+    window.panel.predictionHistory=window.originalErrorHistory;
+    window.panel.dashboardCycleHistory=window.originalAcceptedHistory;
+    const old=window.panel.predictionHistory.cycles[2];
+    old.analysis.prediction_comparison={off_model:"hybrid",actual_peak:23.2,predictions:{curve:23.5},
+      decision_target:23.3,advance_minutes:3,heating_start_temperature:22,
+      off_control:{action:"early_off",original_planned_minutes:33,planned_minutes:33,extension_minutes:0}};
+    window.panel.drawPredictionHistory();
+  });
+  const older=history.nth(2).locator(".prediction-cycle");
+  assert.equal(await older.locator('[data-cycle-value="target"]').textContent(),"23.3 °C");
+  assert.match(await older.locator(".cycle-decision").textContent(),/초기 예약 대비3\.0분 일찍 정지 요청/);
+  assert.doesNotMatch(await history.last().locator(".cycle-decision").textContent(),/초기 예약 대비/);
+  await assertUnified();
   // Display an OFF-confirmation estimate without presenting it as a control prediction.
   // Related: runtime.py, storage.py, panel.js.
   await page.evaluate(()=>{

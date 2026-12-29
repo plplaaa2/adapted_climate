@@ -91,6 +91,19 @@ const assert=require("node:assert/strict"),path=require("node:path"),fs=require(
       ].map((sample,i)=>({...sample,at:4900+i*300,temperature:22,elevation:10,outdoor_temperature:3}));
       window.exportCycles[2]={...window.exportCycles[2],curve_type:"SOLAR_GAIN",
         analysis:{solar_samples:window.solarSamples}};
+      // Retain measured learning snapshots and preserve genuinely missing legacy fields.
+      // Related: panel.js compactLearningCycles and curve_storage.py _learning_state.
+      window.exportCycles[3]={...window.cycles[1],id:"export-3",analysis:structuredClone(window.cycles[1].analysis)};
+      // Export the original confirmed stop without reconstructing it from the current model.
+      // Related: runtime.py _record_peak_comparison, storage.py and test_curve_storage.py.
+      const peak={kind:"hybrid_v1",temperature:23,base_residual:.5,outdoor_correction:0,reaction_correction:0,
+        limit_correction:0,predicted_peak:23.5,sample_count:3,nearby_samples:3,outdoor_samples:3,
+        calibration_samples:0,outdoor_status:"untrained",duration_extrapolated:false};
+      window.exportCycles[3].analysis.prediction_comparison={off_at:1000,predictions:{curve:23.5},actual_peak:23.4,
+        decision_target:23.3,advance_minutes:3,heating_start_temperature:22,peak_forecast:peak,
+        decision_forecast:{cycle_id:"export-3",generated_at:998,forecast:peak}};
+      window.exportCycles[4]={...window.cycles[2],id:"export-4"};
+      window.exportCycles[104]={...window.cycles[2],id:"export-104",analysis:{learning:{applied:false}}};
     });
     // Verify comparison, unconfirmed OFF and legacy exports. Related: frontend/panel.js.
     await page.evaluate(()=>{
@@ -132,6 +145,7 @@ const assert=require("node:assert/strict"),path=require("node:path"),fs=require(
       second.analysis={...second.analysis,off_snapshot:{off_control:{automatic_saving:{applied:false}}}};
       second.analysis.off_snapshot.off_control.extension_history=window.extensionHistory;
     });
+    await page.evaluate(()=>{window.exportSourceBefore=JSON.stringify(window.exportCycles);});
     await panel.locator(".room-actions .learning-download").click();
     await page.waitForFunction(()=>window.exports.length===1);
     assert.equal(await page.evaluate(()=>window.exports[0].data.schema),"adaptive_floor_heating.learning_export.v1");
@@ -143,6 +157,20 @@ const assert=require("node:assert/strict"),path=require("node:path"),fs=require(
     assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.rows[1].analysis.off_snapshot.off_control.automatic_saving.applied),false);
     assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.rows[2].analysis.prediction_comparison),undefined);
     assert.deepEqual(await page.evaluate(()=>window.exports[0].data.cycles.rows[2].analysis.solar_samples),await page.evaluate(()=>window.solarSamples));
+    assert.deepEqual(await page.evaluate(()=>window.exports[0].data.cycles.rows[3].analysis.learning),
+      await page.evaluate(()=>window.exportCycles[3].analysis.learning),"export retains before/after bins, sample counts and promotion gates");
+    assert.deepEqual(await page.evaluate(()=>window.exports[0].data.cycles.rows[3].analysis.prediction_comparison),
+      await page.evaluate(()=>window.exportCycles[3].analysis.prediction_comparison),"confirmed stop evidence remains exact in the learning JSON");
+    assert.equal(await page.evaluate(()=>window.exports[0].data.cycles.rows[4].analysis),null);
+    assert.deepEqual(await page.evaluate(()=>window.exports[0].data.cycles.rows[104].analysis.learning),{applied:false},"missing legacy stages remain absent on later pages");
+    assert.deepEqual(await page.evaluate(()=>window.exports[0].data.cycles.rows[204].analysis.learning),
+      await page.evaluate(()=>window.exportCycles[204].analysis.learning),"learning evidence survives every export page");
+    assert.equal(await page.evaluate(()=>JSON.stringify(window.exportCycles)===window.exportSourceBefore),true,"export never changes source evidence");
+    assert.equal(await page.evaluate(()=>{
+      const exported=window.exports[0].data.cycles.rows[3].analysis.learning;
+      exported.before.current[0].delta=999;
+      return window.exportCycles[3].analysis.learning.before.current[0].delta;
+    }),.05,"exported arrays are detached from the source");
     assert.match(await analysis.locator(".learning-download-status").textContent(),/205건/);
     await page.evaluate(()=>{window.exportCycles=window.cycles;});
     await page.evaluate(()=>window.panel.downloadPredictionData());
@@ -254,6 +282,62 @@ const assert=require("node:assert/strict"),path=require("node:path"),fs=require(
     assert.match(await impact.textContent(),/기록 2회 → 3회/);
     await page.evaluate(()=>window.panel.drawCycleAnalysis());
     assert.equal(await detail.getByText("학습 반영 결과",{exact:true}).evaluate(element=>element.parentElement.open),true,"refresh preserves expanded evidence");
+    // Exercise the real asynchronous refresh, not just a direct redraw.
+    // Related: panel.js loadCycles query context and language-independent disclosure IDs.
+    await page.evaluate(()=>{window.hold=true;window.pending=[];window.panel.refreshVisibleLearning();});
+    assert.equal(await page.evaluate(()=>window.panel.selectedCycle),'["accepted","WARM_HEATING"]');
+    assert.equal(await detail.locator('details[data-disclosure-key="learning"]').evaluate(element=>element.open),true);
+    assert.equal(await detail.locator('details[data-disclosure-key="learning-changes"]').evaluate(element=>element.open),true);
+    assert.match(await analysis.locator(".analysis-notice").textContent(),/이전 조회 결과/);
+    await page.evaluate(()=>{
+      window.pending[0].resolve({status:"ready",cycles:structuredClone(window.cycles.filter(cycle=>cycle.curve_type==="WARM_HEATING")),total:3});
+      window.hold=false;window.pending=[];
+    });
+    await page.waitForFunction(()=>window.panel.cyclesStatus==="ready");
+    assert.equal(await page.evaluate(()=>window.panel.selectedCycle),'["accepted","WARM_HEATING"]');
+    assert.equal(await detail.locator('details[data-disclosure-key="learning-changes"]').evaluate(element=>element.open),true);
+    await page.evaluate(async()=>{window.fail=true;await window.panel.loadCycles();window.fail=false;});
+    assert.equal(await page.evaluate(()=>window.panel.cyclesStatus),"error");
+    assert.equal(await page.evaluate(()=>window.panel.selectedCycle),'["accepted","WARM_HEATING"]');
+    assert.match(await analysis.locator(".analysis-notice").textContent(),/실패.*이전 조회 결과/);
+    assert.equal(await detail.locator('details[data-disclosure-key="learning-changes"]').evaluate(element=>element.open),true);
+    await page.evaluate(()=>window.panel.loadCycles());
+    const refreshEnglishCopy=fs.readFileSync(path.resolve(__dirname,"../../../custom_components/adaptive_floor_heating/frontend/panel.en.js"),"utf8");
+    await page.addScriptTag({content:refreshEnglishCopy.replace("export default","window.refreshEnglishCopy =")});
+    for(const language of ["en","ko"]){
+      await page.evaluate(async language=>{
+        window.panel.panelEnglishCopy=window.refreshEnglishCopy;
+        window.panel._hass.language=language;await window.panel.syncPanelLanguage();
+      },language);
+      if(language==="en"){
+        await page.evaluate(async()=>{window.fail=true;await window.panel.loadCycles();window.fail=false;});
+        assert.match(await analysis.locator(".analysis-notice").textContent(),/Showing results from the previous read/);
+      }
+      for(const unit of ["°C","°F"]){
+        await page.evaluate(async unit=>{
+          window.panel._hass.config.unit_system.temperature=unit;
+          await window.panel.loadCycles();
+        },unit);
+        assert.equal(await page.evaluate(()=>window.panel.selectedCycle),'["accepted","WARM_HEATING"]');
+        for(const key of ["learning","learning-changes"]){
+          assert.equal(await detail.locator(`details[data-disclosure-key="${key}"]`).evaluate(element=>element.open),true,`${language}/${unit} preserves ${key}`);
+        }
+      }
+    }
+    await page.evaluate(()=>{window.panel._hass.config.unit_system.temperature="°C";});
+    await panel.locator(".room-actions .panel-refresh").click();
+    await page.waitForFunction(()=>window.panel.cyclesStatus==="ready");
+    assert.equal(await page.evaluate(()=>window.panel.selectedCycle),'["accepted","WARM_HEATING"]',"toolbar refresh preserves the selected record");
+    assert.equal(await detail.locator('details[data-disclosure-key="learning-changes"]').evaluate(element=>element.open),true);
+    await page.evaluate(async()=>{
+      window.retainedCycles=window.cycles;
+      window.cycles=window.cycles.filter(cycle=>cycle.id!=="accepted");
+      window.exportCycles=window.cycles;
+      await window.panel.loadCycles();
+    });
+    assert.equal(await page.evaluate(()=>window.panel.selectedCycle),'["field","WARM_HEATING"]',"a removed selection falls back to the first remaining record");
+    assert.equal(await detail.locator("details[open]").count(),0,"a different record does not inherit disclosure state");
+    await page.evaluate(async()=>{window.cycles=window.retainedCycles;window.exportCycles=window.cycles;await window.panel.loadCycles();});
     await analysis.locator(".analysis-record").nth(2).click();
     assert.match(await detail.textContent(),/INCOMPLETE_PEAK/);assert.match(await detail.textContent(),/PEAK_TIMEOUT/);
     assert.match(await detail.textContent(),/구형 기록/);assert.equal(await detail.locator("svg").count(),0);
@@ -281,6 +365,7 @@ const assert=require("node:assert/strict"),path=require("node:path"),fs=require(
     await page.evaluate(()=>{window.hold=true;});
     await analysis.locator('[data-kind="COOLING"]').click();
     await analysis.locator('[data-kind="SOLAR_GAIN"]').click();
+    assert.equal(await analysis.locator(".analysis-record").count(),0,"changed filters cannot display the previous query's records");
     assert.deepEqual(await page.evaluate(()=>window.pending.map(({query})=>[query.curve_type,query.accepted])),[["COOLING",false],["SOLAR_GAIN",false]]);
     await page.evaluate(()=>window.pending[1].resolve({status:"ready",cycles:[],total:0}));
     await page.waitForFunction(()=>window.panel.cyclesStatus==="ready");
@@ -388,6 +473,6 @@ const assert=require("node:assert/strict"),path=require("node:path"),fs=require(
     await page.evaluate(()=>{window.hass.connection.connected=false;window.panel.hass={...window.hass};});
     assert.equal(await analysis.locator(".analysis-record").count(),0);assert.equal(await detail.locator("table").count(),0);
     assert.deepEqual(errors,[]);
-    console.log("PASS: cycle summary/list, quality measurements/limits, timestamp timezone, accepted before/after/promotion, legacy omissions, raw expiry, filters, gap-safe buckets, Fahrenheit, compressed state/attribute carry-forward, mobile layout, solar weather patterns/raw states/export/bilingual units, stale room response, failure/retry/unavailable/disconnect and no control commands.");
+    console.log("PASS: cycle summary/list, quality measurements/limits, timestamp timezone, accepted before/after/promotion, lossless detached paged exports, legacy omissions, actual refresh selection/disclosures, retained error evidence, bilingual Celsius/Fahrenheit, removed selection, raw expiry, filter isolation, gap-safe buckets, compressed state/attribute carry-forward, mobile layout, solar weather/raw states, stale room response, retry/unavailable/disconnect and no control commands.");
   }finally{await browser.close();}
 })().catch(error=>{console.error(error);process.exitCode=1;});
