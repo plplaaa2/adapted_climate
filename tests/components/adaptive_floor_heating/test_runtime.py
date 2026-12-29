@@ -162,6 +162,86 @@ def boundary_modules():
 
 
 class RuntimeTests(unittest.IsolatedAsyncioTestCase):
+    # Exercise every average fallback through the real controller and final virtual command.
+    # Related: predictive_off_control.py _measured_off_cooling and runtime.py.
+    async def test_measured_cooling_release_binds_both_average_fallbacks(self):
+        import time
+        from custom_components.adaptive_floor_heating.curve_learning import CurveStandards
+        from custom_components.adaptive_floor_heating.curve_types import CurveCycle
+        from custom_components.adaptive_floor_heating.history import CompletedCycle
+
+        r = self.runtime
+        await r.async_start()
+        now, wall = self.hass.loop.time(), time.time()
+        r.controller.mode, r.controller.target = "auto", 24.1
+        r._curve_cleanup_at = now + 86400
+        for _ in range(10):
+            r.thermal_model.add_cycle(CompletedCycle(30, 1, 60, .4))
+        self.assertFalse(r.thermal_model.off_response_profiles)
+        model = CurveStandards()
+        model.residual["WARM_HEATING"] = (1.0, 10)
+        model.peak_delay["WARM_HEATING"] = (60.0, 10)
+        cases = ((.49, 60, 0, "PREDICTIVE_WAIT"), (.50, 60, 0, "PREDICTIVE_WAIT"),
+                 (.51, 60, 0, "HEATING"), (.60, 60, 0, "HEATING"),
+                 (.60, 60, 120, "WAIT_MIN_OFF"), (.49, 3700, 0, "HEATING"))
+        try:
+            for source in ("curve", "existing"):
+                r.curve_store = SimpleNamespace(model=model) if source == "curve" else None
+                for drop, age, wait, expected in cases:
+                    with self.subTest(source=source, drop=drop, age=age, wait=wait):
+                        r.actuator.observed, r.actuator.changed_at = False, now - age
+                        r.observation.seed_heater(False)
+                        r.observation.observe_heater(True, now - age - 1800, 24)
+                        r.observation.observe_heater(False, now - age, 24)
+                        r.curve_tracker.cycle = (CurveCycle(
+                            "cooling-review", wall-age-1800, "THRESHOLD_START", "BALANCED",
+                            "WARM_HEATING", 23, 24, wall, wall+300,
+                            off_at=wall-age, off_temperature=24) if source == "curve" else None)
+                        r._off_predictions = {source: 25}
+                        r._off_peak_deadlines = {source: now + 3600 - age}
+                        r._minimum_off_until = now + wait if wait else None
+                        r._reload_off_until = 0
+                        with patch.object(r.actuator, "request") as command, patch.object(r, "_queue_operation"):
+                            self.write("sensor.room", str(24-drop), sample=False)
+                            r._next_sensor_check = now
+                            r.evaluate()
+                            self.assertEqual(r.decision.state, expected)
+                            command.assert_called_with(expected == "HEATING", predictive_start=False)
+        finally:
+            r.curve_store = None
+
+    # Freeze matching original stop metadata independently of mutable live state and restore it.
+    # Related: runtime.py _record_peak_comparison and storage.py _valid_stop_metadata.
+    async def test_confirmed_comparison_preserves_original_stop_metadata(self):
+        import time
+        from copy import deepcopy
+        from custom_components.adaptive_floor_heating.peak_prediction import forecast, sample
+
+        r, wall = self.runtime, time.time()
+        peak = forecast([sample(22, 23, 23.5, minutes, 0, wall-(i+1)*86400)
+                         for i, minutes in enumerate((20, 30, 40))],
+                        start=22, temperature=23, minutes=30, outdoor=0, now=wall)
+        metadata = {"advance_minutes": 3, "decision_target": 23.3, "heating_start_temperature": 22,
+                    "peak_forecast": peak,
+                    "decision_forecast": {"cycle_id": "stop-review", "generated_at": wall-2, "forecast": peak}}
+        r.last_off_prediction = {"off_at": wall, "predictions": {"curve": peak["predicted_peak"]},
+                                 "confidences": {"curve": None}, "selected_model": "curve", "off_model": "hybrid",
+                                 **deepcopy(metadata)}
+        original = deepcopy(r.last_off_prediction)
+        r._record_peak_comparison(23.5, wall, wall+600)
+        for key, value in metadata.items():
+            self.assertEqual(r.last_peak_comparison[key], value)
+        self.assertEqual(r.last_off_prediction, original)
+        restored = await r.store.load()
+        for key, value in metadata.items():
+            self.assertEqual(restored["last_peak_comparison"][key], value)
+        r.last_off_prediction["peak_forecast"]["predicted_peak"] = 99
+        self.assertEqual(r.last_peak_comparison["peak_forecast"], peak)
+        r.last_peak_comparison = None
+        r._record_peak_comparison(23.5, wall+3000, wall+3600)
+        self.assertTrue(all(key not in r.last_peak_comparison for key in metadata),
+                        "unmatched and legacy comparisons must not invent original stop evidence")
+
     # Distinguish morning starts from afternoon heating. Related: runtime.py, curve_tracker.py.
     async def test_post_sunrise_heating_uses_same_day(self):
         from custom_components.adaptive_floor_heating.curve_storage import CurveStore

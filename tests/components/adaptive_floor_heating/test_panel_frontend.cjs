@@ -76,7 +76,8 @@ const fs = require("node:fs");
       hiddenNumber:window.panel.settingRegistry.some(entry => entry.entity_id === "number.hidden_setting"),
       disabled:window.panel.settingRegistry.some(entry => entry.entity_id === "switch.disabled_setting"),
     })), {hiddenNumber:true,disabled:false});
-    // Check simultaneous errors, Fahrenheit deltas, and gaps for legacy cycles. Related: frontend/panel.js.
+    // Match prediction-card error signs while preserving Fahrenheit deltas and legacy gaps.
+    // Related: frontend/panel.js drawDashboardCycleCharts and test_cycle_frontend.cjs.
     const errorsByCycle = await page.evaluate(() => {
       const panel = window.panel;
       const previousHistory = panel.dashboardCycleHistory;
@@ -99,9 +100,9 @@ const fs = require("node:fs");
     });
     assert.deepEqual(errorsByCycle, {
       labels:[
-        "2026-11-24 · 예측 오차 0.90 °F · 정지 기준 오차 -0.90 °F",
-        "2026-11-25 · 예측 오차 1.80 °F",
-        "2026-11-26 · 정지 기준 오차 1.80 °F",
+        "2026-11-24 · 예측 오차 (예상 − 실제) -0.90 °F · 정지 오차 (실제 − 기준) 0.90 °F",
+        "2026-11-25 · 예측 오차 (예상 − 실제) -1.80 °F",
+        "2026-11-26 · 정지 오차 (실제 − 기준) -1.80 °F",
       ],
       pathCommands:["M","M"],
     });

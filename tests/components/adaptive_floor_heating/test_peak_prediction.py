@@ -20,6 +20,29 @@ def predict(rows=None, **changes):
 
 
 class HybridPeakTests(unittest.TestCase):
+    # Reject every malformed numeric path without float-conversion exceptions or legacy rewrites.
+    # Related: peak_prediction.py valid_forecast and storage.py _decode_off_prediction.
+    def test_forecast_validation_bounds_numbers_before_float_conversion(self):
+        hybrid = predict()
+        weighted = {"kind": "weighted_residual_v1", "temperature": 20, "base_residual": 1,
+                    "predicted_peak": 21, "sample_count": 3, "nearby_samples": 3, "weight_sum": 3}
+        additive = {**hybrid, "kind": "additive_v1", "error_correction": 0}
+        corrected = {**hybrid, "common_curve_minutes": 10, "common_curve_expected_rise": .1,
+                     "common_curve_actual_rise": .2, "common_curve_correction": .1,
+                     "common_curve_samples": 3, "predicted_peak": hybrid["predicted_peak"]+.1}
+        invalid = (10**400, -(10**400), float("inf"), float("-inf"), float("nan"), True, "invalid")
+        for original in (hybrid, weighted, additive, corrected):
+            untouched = deepcopy(original)
+            self.assertTrue(valid_forecast(original))
+            for key, number in original.items():
+                if type(number) not in (int, float):
+                    continue
+                for bad in invalid:
+                    with self.subTest(kind=original["kind"], field=key, value_type=type(bad).__name__):
+                        value = {**original, key: bad}
+                        self.assertFalse(valid_forecast(value))
+            self.assertEqual(original, untouched)
+
     # Check archived evidence and live corrections. Related: peak_prediction.py, history.py.
     def test_early_hold_and_restore(self):
         row = dict(sample(21, 22, 22.1, 69, -6, 100), delay=13)

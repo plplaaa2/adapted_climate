@@ -2713,6 +2713,13 @@ class HeatingRuntime(PredictiveOffControl):
             "off_at": off_at, "peak_at": peak_at,
             "completed_at": completed_at,
         }
+        # Preserve the matching OFF decision unchanged for historical API/export and restart reads.
+        # Related: storage.py _decode_peak_comparison, curve_storage.py and frontend/panel.js.
+        if matches_saved:
+            for key in ("advance_minutes", "decision_target", "decision_forecast",
+                        "peak_forecast", "heating_start_temperature"):
+                if key in off_prediction:
+                    self.last_peak_comparison[key] = deepcopy(off_prediction[key])
         if sunrise_saving:
             self.last_peak_comparison["sunrise_saving"] = True
         if matches_saved and "off_control" in off_prediction:
@@ -2944,7 +2951,10 @@ class HeatingRuntime(PredictiveOffControl):
         if (off_at is not None and off_temperature is not None
                 and peak_delay is not None and now < off_at + peak_delay * 60
                 and estimate is not None and confidence >= 0.25
-                and not self.thermal_model.off_response_profiles):
+                and not self.thermal_model.off_response_profiles
+                # Measured cooling cannot be undone by an average-only estimate.
+                # Related: predictive_off_control.py and test_runtime.py.
+                and not self._measured_off_cooling(off_temperature, self.controller.temperature)):
             # Confidence gates use; it must not shrink the physical residual rise.
             # Related: off_response.py and the delayed-response restart guard.
             predicted_peak = off_temperature + estimate
