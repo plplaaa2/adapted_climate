@@ -271,6 +271,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         p { margin: 0; color: var(--secondary-text-color, #657588); font-size: 14px; line-height: 1.6; }
         /* Show the decision before its evidence. Related: panel.en.js, test_sensor_frontend.cjs. */
         #prediction { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--panel-space); }
+        .morning-result {margin:12px 0;line-height:1.5;min-width:0}
+        .morning-result > strong {display:block;color:var(--primary-text-color);font-size:15px}
+        .morning-result .morning-values {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(125px,100%),1fr));gap:8px;margin:10px 0}
+        .morning-values div {padding:10px;background:var(--tint,var(--secondary-background-color));border-radius:10px}
+        .morning-values span,.morning-result small {display:block;color:var(--secondary-text-color);font-size:12px}
+        .morning-values b {font-size:17px;font-variant-numeric:tabular-nums}
+        .departure-settings .morning-result {grid-column:1/-1;width:100%}
         /* Read-only V19 comparison. Related: morning_optimizer.py, test_v19_frontend.cjs. */
         /* Align the date action with prediction headers. Related: test_v19_frontend.cjs. */
         .v19 .graph-heading .v-tools {gap:8px;margin:0;max-width:100%}
@@ -775,7 +782,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
             <details><summary>모델별 비교 및 정지 결과</summary><dl class="model-scores"></dl><p>저장된 모든 비교 회차의 |예상 − 실제| 평균입니다. 0에 가까울수록 정확합니다. 기록 기능 추가 이후부터 누적하며, 예측값 없는 회차는 제외합니다.</p></details>
           </article>
           <article class="box v19">
-            <div class="graph-heading"><h2>아침 난방 · V19 비교</h2>
+            <div class="graph-heading"><h2>아침 절약 · 운전 이력</h2>
               <div class="v-tools"><input type="date" aria-label="비교 날짜"><button class="v-load">조회</button></div>
             </div>
             <p role="status" class="v-status"></p><div class="v-content"></div>
@@ -848,7 +855,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
               <label>출근 시각 <input type="time" step="1" data-sunrise-time="departure_time"></label>
               <button type="button" data-save-sunrise="departure_time" aria-label="출근 시각 저장">저장</button>
             </div>
-            <p class="departure-status"></p>
+            <div class="morning-result" hidden></div><p class="departure-status"></p>
           </div>
         </div><p class="start-prediction-info"></p>`);
     });
@@ -3708,6 +3715,46 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     return ["year","month","day"].map(k=>parts.find(p=>p.type===k).value).join("-");
   }
 
+  renderMorningResult(root,sim,heating) {
+    root.replaceChildren();
+    root.hidden=!sim;
+    if(!sim)return;
+    const english=/^en/i.test(this._hass?.language||this._hass?.locale?.language||"");
+    const tr=(ko,en)=>english?en:ko,finite=Number.isFinite;
+    const clock=new Intl.DateTimeFormat("en-GB",{timeZone:this._hass?.config?.time_zone||"Asia/Seoul",hour:"2-digit",minute:"2-digit",second:"2-digit"});
+    const time=t=>finite(t)?clock.format(t*1000):"—";
+    const temp=v=>finite(v)?v.toFixed(2)+" °C":"—";
+    const add=(parent,tag,value)=>{
+      const element=document.createElement(tag);
+      if(value!=null)element.textContent=value;
+      parent.append(element);return element;
+    };
+    const duration=v=>{
+      if(!finite(v))return "—";
+      const seconds=Math.max(0,Math.round(v)),m=Math.floor(seconds/60),s=seconds%60;
+      return [m?m+tr("분"," min"):"",s||!m?s+tr("초"," sec"):""].filter(Boolean).join(" ");
+    };
+    const running=heating??(sim.action==="continue");
+    const title=running?(sim.base==="PREDICTIVE_OFF"?tr("가동 연장","Extend"):tr("가동 유지","Continue")):
+      (sim.base==="HEATING"?tr("조기 정지","Stop early"):tr("난방 정지","Stop"));
+    const why={covered:tr("출근까지 유지 가능","Covered until departure"),coverage:tr("목표온도 도달 대기","Heating to target"),
+      peak_limit:tr("최고온도 제한","Peak limit"),extension_elapsed:tr("연장 종료","Extension ended"),time_limit:tr("시간 제한","Time limit")};
+    add(root,"strong",[title,finite(sim.granted_seconds)?duration(sim.granted_seconds):"",why[sim.reason]].filter(Boolean).join(" · "));
+    const grid=add(root,"div");grid.className="morning-values";
+    for(const [name,value,note] of [
+      [tr("현재까지 가동","Elapsed"),duration(sim.elapsed*60),tr("평가 ","Review ")+time(sim.evaluated_at)],
+      [tr("예상 최고온도","Peak"),temp(sim.peak),time(sim.peak_at)],
+      [tr("냉각 중 최저","Cooling minimum"),temp(sim.minimum),tr("하한 ","Floor ")+temp(sim.lower)],
+      [tr("출근 예상온도","Departure"),temp(sim.departure),time(sim.departure_at)]]){
+      const cell=add(grid,"div");add(cell,"span",name);add(cell,"b",value);add(cell,"span",note);
+    }
+    add(root,"small",tr("지금 정지 기준 · 냉각 ","If stopped now · Cooling ")+duration(sim.cooling_minutes*60)+
+      tr(" · 최고온도 범위 "," · Peak range ")+temp(sim.target)+" – "+temp(sim.upper));
+    if(running&&finite(sim.review_seconds))add(root,"small",tr("다음 평가 ","Next review ")+time(sim.evaluated_at+sim.review_seconds)+
+      " ("+duration(sim.review_seconds)+tr(" 후", " later")+")"+(finite(sim.projected_peak)?
+      tr(" · 추가 가동 "," · Additional heat ")+duration(sim.seconds)+tr(" 시 최고 "," → peak ")+temp(sim.projected_peak):""));
+  }
+
   syncV19() {
     const root=this.shadowRoot.querySelector(".v19");
     if(!root)return;
@@ -3720,10 +3767,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const tr=this.v19Text,date=root.querySelector("input");
     date.max=this.v19Day(Date.now());date.value=date.max;
     date.setAttribute("aria-label",tr("비교 날짜","Comparison date"));
-    root.querySelector("h2").textContent=tr("아침 난방 · V19 비교","Morning heating · V19 comparison");
+    root.querySelector("h2").textContent=tr("아침 절약 · 운전 이력","Morning savings · Run history");
     root.querySelector(".v-load").textContent=tr("조회","Load");
     root.querySelector(".v-content").replaceChildren();
-    root.querySelector(".v-status").textContent=tr("날짜를 선택해 실제 운전과 적용되지 않은 V19 판단을 비교하세요.","Choose a day to compare actual operation with the V19 simulation.");
+    root.querySelector(".v-status").textContent=tr("날짜를 선택하면 난방 판단 시점별 예측과 실측을 확인할 수 있습니다.","Choose a date to compare the forecast at each review with measured temperatures.");
   }
 
   async loadV19() {
@@ -3755,7 +3802,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       const reviews=events.filter((e,i)=>e.kind==="morning_v19"&&typeof e.data?.applied==="boolean"&&
         e.at*1000>=start&&e.at*1000<=end&&Number.isFinite(e.data.started_at)&&Number.isFinite(e.data.deadline)&&
         e.data.started_at<=e.at&&e.at<e.data.deadline&&events.findIndex(x=>x.kind===e.kind&&x.at===e.at)===i);
-      if(!reviews.length){status.textContent=tr("이 날짜에는 V19 비교 기록이 없습니다.","No V19 comparisons on this date.");return;}
+      if(!reviews.length){status.textContent=tr("이 날짜에는 아침 절약 기록이 없습니다.","No morning reviews on this date.");return;}
       const from=Math.max(start,Math.min(...reviews.map(e=>e.data.started_at*1000)));
       const until=Math.min(end,Math.max(...reviews.map(e=>e.data.deadline*1000)));
       let rows=[];
@@ -3766,7 +3813,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         rows=this.decodeHistory(response?.[id]||[],from,until);
       }catch{ /* Retain archived review observations even without Recorder. */ }
       if(this.v19Request!==request||!this.isConnected)return;
-      status.textContent=tr("V19 제어 적용 건수 ","V19 control changes ")+reviews.filter(e=>e.data.applied).length;
+      status.textContent=tr("전체 판단 ","Reviews ")+reviews.length+" · "+tr("실시간 예측 ","Live forecasts ")+reviews.filter(e=>e.data.simulation).length;
       this.drawV19(body,reviews,events,rows);
     } catch {
       if(this.v19Request===request){body.replaceChildren();status.textContent=tr("운전 이력을 읽지 못했습니다. 연결과 권한을 확인하세요.","Operation history unavailable. Check access and connectivity.");}
@@ -3808,7 +3855,17 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         c.extra?"+"+fmt(c.extra)+"°C":tr("기존 유지","Baseline");
       const edges=events.filter(e=>e.kind==="heater"&&e.at>=start-1&&e.at<=end&&typeof e.data?.on==="boolean");
       const off=edges.find(e=>!e.data.on),restart=off&&edges.find(e=>e.at>off.at&&e.data.on);
-      node(detail,"p",tr("기존 판단 ","Controller ")+(d.heating?tr("가동","Run"):tr("정지","Stop"))+
+      const sim=d.simulation;
+      if(sim){
+        const card=node(detail,"div",null,"morning-result");
+        this.renderMorningResult(card,sim,d.actual_heating??d.heating);
+        node(detail,"p",tr("정지 확인 ","Confirmed OFF ")+(off?time(off.at):"—")+
+          tr(" · 재가동 확인 "," · Confirmed restart ")+(restart?time(restart.at):"—"),"v-summary");
+      }else if(d.live_review){
+        const why={missing_live_peak:tr("최고점 자료 부족","Peak data unavailable"),
+          insufficient_live_data:tr("냉각 또는 가동 자료 부족","Insufficient cooling or runtime data")};
+        node(detail,"p",tr("기본 제어","Standard control")+" · "+(why[d.live_review]||tr("절약 평가 제외","Savings review skipped")),"v-summary");
+      }else node(detail,"p",tr("기존 판단 ","Controller ")+(d.heating?tr("가동","Run"):tr("정지","Stop"))+
         "  ·  V19 "+(names[d.action]||"—")+(d.extra>0?" +"+fmt(d.extra)+"°C":"")+
         (d.applied?tr(" (제어 적용)"," (applied)"):tr(" (변경 없음)"," (unchanged)"))+
         (d.applied&&finite(d.until)?tr(" · 연장 한도 "," · Extend until ")+time(d.until):"")+
@@ -3827,10 +3884,19 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         node(detail,"p",tr("Recorder 온도가 없어 판단 당시 실측점만 표시합니다.","Recorder unavailable. Showing review measurements only."));
       }
       const key=node(detail,"div",null,"v-key");
-      for(const [color,title] of [["#1684cd",tr("실측","Measured")],["#d97706",tr("선택한 후보 예측","Selected forecast")],["#0d9488",tr("히터 ON","Heater ON")]]){
+      for(const [color,title] of [["#1684cd",tr("실측","Measured")],["#d97706",sim?tr("지금 정지 시 냉각 예측","Cooling if stopped then"):tr("선택한 후보 예측","Selected forecast")],["#0d9488",tr("히터 ON","Heater ON")]]){
+        if(d.live_review&&!sim&&color==="#d97706")continue;
         node(key,"span",title).style.setProperty("--line",color);
       }
       const plot=node(detail,"div",null,"v-scroll"),note=node(detail,"p");
+      if(sim){
+        const trace=Array.isArray(sim.trace)?sim.trace.filter(p=>Array.isArray(p)&&finite(p[0])&&finite(p[1])&&p[0]>=at&&p[0]<=end):[];
+        this.plotV19(plot,actual,trace,edges,d,at,time);
+        note.textContent=trace.length?tr("점선은 평가 당시 정지했을 경우 최고점부터 출근까지의 냉각 예측입니다.","The dashed line shows predicted cooling from peak to departure if stopped at review."):
+          tr("이 기록에는 냉각 곡선이 없습니다.","No cooling trace was stored for this review.");
+        return;
+      }
+      if(d.live_review){this.plotV19(plot,actual,[],edges,d,at,time);return;}
       if(!choices.length){
         this.plotV19(plot,actual,[],edges,d,at,time);
         note.textContent=reason[d.reason]||tr("후보 정보 없음","No candidate data");return;
@@ -3875,7 +3941,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);
       if(text!=null)n.textContent=text;parent.append(n);return n;
     }
-    const svg=add(container,"svg",{viewBox:"0 0 790 268",role:"img","aria-label":this.v19Text("실측 및 V19 예측 온도","Measured and V19 temperatures")});
+    const svg=add(container,"svg",{viewBox:"0 0 790 268",role:"img","aria-label":this.v19Text("실측 및 예상 온도","Measured and forecast temperatures")});
     const line=(x1,y1,x2,y2,stroke,dash="")=>add(svg,"line",{x1,y1,x2,y2,stroke,"stroke-dasharray":dash});
     const txt=(x,y,t,anchor="middle")=>add(svg,"text",{x,y,"text-anchor":anchor,fill:"currentColor","font-size":13},t);
     if(finite(d.target)&&finite(d.floor)&&d.target>d.floor)
@@ -4644,13 +4710,12 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           ready:"기준 시각",ended:"시간 종료",deferred:"예측 ON 보류",normal_start:"기존 예측 ON",
           disabled:"아침 절약 꺼짐",daylight:"일출 절약 적용 중",saving_off:"아침 절약 정지"}[plan.status];
         const sim = plan.simulation;
+        this.renderMorningResult(departure.querySelector(".morning-result"),off?null:sim);
         const schedule = detail ? [day, detail, plan.local_time,
           plan.priority === "automatic" ? "아침 절약" : "",
           Number.isFinite(plan.decision_target) ? `목표 최고온도 ${plan.decision_target.toFixed(1)}°C` : "",
-          sim ? `지금 정지 시 최고 ${sim.peak.toFixed(2)}°C (${sim.delay.toFixed(1)}분 후) · 출근 ${sim.departure.toFixed(2)}°C` : "",
-          sim?.review_seconds ? `${Math.ceil(sim.review_seconds)}초 후 재평가` : "",
           plan.review ? `총 ${plan.review.minutes.toFixed(1)}분에 정지 재검토` : "",
-          Number.isFinite(plan.minimum) ? `예상 최저 ${plan.minimum.toFixed(2)}°C` : ""].filter(Boolean).join(" · ") : "관찰 전용";
+          !sim && Number.isFinite(plan.minimum) ? `예상 최저 ${plan.minimum.toFixed(2)}°C` : ""].filter(Boolean).join(" · ") : "관찰 전용";
         departure.querySelector(".departure-status").textContent =
           (off ? "꺼짐" : schedule + " · " + (label[observation.status] || "대기")) + " · 00:00 꺼짐"
           + (plan.candidates?.length ? " · 가동시간별 예상 최저 " + plan.candidates.map(c =>

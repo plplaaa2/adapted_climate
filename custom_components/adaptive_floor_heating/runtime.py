@@ -1607,7 +1607,9 @@ class HeatingRuntime(PredictiveOffControl):
         elapsed = (now-self.actuator.changed_at)/60
         if elapsed < self.controller.settings.minimum_on_time/60 or (elapsed < 5 and not stopping):
             return
-        key = (cycle.id, int(elapsed//5), stopping, self.controller.target, morning["deadline"])
+        sim = morning.get("simulation") or {}
+        key = (cycle.id, int(elapsed//5), stopping, self.controller.target, morning["deadline"],
+               sim.get("base"), sim.get("reason"))
         plan = self.runtime_off_plan or {}
         limits = plan.get("runtime_shutdown_limits") or {}
         control = self.hybrid_control_support or {}
@@ -1708,7 +1710,13 @@ class HeatingRuntime(PredictiveOffControl):
         if not result:
             self._saving_review_reason = "insufficient_live_data"
             return decision
-        result.update(peak_at=wall_now+60*delay, elapsed=elapsed, base=decision.state)
+        # Save the exact cooling prefix only in history, outside the HA state.
+        peak_at = wall_now + 60*delay
+        self._morning_trace = [[peak_at+60*m, round(peak+delta, 4)] for m, delta in trajectory
+                               if m < result["cooling_minutes"]]
+        self._morning_trace.append([morning["deadline"], result["departure"]])
+        result.update(peak_at=peak_at, elapsed=elapsed, base=decision.state,
+                      target=target, departure_at=morning["deadline"], evaluated_at=wall_now)
         morning.update(simulation=result, minimum=result["minimum"], floor=lower)
         self._saving_review_reason = result["reason"]
         # Recheck at the grant deadline, without rolling a stale forecast forward.
@@ -1729,6 +1737,8 @@ class HeatingRuntime(PredictiveOffControl):
         elif decision.deadline is not None:
             until = min(until, decision.deadline)
         result["review_seconds"] = min(until, self._morning_tick) - now
+        if not decision.heating:
+            result["granted_seconds"] = until-now
         return Decision(True, "HEATING", until)
 
     # Prepare immutable training off-loop and record the dispatched decision. Related: frontend/panel.js.
@@ -1740,8 +1750,9 @@ class HeatingRuntime(PredictiveOffControl):
         if key == getattr(self, "_v19_key", None):
             return
         store = self.curve_store
+        record["live_review"] = self._saving_review_reason or "base_control"
         if "simulation" in self.morning_plan:
-            record["simulation"] = dict(self.morning_plan["simulation"])
+            record["simulation"] = dict(self.morning_plan["simulation"], trace=self._morning_trace)
         record.update(actual_decision=decision.state, actual_heating=decision.heating)
 
         async def persist():
@@ -2584,6 +2595,7 @@ class HeatingRuntime(PredictiveOffControl):
         cycle = self.curve_tracker.cycle
         # Keep safety overrides and the existing command path authoritative. Related: controller.py.
         self._morning_tick = None
+        self._morning_trace = None
         if not waiting_for_climate_off:
             try:
                 decision = self._live_morning_off(thermostat, decision, now, wall_now, cycle)

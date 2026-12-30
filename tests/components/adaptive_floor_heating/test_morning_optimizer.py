@@ -107,6 +107,10 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
         record = next(e["data"] for e in events if e["kind"] == "morning_v19")
         self.assertFalse(record["applied"])
         self.assertEqual(record["simulation"]["seconds"], 118)
+        self.assertEqual(record["simulation"]["granted_seconds"], 118)
+        self.assertEqual(record["simulation"]["trace"][0], [wall+1200, 23.5])
+        self.assertEqual(record["simulation"]["trace"][-1], [wall+7200, 22.4])
+        self.assertNotIn("trace", r.morning_plan["simulation"])
 
     async def asyncSetUp(self):
         folder = tempfile.TemporaryDirectory()
