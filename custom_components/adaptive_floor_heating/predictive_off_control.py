@@ -390,6 +390,8 @@ class PredictiveOffControl:
         lag = None
         # A saving reprice retains the consumed extension budget; related: runtime.py, storage.py.
         if (plan and self._runtime_off_planned_at is not None
+                # Never stack ordinary grants on V19. Related: runtime.py.
+                and not (cycle and getattr(self, "_v19_spent", None) == cycle.id)
                 and self._runtime_off_started_at == self.actuator.changed_at
                 and -2 <= self._plan_seconds_left(self._runtime_off_planned_at, now) <= 300
                 and self._predictive_stop is None and self.actuator.pending is not False):
