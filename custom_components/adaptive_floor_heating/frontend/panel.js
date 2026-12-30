@@ -271,6 +271,20 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         p { margin: 0; color: var(--secondary-text-color, #657588); font-size: 14px; line-height: 1.6; }
         /* Show the decision before its evidence. Related: panel.en.js, test_sensor_frontend.cjs. */
         #prediction { display:grid; grid-template-columns:minmax(0,1fr); gap:var(--panel-space); }
+        /* Read-only V19 comparison. Related: morning_optimizer.py, test_v19_frontend.cjs. */
+        .v19 { min-width:0; }
+        .v19 .v-tools,.v19 .v-key {display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin:12px 0}
+        .v19 input,.v19 select {color:inherit;background:var(--card-background-color,#fff);font:inherit;
+          border:1px solid var(--divider-color,#ccd5de);border-radius:8px;padding:8px;max-width:100%;box-sizing:border-box}
+        .v19 .v-scroll {overflow:auto;margin:12px 0}
+        .v19 svg {display:block;width:100%;min-width:560px;color:var(--secondary-text-color,#586a7b)}
+        .v19 table {width:100%;min-width:680px;font-size:13px;font-variant-numeric:tabular-nums;border-collapse:collapse}
+        .v19 th,.v19 td {text-align:right;white-space:nowrap;padding:8px;border-bottom:1px solid var(--divider-color,#ddd)}
+        .v19 :is(th,td):first-child {text-align:left}
+        .v19 tr.selected {background:rgba(13,148,136,.13)}
+        .v19 .v-key span::before {content:"";display:inline-block;width:20px;border-top:3px solid var(--line);margin-right:6px;vertical-align:middle}
+        .v19 .v-key span:nth-child(2)::before {border-top-style:dashed}
+        .v19 .v-summary {padding:12px;background:rgba(100,140,168,.09);border-radius:10px;line-height:1.65}
         #prediction summary { cursor:pointer; padding:12px 0; line-height:1.5; color:var(--primary-color,#0288d1); font-size:14px; }
         #prediction dl { gap:10px 16px; font-size:14px; font-variant-numeric:tabular-nums; }
         #prediction :is(dd,dt,strong,p,summary) { overflow-wrap:anywhere; }
@@ -751,6 +765,11 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
             <dl><dt>전체 평균 절대 오차</dt><dd data-accuracy="mae">—</dd><dt>전체 비교 횟수</dt><dd data-accuracy="count">—</dd></dl>
             <details><summary>모델별 비교 및 정지 결과</summary><dl class="model-scores"></dl><p>저장된 모든 비교 회차의 |예상 − 실제| 평균입니다. 0에 가까울수록 정확합니다. 기록 기능 추가 이후부터 누적하며, 예측값 없는 회차는 제외합니다.</p></details>
           </article>
+          <article class="box v19">
+            <div class="graph-heading"><h2>아침 난방 · V19 비교</h2></div>
+            <div class="v-tools"><input type="date" aria-label="비교 날짜"><button class="v-load">조회</button></div>
+            <p role="status" class="v-status"></p><div class="v-content"></div>
+          </article>
           <article class="box prediction-comparison">
             <div class="graph-heading"><h2>이전 난방 예측 이력</h2><button class="prediction-history-refresh">새로고침</button></div>
             <p>자체 저장된 최근 난방 5회 · 오차 = 예상 − 실제</p><p class="history-retention" hidden></p>
@@ -862,6 +881,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     });
     const graphMarkup = `<div class="graph-heading"><h2>온도와 난방 운전</h2><div class="control-row"><select class="history-period" aria-label="그래프 기간"><option value="12">최근 12시간</option><option value="24">최근 24시간</option></select><button class="history-refresh">새로고침</button></div></div><p class="history-notice" role="status"></p><div class="history-chart"></div><div class="graph-legend"><span><i class="swatch"></i>실내 온도</span><span><i class="swatch target"></i>목표온도</span><span><i class="swatch heater"></i>히터 ON 확인</span></div><p class="graph-detail">그래프를 가리키거나 터치하면 해당 시각의 기록을 확인할 수 있습니다.</p>`;
     this.shadowRoot.querySelector("#dashboard .graph").innerHTML = graphMarkup;
+    const v19 = this.shadowRoot.querySelector(".v19");
+    v19.querySelector(".v-load").onclick = () => this.loadV19();
+    v19.querySelector("input").onchange = () => this.loadV19();
     this.shadowRoot.querySelectorAll(".history-period").forEach(select => select.addEventListener("change", () => {
       this.historyHours = Number(select.value);
       this.syncHistory();
@@ -1217,6 +1239,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     this.renderPrediction(state, unavailable, unit);
     this.syncHistory();
     this.renderLearningReset();
+    this.syncV19();
     this.drawHistory();
   }
 
@@ -3554,6 +3577,213 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     add("path",{class:"actual",d:path});
     for(const row of rows){const circle=add("circle",{cx:x((row.index+1)*5),cy:y(row.delta),r:3,fill:"var(--primary-color,#03a9f4)"});const title=document.createElementNS(ns,"title");title.textContent=`${row.index*5}–${(row.index+1)*5}분: ${row.delta.toFixed(3)} ${unit}`;circle.append(title);}
     chart.append(svg);
+  }
+
+  // Query one HA-local day independently of the dashboard's rolling history.
+  // Related: curve_api.py, runtime.py, morning_optimizer.py.
+  v19Day(ms) {
+    const parts=new Intl.DateTimeFormat("en-CA",{timeZone:this._hass?.config?.time_zone||"Asia/Seoul",
+      year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(ms);
+    return ["year","month","day"].map(k=>parts.find(p=>p.type===k).value).join("-");
+  }
+
+  syncV19() {
+    const root=this.shadowRoot.querySelector(".v19");
+    if(!root)return;
+    const en=/^en/i.test(this._hass?.language||this._hass?.locale?.language||"");
+    const id=this.registry?.find(item=>item.unique_id===this.selectedEntry)?.entity_id;
+    const key=[id,this.generation,this._hass?.config?.time_zone,en,this._hass?.config?.unit_system?.temperature].join("|");
+    if(key===this.v19Key)return;
+    this.v19Key=key; this.v19Id=id;this.v19Request={};
+    this.v19Text=(ko,english)=>en?english:ko;
+    const tr=this.v19Text,date=root.querySelector("input");
+    date.max=this.v19Day(Date.now());date.value=date.max;
+    date.setAttribute("aria-label",tr("비교 날짜","Comparison date"));
+    root.querySelector("h2").textContent=tr("아침 난방 · V19 비교","Morning heating · V19 comparison");
+    root.querySelector(".v-load").textContent=tr("조회","Load");
+    root.querySelector(".v-content").replaceChildren();
+    root.querySelector(".v-status").textContent=tr("날짜를 선택해 실제 운전과 적용되지 않은 V19 판단을 비교하세요.","Choose a day to compare actual operation with the V19 simulation.");
+  }
+
+  async loadV19() {
+    const root=this.shadowRoot.querySelector(".v19"),date=root.querySelector("input"),day=date.value;
+    const status=root.querySelector(".v-status"),body=root.querySelector(".v-content"),tr=this.v19Text;
+    const id=this.v19Id,request=this.v19Request={};
+    body.replaceChildren();
+    date.max=this.v19Day(Date.now());
+    if(!day||day>date.max||!id){status.textContent=tr("날짜와 기기를 확인하세요.","Check the date and device.");return;}
+    status.textContent=tr("기록을 읽는 중…","Loading…");
+    try {
+      const midnight=Date.parse(day+"T00:00:00Z"),span=86400000;
+      const edge=after=>{
+        let lo=midnight-span,hi=midnight+2*span;
+        while(hi-lo>1){
+          const m=Math.floor((lo+hi)/2),d=this.v19Day(m);
+          if(d<day||(after&&d===day))lo=m;else hi=m;
+        }
+        return hi;
+      };
+      const start=edge(false),end=Math.min(Date.now(),edge(true)-1);
+      const calls=[];
+      for(let t=start;t<end;t+=span)calls.push(this.loadOperationHistory(id,t,Math.min(t+span,end)));
+      const batches=await Promise.all(calls);
+      if(this.v19Request!==request||!this.isConnected)return;
+      if(!batches.length||batches.some(b=>b?.status!=="ready"))throw Error("history");
+      const events=batches.flatMap(b=>b.events||[]).sort((a,b)=>a.at-b.at);
+      // Include dispatched V19 changes alongside shadow records. Related: runtime.py.
+      const reviews=events.filter((e,i)=>e.kind==="morning_v19"&&typeof e.data?.applied==="boolean"&&
+        e.at*1000>=start&&e.at*1000<=end&&Number.isFinite(e.data.started_at)&&Number.isFinite(e.data.deadline)&&
+        e.data.started_at<=e.at&&e.at<e.data.deadline&&events.findIndex(x=>x.kind===e.kind&&x.at===e.at)===i);
+      if(!reviews.length){status.textContent=tr("이 날짜에는 V19 비교 기록이 없습니다.","No V19 comparisons on this date.");return;}
+      const from=Math.max(start,Math.min(...reviews.map(e=>e.data.started_at*1000)));
+      const until=Math.min(end,Math.max(...reviews.map(e=>e.data.deadline*1000)));
+      let rows=[];
+      try{
+        const response=await this.callWebSocketWithTimeout({type:"history/history_during_period",
+          start_time:new Date(from).toISOString(),end_time:new Date(until).toISOString(),entity_ids:[id],
+          include_start_time_state:true,significant_changes_only:false,minimal_response:false,no_attributes:false});
+        rows=this.decodeHistory(response?.[id]||[],from,until);
+      }catch{ /* Retain archived review observations even without Recorder. */ }
+      if(this.v19Request!==request||!this.isConnected)return;
+      status.textContent=tr("V19 제어 적용 건수 ","V19 control changes ")+reviews.filter(e=>e.data.applied).length;
+      this.drawV19(body,reviews,events,rows);
+    } catch {
+      if(this.v19Request===request){body.replaceChildren();status.textContent=tr("운전 이력을 읽지 못했습니다. 연결과 권한을 확인하세요.","Operation history unavailable. Check access and connectivity.");}
+    }
+  }
+
+  // Keep observed edges separate from the simulated choice and its minute-equivalent cost.
+  // Related: morning_optimizer.py and operation_history_storage.py.
+  drawV19(body,reviews,events,rows) {
+    const tr=this.v19Text,finite=Number.isFinite;
+    const node=(parent,tag,value,cls)=>{
+      const n=document.createElement(tag);if(value!=null)n.textContent=value;
+      if(cls)n.className=cls;parent.append(n);return n;
+    };
+    const clock=new Intl.DateTimeFormat("en-GB",{timeZone:this._hass.config?.time_zone||"Asia/Seoul",hour:"2-digit",minute:"2-digit"});
+    const time=t=>clock.format(t*1000),fmt=(v,k=1)=>finite(v)?v.toFixed(k):"—";
+    const tools=node(body,"div",null,"v-tools"),selector=node(tools,"select");
+    selector.setAttribute("aria-label",tr("판단 시각","Review time"));
+    for(const [i,e] of reviews.entries()){
+      node(selector,"option",time(e.at)+" · "+(e.data.heating?tr("가동 중","Running"):tr("정지 결정","Stop decision"))+" · "+tr("시작 ","Start ")+time(e.data.started_at)).value=i;
+    }
+    const last=reviews.map(e=>e.data.heating).lastIndexOf(false);
+    selector.selectedIndex=last<0?reviews.length-1:last;
+    const detail=node(body,"div");
+    selector.onchange=()=>{
+      detail.replaceChildren();
+      const {at,data:d}=reviews[selector.selectedIndex],start=d.started_at,end=d.deadline;
+      const names={extend:tr("추가 가열","Extend"),hold:tr("기존 정지 유지","Keep stop"),continue:tr("계속 가동","Continue"),
+        shorten:tr("조기 정지","Stop early"),abstain:tr("판단 보류","Abstain")};
+      const reason={ok:tr("가능","Eligible"),gap:tr("자료 부족","Missing data"),runtime:tr("시간 제한","Runtime limit"),
+        peak_cap:tr("최고온도 제한","Peak limit"),above_target:tr("출근 온도 초과","Departure limit"),
+        low:tr("최저온도 부족","Low temperature"),no_improvement:tr("위험 감소 없음","No risk reduction"),
+        guard:tr("단축 조건 확인","Early stop check"),insufficient:tr("학습 부족","Insufficient history"),
+        missing_measurement:tr("측정값 누락","Missing measurement"),comparison_error:tr("계산 오류","Calculation error")};
+      const choices=Array.isArray(d.candidates)?d.candidates.filter(c=>finite(c?.minutes)&&finite(c.extra)):[];
+      const chosen=choices.findIndex((c,i)=>d.heating?(d.action==="shorten"&&i===0)||(d.action==="continue"&&i===1):c.extra===d.extra);
+      const minute=tr("분"," min"),pct=v=>finite(v)?fmt(v*100)+"%":"—";
+      const label=(c,i)=>d.heating?(i?tr("5분 더 가동","Wait 5 min"):tr("지금 정지","Stop now")):
+        c.extra?"+"+fmt(c.extra)+"°C":tr("기존 유지","Baseline");
+      const edges=events.filter(e=>e.kind==="heater"&&e.at>=start-1&&e.at<=end&&typeof e.data?.on==="boolean");
+      const off=edges.find(e=>!e.data.on),restart=off&&edges.find(e=>e.at>off.at&&e.data.on);
+      node(detail,"p",tr("기존 판단 ","Controller ")+(d.heating?tr("가동","Run"):tr("정지","Stop"))+
+        "  ·  V19 "+(names[d.action]||"—")+(d.extra>0?" +"+fmt(d.extra)+"°C":"")+
+        (d.applied?tr(" (제어 적용)"," (applied)"):tr(" (변경 없음)"," (unchanged)"))+
+        (d.applied&&finite(d.until)?tr(" · 연장 한도 "," · Extend until ")+time(d.until):"")+
+        "  ·  "+tr("출근 ","Departure ")+time(end)+"  ·  "+tr("정지 확인 ","Confirmed OFF ")+(off?time(off.at):"—")+
+        "  ·  "+tr("재가동 확인 ","Confirmed restart ")+(restart?time(restart.at):"—"),"v-summary");
+      const actual=rows.filter(r=>r.time>=start*1000&&r.time<=end*1000).map(r=>[r.time/1000,
+        finite(r.current)&&this._hass.config?.unit_system?.temperature==="°F"?(r.current-32)/1.8:r.current]);
+      const last=actual.at(-1);
+      const observed=last&&finite(last[1])&&end-last[0]<=330&&Date.now()>=end*1000?last:null;
+      node(detail,"p",tr("첫 가동 ","First run ")+(off?fmt((off.at-start)/60)+minute:"—")+
+        " · "+tr("출근 ","Departure ")+time(end)+" · "+tr("직전 실측 ","Last reading ")+
+        (observed?fmt(observed[1],2)+"°C ("+time(observed[0])+")":"—")+
+        " · "+tr("목표 범위 ","Target band ")+fmt(d.floor)+"–"+fmt(d.target)+"°C");
+      if(!actual.some(p=>finite(p[1]))){
+        actual.splice(0,actual.length,...reviews.filter(e=>e.data.cycle_id===d.cycle_id).map(e=>[e.at,e.data.temperature]));
+        node(detail,"p",tr("Recorder 온도가 없어 판단 당시 실측점만 표시합니다.","Recorder unavailable. Showing review measurements only."));
+      }
+      const key=node(detail,"div",null,"v-key");
+      for(const [color,title] of [["#1684cd",tr("실측","Measured")],["#d97706",tr("선택한 후보 예측","Selected forecast")],["#0d9488",tr("히터 ON","Heater ON")]]){
+        node(key,"span",title).style.setProperty("--line",color);
+      }
+      const plot=node(detail,"div",null,"v-scroll"),note=node(detail,"p");
+      if(!choices.length){
+        this.plotV19(plot,actual,[],edges,d,at,time);
+        note.textContent=reason[d.reason]||tr("후보 정보 없음","No candidate data");return;
+      }
+      node(detail,"p",tr("후보를 눌러 곡선을 비교하세요. 비용은 가동시간 + 위험도 × (재가동 예상시간 + 가중치)입니다.",
+        "Select a candidate to view its forecast. Cost = run time + risk × (restart duration + penalty)."));
+      node(detail,"p",tr("재가동 예상 ","Restart ")+fmt(d.restart_minutes)+minute+" · "+tr("가중치 ","Penalty ")+fmt(d.penalty)+minute+
+        " · "+tr("비교 표본 ","Sample count ")+(d.support??"—"));
+      const table=node(node(detail,"div",null,"v-scroll"),"table"),head=node(node(table,"thead"),"tr");
+      for(const title of [tr("후보","Option"),tr("가동(분)","Run (min)"),tr("최고 °C","Peak °C"),tr("출근 °C","Departure °C"),
+        tr("위험도","Risk"),tr("비용(분)","Cost (min)"),tr("판정","Verdict")])node(head,"th",title);
+      const tbody=node(table,"tbody");
+      const buttons=choices.map((c,i)=>{
+        const row=node(tbody,"tr"),btn=node(node(row,"td"),"button",label(c,i));
+        const cost=finite(c.cost)?c.cost:finite(c.risk)&&finite(d.restart_minutes)&&finite(d.penalty)?c.minutes+c.risk*(d.restart_minutes+d.penalty):null;
+        for(const val of [fmt(c.minutes),fmt(c.peak,2),fmt(c.end,2),pct(c.risk),fmt(cost,2),
+          i===chosen?tr("V19 선택","V19 choice"):reason[c.reason]||"—"])node(row,"td",val);
+        btn.onclick=()=>{
+          buttons.forEach((b,j)=>{b.setAttribute("aria-pressed",String(i===j));b.closest("tr").classList.toggle("selected",i===j);});
+          const trace=(Array.isArray(c.trace)?c.trace:[]).filter(p=>finite(p?.[0])&&finite(p?.[1])&&p[0]>=0&&at+p[0]*60<=end+1)
+            .map(([t,v])=>[at+t*60,v]);
+          this.plotV19(plot,actual,trace,edges,d,at,time);
+          note.textContent=label(c,i)+" · "+(trace.length?tr("예측 최저 ","Forecast low ")+fmt(c.low,2)+"°C":
+            tr("저장된 예측 곡선이 없습니다. 표의 요약값을 확인하세요.","No stored forecast trace. See the summary values."));
+        };return btn;
+      });
+      buttons[chosen<0?0:chosen].click();
+    };
+    selector.onchange();
+  }
+
+  // SVG geometry uses only finite measurements, with visible breaks across sensor gaps.
+  // Related: decodeHistory, morning_optimizer.py.
+  plotV19(container,actual,trace,edges,d,at,time) {
+    const start=d.started_at,end=d.deadline,finite=Number.isFinite;
+    const vals=[d.target,d.floor,d.temperature,...actual.map(p=>p[1]),...trace.map(p=>p[1])].filter(finite);
+    container.replaceChildren();if(!vals.length)return;
+    const lo=Math.floor((Math.min(...vals)-.1)*5)/5,hi=Math.ceil((Math.max(...vals)+.1)*5)/5;
+    const x=t=>58+684*(t-start)/(end-start),y=v=>222-180*(v-lo)/(hi-lo);
+    function add(parent,name,attrs,text){
+      const n=document.createElementNS("http://www.w3.org/2000/svg",name);
+      for(const [k,v] of Object.entries(attrs))n.setAttribute(k,v);
+      if(text!=null)n.textContent=text;parent.append(n);return n;
+    }
+    const svg=add(container,"svg",{viewBox:"0 0 790 268",role:"img","aria-label":this.v19Text("실측 및 V19 예측 온도","Measured and V19 temperatures")});
+    const line=(x1,y1,x2,y2,stroke,dash="")=>add(svg,"line",{x1,y1,x2,y2,stroke,"stroke-dasharray":dash});
+    const txt=(x,y,t,anchor="middle")=>add(svg,"text",{x,y,"text-anchor":anchor,fill:"currentColor","font-size":13},t);
+    if(finite(d.target)&&finite(d.floor)&&d.target>d.floor)
+      add(svg,"rect",{x:58,y:y(d.target),width:684,height:y(d.floor)-y(d.target),fill:"#0d9488",opacity:.09});
+    for(let j=0;j<=4;j++){
+      const v=lo+j*(hi-lo)/4;
+      line(58,y(v),742,y(v),"var(--divider-color,#ddd)");txt(49,y(v)+4,v.toFixed(1),"end");
+    }
+    txt(49,24,"°C","end");
+    for(let j=0;j<=6;j++){const t=start+j*(end-start)/6;txt(x(t),254,time(t));}
+    edges.forEach((e,i)=>{
+      if(!e.data.on)return;
+      const next=edges.slice(i+1).find(r=>!r.data.on);
+      add(svg,"circle",{cx:x(Math.max(start,e.at)),cy:231,r:3,fill:"#0d9488"});
+      if(next)add(svg,"rect",{x:x(Math.max(start,e.at)),y:228,width:Math.max(0,x(next.at)-x(Math.max(start,e.at))),height:6,fill:"#0d9488"});
+    });
+    line(x(at),36,x(at),222,"currentColor","3 4");
+    txt(Math.max(115,Math.min(700,x(at))),24,this.v19Text("판단 ","Review ")+time(at));
+    for(const [pts,color,kind] of [[actual,"#1684cd","actual"],[trace,"#d97706","forecast"]]){
+      let path="",last=null;
+      for(const [t,v] of pts){
+        if(!finite(t)||!finite(v)){last=null;continue;}
+        const gap=last===null||(kind==="actual"&&t-last>900);
+        path+=(gap?"M":"L")+x(t)+" "+y(v)+" ";
+        if(gap||kind==="forecast"&&t===pts.at(-1)[0])add(svg,"circle",{cx:x(t),cy:y(v),r:3,fill:color});
+        last=t;
+      }
+      if(path)add(svg,"path",{d:path,stroke:color,fill:"none","stroke-width":3,"stroke-dasharray":kind==="forecast"?"7 4":"","data-series":kind});
+    }
   }
 
   syncHistory() {

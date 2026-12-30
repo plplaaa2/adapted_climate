@@ -618,6 +618,36 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
             return [json.loads(row[0]) for row in rows]
 
     # Pair confirmed heating with its own measured cooling. Related: departure_cooling.py.
+    # Independent pre-ON snapshot for shadow comparisons. Never update model inputs.
+    # Related: morning_optimizer.py, runtime.py, curve_history_query.py.
+    def _read_v19_snapshot(self, cutoff):
+        cycles = self._read_cycles_sync(400, None, True, 0, None)["cycles"]
+        holds = self._read_heating_holds_sync(200, 0, None)["rows"]
+        events = []
+        with closing(sqlite3.connect(self.path.resolve().as_uri()+"?mode=ro", uri=True, timeout=2)) as conn:
+            for at, payload in conn.execute(
+                    "SELECT recorded_at,payload FROM operation_history WHERE kind='cooling_prediction' "
+                    "AND recorded_at<? ORDER BY recorded_at DESC LIMIT 10", (cutoff,)):
+                data = json.loads(payload)
+                if isinstance(data, dict) and data.get("status") == "ready" and data.get("trajectory"):
+                    events.append(dict(kind="cooling_prediction", at=at, data=data))
+        for c in cycles:
+            analysis = c.get("analysis") or {}
+            c["analysis"] = {k: analysis[k] for k in ("learning", "start_trace") if k in analysis}
+        return cycles, holds, events
+
+    async def v19_snapshot(self, cutoff):
+        # Hold refresh replaces the list on reload, completion, cleanup and reset.
+        generation = self.morning_holds
+        cache = getattr(self, "_v19_cache", None)
+        if cache and cache[0] is generation and cache[1] == cutoff:
+            return cache[2]
+        data = await asyncio.to_thread(self._read_v19_snapshot, cutoff)
+        if generation is not self.morning_holds:
+            return None
+        self._v19_cache = (generation, cutoff, data)
+        return data
+
     def _read_morning_holds(self):
         with closing(self._connect()) as conn:
             rows = conn.execute("""SELECT h.payload,w.start_temperature,w.off_temperature,
