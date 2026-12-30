@@ -69,6 +69,9 @@ export default {
   "일반 난방": "Regular heating",
   "예측 시작 난방": "Predictive start heating",
   "냉각": "Cooling",
+  // Distinguish the two cooling histories. Related: panel.js cycleKind.
+  "난방 냉각": "Post-heating cooling",
+  "자연냉각": "Natural cooling",
   "예정 종료": "Scheduled stop",
   "기준 실내온도": "Indoor temperature",
   "최종 예상 Peak": "Predicted peak",

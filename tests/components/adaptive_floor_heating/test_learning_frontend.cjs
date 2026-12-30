@@ -112,7 +112,9 @@ const assert=require("node:assert/strict");const path=require("node:path");
       await page.screenshot({path:process.argv[3]+".dark.png",fullPage:true,animations:"disabled"});
       await panel.evaluate((el,style)=>{el.style.cssText=style;el.hass=window.hass;},original);
     }
-    assert.deepEqual(await panel.locator(".analysis-stat").evaluateAll(options=>options.map(option=>option.dataset.kind)),["WARM_HEATING","PREDICTIVE_WARM_HEATING","COOLING","SOLAR_GAIN","SUNRISE_HEATING"]);
+    // Keep post-heat and natural cooling adjacent. Related: panel.js cycleKind.
+    assert.deepEqual(await panel.locator(".analysis-stat").evaluateAll(options=>options.map(option=>option.dataset.kind)),["WARM_HEATING","PREDICTIVE_WARM_HEATING","COOLING","NATURAL_COOLING","SOLAR_GAIN","SUNRISE_HEATING"]);
+    assert.deepEqual((await panel.locator(".analysis-stat b").allTextContents()).slice(2,4),["난방 냉각","자연냉각"]);
     await page.evaluate(() => {
       const current = window.data.curves.WARM_HEATING.current;
       window.panel.learningData.curves.SOLAR_GAIN = {current, long_term:[], accepted:3};
@@ -124,6 +126,7 @@ const assert=require("node:assert/strict");const path=require("node:path");
     await panel.locator('.analysis-stat[data-kind="SUNRISE_HEATING"]').click();
     assert.match(await card.locator(".sunrise-learning-samples").textContent(), /유효 가동 표본 4.*유효 잔열 표본 2 \/ 10/);
     await panel.locator('.analysis-stat[data-kind="COOLING"]').click();
+    assert.match(await card.locator("h2").textContent(),/난방 냉각/);
     assert.equal(await card.locator("[data-learning-point^='current:']").count(),0);
     assert.equal(await card.locator("[data-learning-point^='long_term:']").count(),2);
     assert.match(await card.locator("svg").textContent(),/최고점부터/);

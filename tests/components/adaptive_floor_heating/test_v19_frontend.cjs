@@ -46,6 +46,16 @@ const path=require("node:path");
     await page.waitForFunction(()=>window.panel.v19Id);
     const root=page.locator(".v19");
     await page.locator("#tab-prediction").click();
+    // Use the prediction palette and header actions in both themes. Related: panel.js.
+    for(const dark of [true,false]){
+      assert.ok(await root.evaluate((card,dark)=>{
+        const tab=card.closest("#prediction");
+        tab.classList.toggle("dark",dark);
+        const style=getComputedStyle(card),icon=getComputedStyle(card.querySelector("h2"),"::after");
+        return style.getPropertyValue("--accent")===getComputedStyle(tab.querySelector("[data-direction=on]")).getPropertyValue("--accent")
+          && icon.maskImage!=="none" && !!card.querySelector(".graph-heading .v-load");
+      },dark));
+    }
     await root.locator("input").fill("2025-12-27");
     await root.locator(".v-load").click();
     await root.locator("tbody").waitFor({timeout:4000});
