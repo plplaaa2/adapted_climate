@@ -74,47 +74,39 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
         r._runtime_off_planned_at = now
         run, stop = Decision(True, "HEATING"), Decision(False, "PREDICTIVE_OFF")
 
-        def predict(*args):
-            r.off_prediction = {"predicted_peak": 23.5}
-            r.hybrid_control_support = {"early_minimum_minutes": 25}
-            return stop
+        r.controller.prediction_on = False
+        r.controller.settings = replace(r.controller.settings, hot_tolerance=.5, cold_tolerance=.5)
+        self.store.model.peak_delay["WARM_HEATING"] = (20, 5)
+        self.store.model.load_runtime_samples([(25, .8), (30, 1.), (40, 1.4)]*5)
+        self.store.model.buckets["COOLING"].update({i: (-.055, 5) for i in range(21)})
+        r.morning_plan.update(priority="automatic", live_peak=23.5)
+        r.hybrid_control_support = {"early_minimum_minutes": 25}
+        r.off_prediction = {"predicted_peak": 23.5}
 
-        predict()
-        identity = r._v19_review(stop, now, wall, cycle)[3]
-        r._v19_ready = identity, self.store.morning_holds, object()
-        apply = lambda: r._apply_v19(run, stop, now, wall, cycle)[0]
-        with patch.object(mo, "compare", return_value=dict(action="extend", extra=.4, minutes=40)) as compare:
-            self.assertEqual(apply(), stop)  # inherited ON
-            r._v19_boot = wall-1900
-            r.morning_plan["kind"] = "holiday"
-            self.assertEqual(apply(), stop)
-            r.morning_plan["kind"] = "workday"
-            r._sensor_misses[r.sensor] = 1
-            self.assertEqual(apply(), stop)
-            r._sensor_misses.clear()
+        def apply():
+            return r._live_morning_off(run, stop, now, wall, cycle)
+
+        r.morning_plan["kind"] = "holiday"
+        self.assertEqual(apply(), stop)
+        r.morning_plan["kind"] = "workday"
+        r._sensor_misses[r.sensor] = 1
+        self.assertEqual(apply(), stop)
+        r._sensor_misses.clear()
+        self.assertEqual(r._live_morning_off(stop, stop, now, wall, cycle), stop)
+        r._maximum_on_deadline = now+1800
+        with patch.object(mo, "compare", return_value=dict(action="shorten", applied=False)) as compare:
+            grant = apply()
+            self.assertTrue(grant.heating)
+            self.assertAlmostEqual(grant.deadline-now, 118)
+            self.assertEqual(apply().deadline, grant.deadline)
             self.assertFalse(compare.called)
-            r._maximum_on_deadline = now+60
-            self.assertEqual(apply(), stop)
-            r._maximum_on_deadline = now+1800
-            compare.return_value = dict(action="shorten")
-            self.assertEqual(r._apply_v19(run, run, now, wall, cycle)[0], stop)
-            compare.return_value = dict(action="extend", extra=.4, minutes=40)
-            with patch.object(r, "_morning_plan", return_value=r.morning_plan), \
-                 patch.object(r, "_safe_model_prediction", side_effect=predict), \
-                 patch.object(r.controller, "decide", return_value=run), \
-                 patch.object(r.actuator, "request") as request:
-                r.evaluate()
-                self.assertTrue(request.call_args.args[0])
-                until = r.decision.deadline
-                self.assertAlmostEqual(until, now+600)
-                self.assertEqual(apply().deadline, until)
-                self.assertEqual(r._apply_v19(run, stop, until, wall+600, cycle)[0], stop)
-                self.assertEqual(apply(), stop)
-                r.evaluate()
-                self.assertFalse(request.call_args.args[0])
-                await asyncio.gather(*tuple(r._curve_tasks))
+            r._record_v19(grant, now, wall, cycle)
+            self.assertEqual(r._live_morning_off(run, stop, grant.deadline, wall+118, cycle), stop)
+            await asyncio.gather(*tuple(r._curve_tasks))
         events = await self.store.read_operation_history(wall-1, wall+60)
-        self.assertTrue(any(e["kind"] == "morning_v19" and e["data"]["applied"] for e in events))
+        record = next(e["data"] for e in events if e["kind"] == "morning_v19")
+        self.assertFalse(record["applied"])
+        self.assertEqual(record["simulation"]["seconds"], 118)
 
     async def asyncSetUp(self):
         folder = tempfile.TemporaryDirectory()

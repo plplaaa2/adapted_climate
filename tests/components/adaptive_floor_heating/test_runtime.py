@@ -3590,7 +3590,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(r._apply_curve_prediction(Decision(True, "HEATING"), now+90).heating)
             r.runtime_off_plan = plan = initial
             r._runtime_off_planned_at = now
-            for step, (offset, goal, total) in enumerate([(0, 23.2, 51), (300, 23.1, 52), (360, 23.1, 52)]):
+            for step, offset in enumerate((0, 300, 360)):
                 clock.return_value = wall + offset
                 r.morning_plan = dict(kind="workday", status="ready", deadline=wall+3000)
                 r.temperature_last_reported = datetime.fromtimestamp(wall+offset, UTC)
@@ -3601,11 +3601,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     forecast["predicted_peak"] = 23.2
                 result = r._apply_curve_prediction(Decision(True, "HEATING"), now+offset)
                 support = r.hybrid_control_support
-                self.assertEqual(support.get("workday_target"), goal)
-                self.assertAlmostEqual(plan["planned_minutes"], total)
+                self.assertNotIn("workday_target", support)
+                self.assertEqual(plan["planned_minutes"], 51)
                 self.assertTrue(_valid_off_control(support))
                 self.assertIsNotNone(_decode_runtime_off_plan(plan))
-                self.assertEqual(result.heating, step < 2)
+                self.assertEqual(result.heating, step == 0)
         r.curve_store = None
 
     # Exercise fresh inverse grants and bounded fallback. Related: predictive_off_control.py, storage.py.
@@ -4019,6 +4019,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.workday_sensor, r.departure_time = "binary_sensor.today", clock(8)
         r.automatic_saving = True
         model = CurveStandards()
+        model.peak_delay.update(WARM_HEATING=(20, 4), PREDICTIVE_WARM_HEATING=(20, 4))
+        model.buckets["COOLING"].update({i: (-.01, 4) for i in range(60)})
         model.load_runtime_samples([(15, .3), (30, .7), (35, .8)] * 4)
         holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.2,
                       lag=60, outdoor=4, cooling={}, target_temperature=23,
@@ -4041,7 +4043,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                   patch.object(r, "_hybrid_peak", return_value=(forecast, 3)),
                   patch.object(r, "_morning_cutoff", wraps=r._morning_cutoff) as cutoff):
                 if validation != "normal":
-                    patcher = patch("custom_components.adaptive_floor_heating.predictive_off_control.last_run",
+                    patcher = patch("custom_components.adaptive_floor_heating.morning_live.simulate",
                                     **({"side_effect": ValueError("review unavailable")} if validation == "error"
                                        else {"return_value": None}))
                     with patcher as validation_result:
@@ -4049,11 +4051,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                         self.assertGreater(validation_result.call_count, 0)
                 else:
                     self.write("sensor.room", str(temperature))
-                self.assertIn("review", r.morning_plan)
+                self.assertNotIn("review", r.morning_plan)
                 self.assertEqual(r._predictive_off_target(), 23.5)
                 self.assertEqual(r.decision.state, expected)
                 if expected == "PREDICTIVE_OFF" and forecast is not None:
-                    self.assertGreater(cutoff.call_count, 0)
+                    cutoff.assert_not_called()
                     self.assertEqual(r.morning_plan["status"], "saving_off")
                     self.assertEqual(r._predictive_stop.target, 23)
                     self.confirm_commands = False
@@ -4084,7 +4086,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "missing_forecast": {},
             "rejected_cooling": dict(forecast={"predicted_peak": 23.2}, validation="reject"),
             "review_error": dict(forecast={"predicted_peak": 23.2}, validation="error"),
-            "before_review": dict(forecast={"predicted_peak": 23.2}, elapsed=15),
+            "before_review": dict(forecast={"predicted_peak": 23.2}, elapsed=10),
             "minimum_on": dict(forecast={"predicted_peak": 23.2}, minimum_on=1801),
             "ordinary_minimum_on": dict(temperature=23.5, minimum_on=1801, expected="WAIT_MIN_ON"),
             "existing_reservation": dict(planned=40),
@@ -4111,6 +4113,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.sunrise_enabled = True
         r.automatic_saving = True
         model = CurveStandards()
+        model.peak_delay.update(WARM_HEATING=(20, 4), PREDICTIVE_WARM_HEATING=(20, 4))
+        model.buckets["COOLING"].update({i: (-.01, 4) for i in range(60)})
         model.load_runtime_samples([(15, .3), (30, .7), (35, .8)] * 4)
         holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.2,
                       lag=60, outdoor=4, cooling={}, target_temperature=23,
@@ -4128,8 +4132,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 r.departure_time = clock(8)
                 r.evaluate()
                 self.assertEqual(r.morning_plan["priority"], "automatic")
-                self.assertAlmostEqual(r.morning_plan["review"]["minutes"], 30)
-                self.assertEqual(r.morning_plan["review"]["required_peak"], 23.2)
+                self.assertNotIn("review", r.morning_plan)
                 self.assertNotIn("decision_target", r.morning_plan)
                 self.assertEqual(r._predictive_off_target(), 23.5)
                 current.return_value += 1800
@@ -4169,6 +4172,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.sunrise_enabled = True
         r.automatic_saving = True
         model = CurveStandards()
+        model.peak_delay.update(WARM_HEATING=(20, 4), PREDICTIVE_WARM_HEATING=(20, 4))
+        model.buckets["COOLING"].update({i: (-.01, 4) for i in range(60)})
         model.load_runtime_samples([(20, .5), (40, 1)] * 5)
         holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.5,
                       lag=90, outdoor=4, cooling={}, target_temperature=23,
@@ -4226,6 +4231,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r._solar_sunrise = wall - 2700
         days = [r._solar_sunrise-i*86400 for i in range(1, 4)]
         model = CurveStandards()
+        model.peak_delay.update(WARM_HEATING=(20, 4), PREDICTIVE_WARM_HEATING=(20, 4))
+        model.buckets["COOLING"].update({i: (-.01, 4) for i in range(60)})
         model.load_runtime_samples([(25, .9), (30, 1.2), (35, 1.6)] * 4)
         model.peak_samples = [sample(22, 22.8, 23.2, m, 4, wall-86400-i)
                               for i, m in enumerate((25, 27, 33, 35))]
@@ -4287,7 +4294,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "cloudy_holiday": dict(day="off", weather="cloudy"),
         })
 
-    async def test_morning_off_reduces_final_run_only_with_matching_history(self):
+    async def test_morning_off_overrides_ordinary_extension_with_live_cooling(self):
         import time
         from datetime import time as clock
         from custom_components.adaptive_floor_heating.controller import Decision
@@ -4300,6 +4307,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.actuator.observed = True
         r.actuator.changed_at = now - 1800
         model = CurveStandards()
+        model.peak_delay.update(WARM_HEATING=(20, 4), PREDICTIVE_WARM_HEATING=(20, 4))
+        model.buckets["COOLING"].update({i: (-.01, 4) for i in range(60)})
         model.load_runtime_samples([(25, .9), (30, 1.2), (35, 1.6)] * 4)
         r.curve_store = SimpleNamespace(model=model, morning_holds=[])
         r.prediction_mode = "balanced"
@@ -4329,7 +4338,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(request.call_args.args[0])
             self.assertEqual(r.morning_plan["status"], "saving_off")
             self.assertEqual(r._predictive_stop.target, 23.0)
-            self.assertNotIn("extension_minutes", r.runtime_off_plan)
+            self.assertEqual(r.runtime_off_plan["extension_minutes"], 5)
+            self.assertEqual(r.morning_plan["simulation"]["reason"], "covered")
         r.curve_store = None
 
     async def test_hybrid_can_advance_supported_plan_at_auto_peak_target(self):

@@ -4642,10 +4642,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         const day = {workday:"출근일", holiday:"휴일"}[plan.kind] || "";
         const detail = {unknown_day:"일정 확인 불가",solar_unavailable:"자연 상승 근거 부족",
           ready:"기준 시각",ended:"시간 종료",deferred:"예측 ON 보류",normal_start:"기존 예측 ON",
-          disabled:"아침 절약 꺼짐",daylight:"일출 절약 적용 중",saving_off:"마지막 난방 단축"}[plan.status];
+          disabled:"아침 절약 꺼짐",daylight:"일출 절약 적용 중",saving_off:"아침 절약 정지"}[plan.status];
+        const sim = plan.simulation;
         const schedule = detail ? [day, detail, plan.local_time,
           plan.priority === "automatic" ? "아침 절약" : "",
           Number.isFinite(plan.decision_target) ? `목표 최고온도 ${plan.decision_target.toFixed(1)}°C` : "",
+          sim ? `지금 정지 시 최고 ${sim.peak.toFixed(2)}°C (${sim.delay.toFixed(1)}분 후) · 출근 ${sim.departure.toFixed(2)}°C` : "",
+          sim?.review_seconds ? `${Math.ceil(sim.review_seconds)}초 후 재평가` : "",
           plan.review ? `총 ${plan.review.minutes.toFixed(1)}분에 정지 재검토` : "",
           Number.isFinite(plan.minimum) ? `예상 최저 ${plan.minimum.toFixed(2)}°C` : ""].filter(Boolean).join(" · ") : "관찰 전용";
         departure.querySelector(".departure-status").textContent =
