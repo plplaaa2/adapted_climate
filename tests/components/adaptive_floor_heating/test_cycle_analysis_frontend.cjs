@@ -235,7 +235,9 @@ const assert=require("node:assert/strict"),path=require("node:path"),fs=require(
     assert.equal(events[1].data.request.feedback.corrected_minimum,22.3);
     assert.equal(events[2].data.start_result.start_feedback.status,"saving");
     assert.equal(events[2].data.start_result.minimum_comparison.baseline_error,null);
-    assert.equal(await analysis.locator(".analysis-stat").count(),5);
+    // Include the pre-ON selector without adding a learned model. Related: panel.js drawCycleAnalysis.
+    assert.equal(await analysis.locator(".analysis-stat").count(),6);
+    assert.equal(await panel.locator(".accepted-counts dt").count(),5);
     // Verify the selected type drives history. Related: frontend/panel.js.
     assert.equal(await analysis.locator(".analysis-record").count(),3);
     assert.match(await analysis.locator(".analysis-stat").first().textContent(),/학습 반영 1회제외 2회/);

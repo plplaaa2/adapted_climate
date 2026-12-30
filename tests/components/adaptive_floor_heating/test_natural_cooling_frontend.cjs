@@ -23,6 +23,7 @@ const assert=require("node:assert/strict"),path=require("node:path");
         if(q.type==="history/history_during_period")return {};
         if(q.type==="adaptive_floor_heating/curve_memory")return {status:"ready",curves:{}};
         if(q.type==="adaptive_floor_heating/cooling_chart")return {status:"unavailable"};
+        if(q.curve_type==="NATURAL_COOLING")window.invalidCurve=true;
         if(q.natural_cooling){
           window.calls.push(q);
           if(window.fail)throw Error("storage unavailable");
@@ -39,39 +40,75 @@ const assert=require("node:assert/strict"),path=require("node:path");
     await page.waitForFunction(()=>window.panel.naturalStatus==="ready");
     const panel=page.locator("adaptive-floor-heating-panel");
     await panel.locator("#tab-learning").click();
-    const card=panel.locator(".natural-cooling");
-    assert.equal(await card.locator("details").count(),30);
-    assert.match(await card.textContent(),/저장 전용.*예측·학습에 사용하지 않음/);
+    // Select a stored observation in the common chart/list/detail workspace. Related: panel.js.
+    const card=panel.locator("#learning"),natural=card.locator('[data-kind="NATURAL_COOLING"]');
+    const records=card.locator(".analysis-record"),detail=card.locator(".analysis-detail");
+    assert.equal(await panel.locator(".natural-cooling").count(),0);
+    assert.match(await natural.textContent(),/자연냉각수집 31건수집 전용/);
+    await natural.click();
+    assert.equal(await records.count(),30);
+    assert.equal(await card.locator(".analysis-filters").isVisible(),false);
+    assert.equal(await card.locator(".learning-metrics").isVisible(),false);
+    assert.match(await card.textContent(),/수집 전용.*예측·학습에 사용하지 않음/);
     assert.match(await card.textContent(),/온전한 1시간.*기존 난방 후 관측과 겹치는 구간 제외/);
-    await card.locator("summary").first().click();
-    assert.match(await card.locator("details").first().textContent(),/온도 누락·관측 공백.*온도 반등/);
-    assert.equal(await card.locator("details").first().locator("table tr").count(),14);
-    assert.equal(await card.locator("details").first().locator("svg path").getAttribute("d").then(s=>(s.match(/M/g)||[]).length),2);
+    assert.match(await detail.textContent(),/온도 누락·관측 공백.*온도 반등/);
+    await detail.locator("summary").click();
+    assert.equal(await detail.locator("table tr").count(),14);
+    const segments=()=>card.locator('[data-learning-series="observed"]').getAttribute("d").then(s=>(s.match(/M/g)||[]).length);
+    assert.equal(await segments(),2);
+    await records.nth(1).click();
+    assert.equal(await segments(),1);
+    assert.match(await detail.textContent(),/수집 완료/);
+    if(process.argv[3])await card.screenshot({path:process.argv[3],style:"header{position:static!important}"});
+    // Preserve the selected observation and its expanded evidence across same-room refreshes. Related: panel.js.
+    await records.nth(18).click();
+    assert.ok(await card.locator(".analysis-list").evaluate(list=>list.scrollTop>0));
+    await detail.locator("summary").click();
+    await page.evaluate(()=>window.panel.loadNaturalCooling(true));
+    assert.equal(await records.nth(18).getAttribute("aria-pressed"),"true");
+    assert.equal(await detail.locator("details").evaluate(node=>node.open),true);
+    assert.ok(await card.locator(".analysis-list").evaluate(list=>list.scrollTop>0));
+    await card.locator('[data-kind="COOLING"]').click();
+    assert.equal(await card.locator(".analysis-filters").isVisible(),true);
+    assert.equal(await card.locator('[data-learning-series="observed"]').count(),0);
+    await natural.click();
     await card.getByRole("button",{name:"다음",exact:true}).click();
     await page.waitForFunction(()=>window.panel.naturalOffset===30&&window.panel.naturalStatus==="ready");
-    assert.equal(await card.locator("details").count(),1);
+    assert.equal(await records.count(),1);
+    assert.equal(await records.first().getAttribute("data-cycle-key"),"natural-30");
     assert.equal(await page.evaluate(()=>window.calls.at(-1).snapshot),31);
     await panel.locator(".learning-download").click();
     await page.waitForFunction(()=>window.exports.length===1);
     assert.equal(await page.evaluate(()=>window.exports[0].data.natural_cooling.records.length),31);
     assert.equal(await page.evaluate(()=>window.exports[0].data.natural_cooling.prediction_applied),false);
-    await page.evaluate(()=>{window.hass.language="en";window.hass.config.unit_system.temperature="°F";window.panel.drawNaturalCooling();});
+    const copy=require("node:fs").readFileSync(path.resolve(__dirname,"../../../custom_components/adaptive_floor_heating/frontend/panel.en.js"),"utf8");
+    await page.addScriptTag({content:copy.replace("export default","window.panel.panelEnglishCopy =")});
+    await page.evaluate(async()=>{
+      window.hass.language="en";window.hass.config.unit_system.temperature="°F";
+      await window.panel.syncPanelLanguage();window.panel.drawCycleAnalysis();
+    });
+    assert.match(await natural.textContent(),/Natural coolingCollected 31Collection only/);
+    assert.equal(await card.locator('[data-kind="COOLING"] b').textContent(),"Post-heating cooling");
     assert.match(await card.textContent(),/Not used for prediction/);
-    await card.locator("summary").first().click();
+    await detail.locator("summary").click();
     assert.match(await card.textContent(),/32.00 °F/);
-    for(const width of [1200,390]){
+    for(const width of [1200,920,390,360]){
       await page.setViewportSize({width,height:1000});
-      assert.ok(await card.evaluate(e=>e.getBoundingClientRect().width<=innerWidth));
+      await page.waitForFunction(inline=>window.panel.shadowRoot.querySelector(".analysis-detail").classList.contains("inline-detail")===inline,width<900);
+      assert.ok(await card.evaluate(e=>e.scrollWidth<=e.clientWidth+2));
     }
     await page.evaluate(()=>{window.fail=true;window.panel.loadNaturalCooling(true);});
     await page.waitForFunction(()=>window.panel.naturalStatus==="error");
     assert.match(await card.textContent(),/Could not read/);
-    await page.evaluate(()=>{window.fail=false;window.hold=true;window.panel.loadNaturalCooling(true);});
+    await page.evaluate(()=>{window.fail=false;window.hold=true;});
+    await panel.locator(".analysis-refresh").click();
     await page.waitForFunction(()=>window.pending.length===1);
     await page.evaluate(()=>{window.hold=false;window.panel.selectedEntry="other";window.panel.renderState();});
     await page.waitForFunction(()=>window.panel.naturalStatus==="ready"&&window.panel.naturalData.total===0);
     await page.evaluate(()=>window.pending.shift()({status:"ready",records:window.rows,total:31,snapshot:31}));
-    assert.equal(await card.locator("details").count(),0);
+    assert.equal(await records.count(),0);
+    assert.equal(await detail.isVisible(),false);
+    assert.equal(await page.evaluate(()=>!!window.invalidCurve),false);
     // The new option is bounded in the browser as well as on the server. Related: config_flow.py.
     await page.evaluate(()=>{
       const root=document.createElement("div");root.className="natural-options-test";window.panel.shadowRoot.append(root);
