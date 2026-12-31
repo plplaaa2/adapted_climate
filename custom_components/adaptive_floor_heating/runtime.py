@@ -1123,6 +1123,11 @@ class HeatingRuntime(PredictiveOffControl):
                     # Capture overlap before switch() closes or replaces the old cooling cycle.
                     # Related: natural_cooling.py, curve_tracker.py.
                     natural_post_heat = self._natural_cooling_overlap()
+                    # Close ON bins with held samples, then share the confirmed OFF baseline with both observers.
+                    # Related: curve_tracker.py switch/advance, history.py observe_heater and residual learning.
+                    if aggregate is False and self.curve_tracker.heater is True:
+                        self.curve_tracker.advance(wall_now)
+                        self.curve_tracker.temperature = temperature
                     self.curve_tracker.switch(
                         aggregate, wall_now, start_reason=start_reason,
                         off_reason=off_reason, mode=self.prediction_mode.upper(),
@@ -2569,9 +2574,9 @@ class HeatingRuntime(PredictiveOffControl):
         if self._recovery_overrides and decision.heating:
             decision = Decision(False, "IDLE")
         maximum_on_deadline = self._maximum_on_deadline
-        if ((decision.heating or (self.climate_targets is not None and self.actuator.busy
-                                  and "overheat" in self.controller.faults))
-                and self.actuator.observed is True
+        # A confirmed ON at the hard limit always supplies the protective OFF, even after another stop.
+        # Related: actuator.py request, final Climate buffer gate and test_runtime.py maximum-priority cases.
+        if (self.actuator.observed is True
                 and maximum_on_deadline is not None and now >= maximum_on_deadline):
             self._runtime_limit_stop_pending = True
             decision = Decision(False, "MAXIMUM_RUNTIME_LIMIT")
@@ -2614,6 +2619,19 @@ class HeatingRuntime(PredictiveOffControl):
                     if forecast is not None:
                         frozen["diagnostic_forecast"] = {"predicted_peak": forecast["predicted_peak"],
                             "generated_at": wall_now, "target": stop_target, "source": "stop_decision"}
+                # Freeze schedule evidence independently of the Peak model and OFF confirmation delay.
+                # Related: storage.py _valid_off_control, frontend/panel.js stopPlans.
+                if self.runtime_off_plan:
+                    plan = self.runtime_off_plan
+                    end, extension = plan.get("planned_off_at"), plan.get("extension_minutes", 0)
+                    # Optional display evidence must not block a stop for incomplete legacy plans.
+                    if (type(end) in (int, float) and 0 <= end <= 253402300799
+                            and type(extension) in (int, float) and 0 <= extension <= 720
+                            and end >= extension * 60):
+                        frozen["off_control"].update(
+                            decision_at=wall_now, planned_off_at=end,
+                            initial_off_at=end - extension * 60,
+                        )
                 history = self._extension_history.snapshot(cycle.id)
                 if history is not None:
                     frozen["off_control"]["extension_history"] = history
@@ -2746,8 +2764,9 @@ class HeatingRuntime(PredictiveOffControl):
             )
         if decision.deadline is not None:
             deadlines.append(decision.deadline)
-        if ((decision.heating or (self.climate_targets is not None and self.actuator.busy
-                                  and self.actuator.observed is True))
+        # Schedule the hard limit while heat is confirmed, including a buffered ordinary OFF.
+        # Related: final maximum-runtime override above and test_runtime.py exact-deadline regression.
+        if (self.actuator.observed is True
                 and maximum_on_deadline is not None and now < maximum_on_deadline):
             deadlines.append(maximum_on_deadline)
         if (self.controller.mode != "off" and decision.state == "HEATING"
@@ -3002,8 +3021,21 @@ class HeatingRuntime(PredictiveOffControl):
 
 
     def _read_current_temperature(self, now: float, *, learn: bool = True) -> None:
-        """Update the shared sensor snapshot on the 5-minute or startup fast-retry cadence."""
+        """Sample learning on its cadence and refresh ON control from newer HA reports."""
         if now < self._next_sensor_check:
+            # Use new HA reports for ON stop decisions without adding learning samples or moving timers.
+            # Related: predictive_off_control.py _hybrid_peak, test_runtime.py.
+            if self.actuator.observed is True and self._startup_sensor_ready:
+                indoor = self.hass.states.get(self.sensor)
+                reported = getattr(indoor, "last_reported", None)
+                temperature = self._temperature(indoor)
+                if (temperature is not None and isinstance(reported, datetime)
+                        and (self.temperature_last_reported is None or reported > self.temperature_last_reported)):
+                    self.temperature_last_reported = reported
+                    self._sensor_samples[self.sensor] = indoor
+                    self._last_valid_temperature = temperature
+                    self._last_valid_temperature_at = round(time.time(), 1)
+                    self.controller.report_temperature(temperature, now)
             if self.controller.temperature is not None and self.controller.last_report is not None:
                 self.controller.last_report = now
                 if (self._learning_outage_deadline is None

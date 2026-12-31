@@ -2543,6 +2543,11 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       metric(tr("공통곡선 누적 연장","Curve extension"),minutes(Number(plan.common_extension.toFixed(2))));
       if(Number.isFinite(plan.common_gap))metric(tr("연장 판단 당시 부족분","Lag at extension"),fmt(plan.common_gap));
     }
+    // Retain separate measured segments after a restart without connecting missing observations.
+    // Related: curve_api.py _heating_rises and test_learning_frontend.cjs.
+    if(live.some(value=>!Number.isFinite(value)))notice.textContent=tr(
+      "누락된 관측 구간은 선을 연결하지 않고 표시합니다.",
+      "Missing observation intervals are shown as breaks in the line.");
     if(!rows.length && !live.length)return;
     const series=[
       [tr("공통곡선","Common curve"),"var(--primary-color,#0288d1)",rows.map(p=>[p.index,p.rise])],
@@ -4100,10 +4105,23 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     for (const record of records.values()) {
       const decision = record.decision_forecast?.generated_at;
       const control = record.off_control;
-      if (Number.isFinite(decision) && record.off_at*1000 >= this.historyStart && record.off_at*1000 <= this.historyEnd && Number.isFinite(record.advance_minutes) && Number.isFinite(control?.planned_minutes)) {
-        add(decision + record.advance_minutes*60, control.extension_minutes ?? 0, false,
-          control.action === "early_off" ? record.off_at : null);
+      if (!(record.off_at*1000 >= this.historyStart && record.off_at*1000 <= this.historyEnd)) continue;
+      // Prefer frozen deadlines; legacy extension reviews contain independently timestamped plans.
+      // Never anchor a reservation to delayed OFF confirmation. Related: runtime.py, storage.py.
+      let end=control?.planned_off_at, extra=control?.extension_minutes ?? 0;
+      if(!Number.isFinite(end) && Number.isFinite(decision) && Number.isFinite(record.advance_minutes)
+          && Number.isFinite(control?.planned_minutes))end=decision+record.advance_minutes*60;
+      if(!Number.isFinite(end)){
+        const reviews=control?.extension_history?.reviews;
+        const review=Array.isArray(reviews)?[...reviews].reverse().find(row=>
+          Number.isFinite(row.at) && row.at<=record.off_at && Number.isFinite(row.deadline_after)
+          && Number.isFinite(row.planned_minutes) && row.planned_minutes===control.planned_minutes):null;
+        if(review){end=review.deadline_after;extra=review.extension_minutes ?? extra;}
       }
+      if(Number.isFinite(control?.initial_off_at) && Number.isFinite(end))extra=(end-control.initial_off_at)/60;
+      // Confirmed OFF may precede the reservation through the thermostat as well as predictive control.
+      // Related: runtime.py frozen off_control and test_history_frontend.cjs future deadline coverage.
+      add(end,extra,false,record.off_at);
     }
     const plan = attrs.runtime_off_plan ?? (attrs.heating_prediction_info?.model === "runtime" ? attrs.heating_prediction_info : null);
     if (heating && plan) add(plan.planned_off_at, plan.extension_minutes ?? 0, true);

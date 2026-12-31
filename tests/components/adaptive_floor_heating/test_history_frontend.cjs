@@ -286,6 +286,55 @@ const path = require("node:path");
       return plan.final===(decision+120)*1000 && plan.final-plan.initial===180000;
     }),true);
     // Confirm actual OFF timing and localized labels. Related: panel.js stopPlans and drawStopPlans.
+    // Runtime stops have no hybrid decision_forecast; keep both deadlines across delayed confirmation.
+    // Related: runtime.py frozen off_control and storage.py _valid_off_control.
+    const runtimeSchedules=await page.evaluate(()=>{
+      const p=window.panel,end=p.historyEnd/1000-1200;
+      const control={action:"plan_off",planned_minutes:62.7,extension_minutes:7.7,
+        decision_at:end,initial_off_at:end-462,planned_off_at:end};
+      const record={off_at:end+60,off_control:control};
+      const frozen=p.stopPlans({last_off_prediction:record},false);
+      const legacy={...record,off_control:{action:"plan_off",planned_minutes:62.7,extension_minutes:7.7,
+        extension_history:{reviews:[{at:end,deadline_after:end,planned_minutes:62.7,extension_minutes:7.7},
+          {at:end+120,deadline_after:end+1000,planned_minutes:62.7}]}}};
+      const recovered=p.stopPlans({last_off_prediction:legacy},false);
+      const unknown=p.stopPlans({last_off_prediction:{off_at:end+60,advance_minutes:0,
+        off_control:{action:"plan_off",planned_minutes:62.7}}},false);
+      return {frozen,recovered,unknown,end};
+    });
+    for(const plans of [runtimeSchedules.frozen,runtimeSchedules.recovered]){
+      assert.equal(plans.length,1);
+      assert.equal(plans[0].final,runtimeSchedules.end*1000);
+      assert.equal(plans[0].initial,(runtimeSchedules.end-462)*1000);
+      assert.equal(plans[0].early,null);
+    }
+    assert.deepEqual(runtimeSchedules.unknown,[]);
+    // A thermostat stop can precede both stored deadlines, beyond the current history range.
+    // Keep actual OFF separate from frozen initial/final reservations on desktop and mobile.
+    for(const width of [1024,390]){
+      await page.setViewportSize({width,height:1200});
+      const futurePlans=await page.evaluate(()=>{
+        const p=window.panel,state=p.selectedState(),attrs=state.attributes,events=p.operationEvents;
+        const off=p.historyEnd/1000-10;
+        state.attributes={...attrs,heater_confirmed_on:false,runtime_off_plan:null,
+          last_off_prediction:{off_at:off,off_control:{action:"base_control",planned_minutes:null,
+            decision_at:off-1,initial_off_at:off+300,planned_off_at:off+600}}};
+        p.operationEvents=[];
+        p.drawHistory();
+        const chart=p.shadowRoot.querySelector("#dashboard .history-chart");
+        const counts=Object.fromEntries(["initial-stop-plan","revised-stop-plan","early-stop"].map(name=>
+          [name,chart.querySelectorAll('[data-series="'+name+'"]').length]));
+        const early=chart.querySelector('[data-series="early-stop"]');
+        const final=chart.querySelector('[data-series="revised-stop-plan"]');
+        const result={counts,off:early?Number(early.dataset.time):null,expected:off*1000,
+          finalVisible:!!final && Number(final.getAttribute("x1"))<=chart.clientWidth};
+        state.attributes=attrs;p.operationEvents=events;p.drawHistory();
+        return result;
+      });
+      assert.deepEqual(futurePlans.counts,{"initial-stop-plan":1,"revised-stop-plan":1,"early-stop":1});
+      assert.equal(futurePlans.off,futurePlans.expected);
+      assert.equal(futurePlans.finalVisible,true);
+    }
     assert.equal(await graph.locator('[data-series="early-stop"]').count(),0);
     for (const english of [false,true]) {
       const result=await page.evaluate(english=>{
