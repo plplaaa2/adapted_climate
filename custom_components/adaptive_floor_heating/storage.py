@@ -73,11 +73,17 @@ def _valid_off_control(value) -> bool:
     # Keep workday and ordinary peak goals together. Related: predictive_off_control.py, frontend/panel.js.
     goals = {"workday_target", "normal_target"}
     optional = {"runtime_shutdown_limits", "reserved_runtime_shutdown_limits"}
+    # Optional frozen request-time schedule, also copied into completed comparisons.
+    # Related: runtime.py and frontend/panel.js stopPlans.
+    schedule = {"decision_at", "initial_off_at", "planned_off_at"}
     # Optional for older stop records. Related: predictive_off_control.py.
     extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining",
                  "peak_deficit", "early_minimum_minutes", "common_gap", "common_extension", "dynamic_extension"}
     return (isinstance(value, dict)
-            and required <= set(value) <= required | optional | extension | goals | {"automatic_saving", "extension_history"}
+            and required <= set(value) <= required | optional | extension | goals | schedule | {"automatic_saving", "extension_history"}
+            and (not schedule.intersection(value) or (schedule <= value.keys()
+                 and all(_valid_wall_time(value[key]) for key in schedule)
+                 and value["initial_off_at"] <= value["planned_off_at"]))
             and ("extension_history" not in value or valid_extension_history(value["extension_history"]))
             and (not goals.intersection(value) or (goals <= value.keys()
                  and all(_finite_number(value[k], -10, 50) for k in goals)

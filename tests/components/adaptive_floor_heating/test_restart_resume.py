@@ -31,6 +31,28 @@ from tests.components.adaptive_floor_heating.test_runtime import FakeBus, bounda
 
 
 class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
+    # Accept legacy controls and bound optional schedule evidence without resetting valid intent.
+    # Related: storage.py _valid_off_control and runtime.py frozen stop schedules.
+    def test_frozen_stop_schedule_validation_preserves_thermostat_intent(self):
+        from custom_components.adaptive_floor_heating.storage import _valid_off_control
+        wall = time.time()
+        control = dict(action="plan_off", reason="EXTENSION_LIMIT", comparable_cycles=0,
+                       planned_minutes=40, forecast_available=False)
+        self.assertTrue(_valid_off_control(control))
+        schedule = dict(decision_at=wall, initial_off_at=wall-300, planned_off_at=wall)
+        self.assertTrue(_valid_off_control({**control, **schedule}))
+        invalid = [{key: value for key, value in schedule.items() if key != missing} for missing in schedule]
+        invalid += [{**schedule, "planned_off_at": value} for value in
+                    (True, float("nan"), float("inf"), 10**400, -1, wall-600)]
+        for bad in invalid:
+            with self.subTest(schedule=bad):
+                self.assertFalse(_valid_off_control({**control, **bad}))
+                saved = decode_state(dict(schema_version=1, mode="auto", target=23, preset="home", faults=[],
+                    last_off_prediction=dict(off_at=wall, selected_model="curve", predictions={}, confidences={},
+                                             off_control={**control, **bad})))
+                self.assertEqual((saved["mode"], saved["target"]), ("auto", 23))
+                self.assertIsNone(saved["last_off_prediction"])
+
     # Validate accumulated extensions before any common/dynamic arithmetic and isolate bad plans.
     # Related: storage.py _decode_runtime_off_plan, decode_state and RuntimeStore.load.
     async def test_invalid_dynamic_extension_total_preserves_intent_and_timers(self):
