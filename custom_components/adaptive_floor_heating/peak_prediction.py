@@ -284,6 +284,47 @@ def forecast(rows, *, start, temperature, minutes, outdoor, now,
             "duration_extrapolated": not min(r["minutes"] for r in rows) <= minutes <= max(r["minutes"] for r in rows)}
 
 
+# Validate display-only estimates independently of control and historical feedback.
+# Related: runtime.py, storage.py, curve_storage.py and frontend/panel.js.
+def valid_peak_snapshot(value):
+    return (isinstance(value, dict)
+            and set(value) == {"model", "source", "predicted_peak", "generated_at"}
+            and value["model"] in ("hybrid", "additive", "runtime")
+            and value["source"] in ("peak_forecast", "residual_preview", "prediction")
+            and type(value["predicted_peak"]) in (int, float)
+            and -100 <= value["predicted_peak"] <= 100
+            and type(value["generated_at"]) in (int, float)
+            and 0 <= value["generated_at"] <= 253402300799)
+
+
+# Choose a valid current hybrid before runtime without changing the decision forecast.
+# Related: predictive_off_control.py runtime capture and runtime.py publication/confirmed OFF.
+def primary_peak_snapshot(live):
+    if not isinstance(live, dict):
+        return None
+    stamp = live.get("generated_at")
+    candidates = []
+    for key in ("peak_forecast", "residual_preview"):
+        forecast = live.get(key)
+        if valid_forecast(forecast):
+            model = "additive" if forecast["kind"] == LEGACY_VERSION else "hybrid"
+            candidates.append(dict(model=model, source=key, predicted_peak=forecast["predicted_peak"], generated_at=stamp))
+    for snapshot in sorted(candidates, key=lambda item: item["model"] != "hybrid"):
+        if valid_peak_snapshot(snapshot):
+            return snapshot
+    # A restored explicit selection remains authoritative even when its optional breakdown is absent.
+    # Related: runtime.py stop_forecast restoration and storage.py isolated optional evidence.
+    saved = live.get("primary_forecast")
+    if valid_peak_snapshot(saved) and saved["generated_at"] == stamp:
+        return dict(saved)
+    runtime = live.get("runtime_forecast")
+    if valid_peak_snapshot(runtime) and runtime["model"] == "runtime":
+        return dict(runtime)
+    snapshot = dict(model=live.get("off_model"), source="prediction",
+                    predicted_peak=live.get("predicted_peak"), generated_at=stamp)
+    return snapshot if valid_peak_snapshot(snapshot) else None
+
+
 # Keep historical weighted and additive snapshots readable. Related: storage.py and frontend/panel.js.
 def valid_forecast(value):
     """Validate optional durable breakdown without discarding older diagnostics; related: storage.py."""

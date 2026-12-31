@@ -1,7 +1,20 @@
 // Display HA Climate states and dispatch validated Climate services; related: panel.py, climate.py.
 const AFH_OFF_MODEL_LABELS = {runtime:"가동시간 모델",additive:"합산 잔열 모델",hybrid:"가동합산 모델"};
+// Use only explicit frozen selection metadata; legacy records retain their original representative.
+// Related: peak_prediction.py valid_peak_snapshot, runtime.py, storage.py and export whitelists.
+function afhPeakSnapshot(value) {
+  return value && Object.keys(value).length===4 && Object.hasOwn(AFH_OFF_MODEL_LABELS,value.model)
+    && ["peak_forecast","residual_preview","prediction"].includes(value.source)
+    && Number.isFinite(value.predicted_peak) && Math.abs(value.predicted_peak)<=100
+    && Number.isFinite(value.generated_at) && value.generated_at>=0 && value.generated_at<=253402300799 ? value : null;
+}
+function afhPrimaryPeak(forecast) {
+  return afhPeakSnapshot(forecast?.primary_forecast)?.predicted_peak
+    ?? forecast?.predictions?.curve ?? forecast?.peak_forecast?.predicted_peak ?? forecast?.predicted_peak;
+}
 // Legacy OFF snapshots identify residual algorithms by breakdown kind; related: runtime.py, peak_prediction.py.
 function afhForecastModel(forecast) {
+  if(afhPeakSnapshot(forecast?.primary_forecast))return forecast.primary_forecast.model;
   if (Object.hasOwn(AFH_OFF_MODEL_LABELS, forecast?.off_model)) return forecast.off_model;
   if (["hybrid_v1", "weighted_residual_v1"].includes(forecast?.peak_forecast?.kind)) return "hybrid";
   if (forecast?.peak_forecast?.kind === "additive_v1") return "additive";
@@ -752,6 +765,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
                 <dl><dt>이번 난방의 OFF 모델</dt><dd data-prediction="active-off-model"></dd><dt>정지 판단</dt><dd data-prediction="off-decision"></dd></dl>
                 <div class="prediction-highlight"><span data-prediction-label="live-runtime"></span><strong data-prediction="live-runtime"></strong></div>
                 <div class="prediction-highlight"><span>예상 최고 온도</span><strong data-prediction="live-peak"></strong></div>
+                <div class="prediction-highlight runtime-peak" hidden><span>가동시간 예측 (보조)</span><strong data-prediction="runtime-peak"></strong></div>
                 <div class="prediction-highlight"><span>현재 예정 종료</span><strong data-prediction="planned-end"></strong></div>
                 <p class="prediction-explanation" role="status"></p>
               </details>
@@ -1368,7 +1382,9 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     }
     if(!heating){
       off.result(status==="waiting_peak"?tr("정지 후 최고점 확인 중","Confirming peak after shutdown"):tr("난방 시작 후 판단","Waiting for heating"));
-      off.row("직전 정지 시 예상 최고온도",temp(attrs.last_off_prediction?.predictions?.curve));
+      off.row("직전 정지 시 예상 최고온도",temp(afhPrimaryPeak(attrs.last_off_prediction)));
+      if(afhPeakSnapshot(attrs.last_off_prediction?.runtime_forecast) && afhForecastModel(attrs.last_off_prediction)!=="runtime")
+        off.row(tr("가동시간 예측 (보조)","Runtime forecast (secondary)"),temp(attrs.last_off_prediction.runtime_forecast.predicted_peak));
       return;
     }
     const control=attrs.hybrid_control_support || current?.off_control;
@@ -1377,7 +1393,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const planned=minutes(plan?.planned_minutes ?? current?.required_heating_minutes),elapsed=minutes(current?.elapsed_heating_minutes);
     if(planned && elapsed)off.row("가동시간 · 경과 / 예정",elapsed+" / "+planned);
     else off.row(planned?"예상 총 가동시간":"현재까지 가동시간",planned || elapsed);
-    const forecast=current?.peak_forecast;
+    const forecast=current?.[afhPeakSnapshot(current?.primary_forecast)?.source] ?? current?.peak_forecast;
     const peakLabel=current?.runtime_extrapolated?"참고용 예상 최고온도":"예상 최고 온도";
     if(valid(forecast?.temperature) && valid(currentPeak)){
       const rise=currentPeak-forecast.temperature;
@@ -1386,6 +1402,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       off.row("현재 실내 온도",degrees(attrs.current_temperature));
       off.row(peakLabel,temp(currentPeak));
     }
+    if(afhPeakSnapshot(current?.runtime_forecast) && afhForecastModel(current)!=="runtime")
+      off.row(tr("가동시간 예측 (보조)","Runtime forecast (secondary)"),temp(current.runtime_forecast.predicted_peak));
     if(valid(plan?.planned_off_at)){
       const extra=plan.extension_minutes ?? 0;
       off.row("최초 종료 예약",time(plan.planned_off_at-extra*60));
@@ -1422,15 +1440,17 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const observation = this.diagnosticSensorValue("observation_status");
     const off = attrs.last_off_prediction && typeof attrs.last_off_prediction === "object" ? attrs.last_off_prediction : {};
     const heating = !unavailable && attrs.heater_confirmed_on === true;
-    const activeModel = heating && state?.state === "auto" ? (attrs.active_off_model ?? afhForecastModel(live)) : null;
+    const activeModel = heating && state?.state === "auto" ? (afhPeakSnapshot(live?.primary_forecast)?.model ?? attrs.active_off_model ?? afhForecastModel(live)) : null;
     const liveModel = afhForecastModel(live);
     const current = heating && state?.state==="auto" && live?.model === "curve" && (!liveModel || !activeModel || liveModel === activeModel) ? live : null;
-    const last = !unavailable && numeric(off.predictions?.curve) ? off : null;
+    const last = !unavailable && numeric(afhPrimaryPeak(off)) ? off : null;
     const shownLast = !heating && attrs.heater_confirmed_on === false ? last : null;
     const currentModel = current ? (liveModel ?? activeModel) : activeModel;
-    const confidence = current ? current.confidence : shownLast?.confidences?.curve;
-    const comparisonCount = current ? current.comparison_count : shownLast?.comparison_counts?.curve;
-    const source = current ? current.off_learning_source : shownLast?.off_learning_source;
+    const selectionChanged = afhPeakSnapshot((current ?? shownLast)?.primary_forecast)?.model
+      && (current ?? shownLast).primary_forecast.model !== (current ?? shownLast).off_model;
+    const confidence = selectionChanged ? null : current ? current.confidence : shownLast?.confidences?.curve;
+    const comparisonCount = selectionChanged ? 0 : current ? current.comparison_count : shownLast?.comparison_counts?.curve;
+    const source = selectionChanged ? null : current ? current.off_learning_source : shownLast?.off_learning_source;
     const put = (key, value) => { const node = root.querySelector(`[data-prediction="${key}"]`); if (node) node.textContent = value; };
     put("status", unavailable ? "기후 항목 사용 불가" : statusLabels[status] || "상태 센서 확인 불가");
     const onEnabled = typeof attrs.prediction_on === "boolean" ? attrs.prediction_on
@@ -1455,23 +1475,28 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const fallback = attrs.curve_fallback_reason;
     // Keep runtime reservations and residual Peak values on separate display paths; related: runtime.py.
     const info = attrs.heating_prediction_info || {};
-    const runtimeView = currentModel === "runtime";
+    const runtimeView = currentModel === "runtime" || (heating && numeric(attrs.runtime_off_plan?.planned_off_at));
     const livePlan = attrs.runtime_off_plan;
     const activeReservation = !unavailable && heating && numeric(livePlan?.planned_off_at) ? livePlan
       : !unavailable && heating && runtimeView && info.model === "runtime" && numeric(info.planned_off_at) ? info : null;
     const reservation = !unavailable && !heating && attrs.heater_confirmed_on===false && info.model === "runtime" && numeric(info.planned_off_at) ? info : null;
-    const hybridView = currentModel === "hybrid";
+    const hybridView = currentModel === "hybrid" && !runtimeView;
     const runtimeTile = root.querySelector('[data-prediction="live-runtime"]').parentElement;
     runtimeTile.hidden = !runtimeView && !hybridView;
     runtimeTile.dataset.previousRun = String(hybridView);
     runtimeTile.querySelector('[data-prediction-label="live-runtime"]').textContent =
       hybridView ? "직전 난방 가동시간" : "예상 총 가동시간";
-    const currentPeak = current?.peak_forecast?.predicted_peak ?? current?.predicted_peak;
+    const currentPeak = afhPrimaryPeak(current);
     const sourceLabel = source === "long_term" ? " · 장기 학습" : "";
     const plannedMinutes = runtimeView ? (activeReservation?.planned_minutes ?? current?.required_heating_minutes) : null;
     put("live-runtime", numeric(plannedMinutes) ? `${plannedMinutes.toFixed(0)}분${current?.runtime_extrapolated && !activeReservation ? " · 참고값" : ""}${sourceLabel}`
       : "예측 대기");
-    put("live-peak", numeric(currentPeak) ? temperature(currentPeak)+sourceLabel : shownLast ? `${temperature(shownLast.predictions.curve)} · 마지막 정지 예측${sourceLabel}` : "예측 대기");
+    put("live-peak", numeric(currentPeak) ? temperature(currentPeak)+sourceLabel : shownLast ? `${temperature(afhPrimaryPeak(shownLast))} · 마지막 정지 예측${sourceLabel}` : "예측 대기");
+    const secondary = current ?? shownLast;
+    const secondaryPeak = afhPeakSnapshot(secondary?.runtime_forecast);
+    const secondaryNode = root.querySelector('[data-prediction="runtime-peak"]');
+    secondaryNode.parentElement.hidden = !secondaryPeak || afhForecastModel(secondary)==="runtime";
+    put("runtime-peak",temperature(secondaryPeak?.predicted_peak));
     put("planned-end", activeReservation ? formatTimestamp(activeReservation.planned_off_at) : "해당 없음");
     root.querySelector('[data-prediction="planned-end"]').parentElement.hidden = !activeReservation && !runtimeView;
     root.querySelector(".runtime-details").hidden = !runtimeView;
@@ -1509,10 +1534,11 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     root.querySelector(".prediction-evidence h2").textContent = !heating && reservation ? "마지막 난방 예약" : "이번 난방 예측 정보";
     let sumBox=root.querySelector(".prediction-additive");
     // Show weighted residual previews separately from the forecast used to stop; related: runtime.py.
-    const currentBreakdown = unavailable || (!heating && !shownLast) ? null : current?.peak_forecast ?? (!heating ? off.peak_forecast : null)
+    const selectedSource=afhPeakSnapshot(secondary?.primary_forecast)?.source;
+    const currentBreakdown = unavailable || (!heating && !shownLast) ? null : secondary?.[selectedSource] ?? current?.peak_forecast ?? (!heating ? off.peak_forecast : null)
       ?? current?.residual_preview ?? (!heating ? off.residual_preview : null);
     const weighted = currentBreakdown?.kind === "weighted_residual_v1";
-    const previewOnly = !(current?.peak_forecast ?? (!heating ? off.peak_forecast : null));
+    const previewOnly = !afhPeakSnapshot(secondary?.primary_forecast) && !(current?.peak_forecast ?? (!heating ? off.peak_forecast : null));
     const peakDetails = root.querySelector(".peak-details");
     peakDetails.hidden = !currentBreakdown;
     peakDetails.querySelector("summary").textContent = heating ? "난방 최고점 예측 계산 방식" : "마지막 정지 예측 계산 내역";
@@ -1717,7 +1743,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const difference = cycle => {
       const comparison = cycle.analysis?.prediction_comparison;
       const actual = actualPeak(cycle);
-      const predicted = comparison?.predictions?.curve ?? cycle.analysis?.sunrise_prediction?.predicted_peak;
+      const predicted = afhPrimaryPeak(comparison) ?? cycle.analysis?.sunrise_prediction?.predicted_peak;
       // Match the prediction card's signed error without changing stored forecasts or MAE.
       // Related: predictionCycleView, curve_learning.py and test_cycle_frontend.cjs.
       return numeric(actual) && numeric(predicted) ? (predicted - actual) * factor : null;
@@ -1919,7 +1945,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
         timeZone:this._hass?.config?.time_zone||"Asia/Seoul",month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false,
       }).format(date):missing;
     };
-    const predicted=record?.predictions?.curve ?? cycle?.analysis?.sunrise_prediction?.predicted_peak
+    const predicted=afhPrimaryPeak(record) ?? cycle?.analysis?.sunrise_prediction?.predicted_peak
       ?? (cycle?.accepted===false?cycle.analysis?.sunrise_peak_excess?.predicted_peak:null);
     const actual=cycle?.peak_temperature ?? record?.actual_peak;
     const difference=numeric(predicted) && numeric(actual)?predicted-actual:null;
@@ -1939,7 +1965,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const outcome=Object.hasOwn(outcomes,cycle?.stop_target_outcome)?outcomes[cycle.stop_target_outcome]:null;
     const model=AFH_OFF_MODEL_LABELS[afhForecastModel(record)];
     const prediction=[
-      ["model",tr("예측 모델","Prediction model"),model?model+(record?.off_learning_source==="long_term"?tr(" · 장기 학습"," · Long-term learning"):""):missing],
+      ["model",tr("예측 모델","Prediction model"),model?model+(record?.off_learning_source==="long_term" && (!afhPeakSnapshot(record.primary_forecast) || record.primary_forecast.model===record.off_model)?tr(" · 장기 학습"," · Long-term learning"):""):missing],
       ["target",tr("목표온도","Target temperature"),temperature(target)],
       ["forecast",tr("당시 예상 최고 온도","Forecast peak at stop"),forecastText],
       ["peak",tr("실측 최고 온도","Measured peak temperature"),measured],
@@ -1947,6 +1973,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
       ["residual",tr("잔열 상승량","Temperature rise from residual heat"),numeric(cycle?.residual_rise)?`${(cycle.residual_rise*factor).toFixed(2)} ${unit}`:missing],
       ["stop_error",tr("정지 오차 (실제 − 기준)","Stop error (measured − threshold)"),numeric(cycle?.stop_target_error) && outcome?`${signed(cycle.stop_target_error)} · ${outcome}`:tr("비교 불가","Unavailable")],
     ];
+    if(afhPeakSnapshot(record?.runtime_forecast) && afhForecastModel(record)!=="runtime")
+      prediction.push(["runtime_forecast",tr("가동시간 예측 (보조)","Runtime forecast (secondary)"),temperature(record.runtime_forecast.predicted_peak)]);
     if(numeric(diagnostic?.predicted_peak))prediction.push(["diagnostic",
       diagnostic.source==="stop_decision"?tr("종료 판단 시 진단용","Stop decision diagnostic"):tr("OFF 확인 시 진단용","Confirmation diagnostic"),
       `${temperature(diagnostic.predicted_peak)} · ${tr("목표","target")} ${temperature(diagnostic.target)}`]);
@@ -2156,10 +2184,13 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     for (const field of ["off_at","peak_at","completed_at"]) root.querySelector(`[data-cycle-time="${field}"]`).textContent = formatTime(record[field]);
     const off = state.attributes.last_off_prediction;
     for (const model of ["curve"]) {
-      const prediction = record.predictions?.[model];
-      const confidence = numeric(prediction) ? record.confidences?.[model] : null;
+      const prediction = model==="curve"?afhPrimaryPeak(record):record.predictions?.[model];
+      // Confidence belongs to the recorded control model, not an independently selected representative.
+      // Related: runtime.py raw control feedback and primary_forecast display snapshots.
+      const changed=afhPeakSnapshot(record.primary_forecast) && record.primary_forecast.model!==record.off_model;
+      const confidence = numeric(prediction) && !changed ? record.confidences?.[model] : null;
       root.querySelector(`[data-cycle="${model}-prediction"]`).textContent = temperature(prediction);
-      root.querySelector(`[data-cycle="${model}-error"]`).textContent = numeric(prediction) ? errorText(record.errors?.[model]) : "—";
+      root.querySelector(`[data-cycle="${model}-error"]`).textContent = numeric(prediction) ? errorText(model==="curve" && afhPeakSnapshot(record.primary_forecast)?prediction-record.actual_peak:record.errors?.[model]) : "—";
       root.querySelector(`[data-cycle="${model}-confidence"]`).textContent = numeric(confidence) && confidence >= 0 && confidence <= 1 ? `${Math.round(confidence*100)}% (${record.comparison_counts?.[model] ?? 0}회)` : "평가 데이터 부족";
     }
     root.querySelector(".cycle-note").textContent = `검증 점수는 해당 예측 전에 완료된 Peak 비교의 절대 오차와 표본 수로 계산합니다. 확률값이 아닌 참고용 점수입니다. 오차 = 예측 − 실제 · ${off ? "새 예측의 점수는 예측 분석에 표시됩니다." : "예측 비교 데이터가 없습니다."}`;
@@ -2983,12 +3014,12 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   compactPredictionHistory(history, climateEntityId) {
     const forecast=value => {
       if (!value || typeof value!=="object") return value ?? null;
-      const keys=["model","off_model","off_learning_source","predicted_peak","peak_minutes","required_heating_minutes","elapsed_heating_minutes","rise_start_delay_minutes","outdoor_temperature","outdoor_radius","outdoor_selected_samples","outdoor_bucket","outdoor_conditioned","confidence","comparison_count","sample_coverage","model_confidence","runtime_curve_range","runtime_extrapolated","runtime_control_minimum","shortfall_minimum","accepted_cycles","generated_at","temperature","peak_forecast","off_control","residual_preview"];
+      const keys=["model","off_model","off_learning_source","predicted_peak","peak_minutes","required_heating_minutes","elapsed_heating_minutes","rise_start_delay_minutes","outdoor_temperature","outdoor_radius","outdoor_selected_samples","outdoor_bucket","outdoor_conditioned","confidence","comparison_count","sample_coverage","model_confidence","runtime_curve_range","runtime_extrapolated","runtime_control_minimum","shortfall_minimum","accepted_cycles","generated_at","temperature","peak_forecast","off_control","residual_preview","primary_forecast","runtime_forecast"];
       return Object.fromEntries(keys.filter(key=>value[key]!==undefined).map(key=>[key,value[key]]));
     };
     const lastForecast=value => {
       if (!value || typeof value!=="object") return value ?? null;
-      const keys=["off_at","off_model","off_learning_source","outdoor_conditioned","decision_target","advance_minutes","predictions","confidences","comparison_counts","selected_model","runtime_sample_count","runtime_curve_range","runtime_extrapolated","peak_forecast","decision_forecast","hybrid_summary_peak","off_control","residual_preview"];
+      const keys=["off_at","off_model","off_learning_source","outdoor_conditioned","decision_target","advance_minutes","predictions","confidences","comparison_counts","selected_model","runtime_sample_count","runtime_curve_range","runtime_extrapolated","peak_forecast","decision_forecast","hybrid_summary_peak","off_control","residual_preview","primary_forecast","runtime_forecast"];
       return Object.fromEntries(keys.filter(key=>value[key]!==undefined).map(key=>[key,value[key]]));
     };
     return Object.fromEntries(Object.entries(history).map(([entityId,rows]) => {
@@ -4105,6 +4136,10 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
   displayedForecast(field="off_prediction") {
     const state=this.selectedState(),attrs=state?.attributes||{},forecast=attrs[field];
     const numeric=value=>typeof value==="number" && Number.isFinite(value);
+    // An auxiliary trajectory cannot stand in for a different representative peak.
+    // Related: runtime.py primary_forecast and drawHistory scalar references.
+    if(field==="off_prediction" && afhPeakSnapshot(forecast?.primary_forecast)
+        && forecast.primary_forecast.predicted_peak!==forecast.predicted_peak)return null;
     if(!this.isConnected || this._hass?.connection?.connected===false || this.registryStatus!=="ready"
       || !state || ["unknown","unavailable"].includes(state.state) || attrs.heater_confirmed_on!==true
       || !forecast || !["existing","curve"].includes(forecast.model) || !numeric(forecast.accepted_cycles) || forecast.accepted_cycles<1
@@ -4132,7 +4167,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const recordedCooling=events.findLast(event=>event.kind==="cooling_prediction")?.data;
     const off=offOverride === undefined ? recordedOff ?? attrs.last_off_prediction : offOverride;
     const saved=coolingOverride === undefined ? recordedCooling ?? attrs.last_cooling_prediction : coolingOverride;
-    const peak=off?.predictions?.curve;
+    const peak=afhPrimaryPeak(off);
     const offTime = Number.isFinite(off?.off_at) ? off.off_at * 1000 : null;
     const nextOn = offTime === null ? null : this.historyRows.find(row => row.time > offTime && row.heater === true);
     const coastStart = Math.max(this.historyStart, offTime ?? this.historyStart);
@@ -4321,8 +4356,8 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     const savedSeries=[...historicalReferences,reference,cooling].filter(Boolean);
     const attrs = this.selectedState()?.attributes || {};
     const heating = attrs.heater_confirmed_on === true;
-    const livePeak = heating && Number.isFinite(attrs.off_prediction?.predicted_peak)
-      ? {value:attrs.off_prediction.predicted_peak,model:afhForecastModel(attrs.off_prediction)} : null;
+    const livePeak = heating && Number.isFinite(afhPrimaryPeak(attrs.off_prediction))
+      ? {value:afhPrimaryPeak(attrs.off_prediction),model:afhForecastModel(attrs.off_prediction)} : null;
     const liveModel = AFH_OFF_MODEL_LABELS[attrs.active_off_model];
     // Plot the retained plan as a reference for the live decision; related: runtime.py, climate.py.
     const planned = heating && Number.isFinite(attrs.runtime_off_plan?.planned_off_at)
@@ -4440,12 +4475,12 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
           && lastStop.off_at * 1000 >= this.historyStart && lastStop.off_at * 1000 <= this.historyEnd) {
         summary += " · 마지막 정지 요청은 " + afhStopTiming(lastStop, false);
       }
-      if(Number.isFinite(comparison?.predictions?.curve) && Number.isFinite(comparison?.actual_peak)){
-        const difference=(comparison.actual_peak-comparison.predictions.curve)*(unit==="°F"?1.8:1);
-        const comparisonModel = AFH_OFF_MODEL_LABELS[comparison.off_model];
+      if(Number.isFinite(afhPrimaryPeak(comparison)) && Number.isFinite(comparison?.actual_peak)){
+        const difference=(comparison.actual_peak-afhPrimaryPeak(comparison))*(unit==="°F"?1.8:1);
+        const comparisonModel = AFH_OFF_MODEL_LABELS[afhForecastModel(comparison)];
         const differentRound = Number.isFinite(comparison.off_at) && Number.isFinite(attrs.last_off_prediction?.off_at)
           && Math.abs(comparison.off_at-attrs.last_off_prediction.off_at)>30;
-        summary+=` · ${differentRound?"이전 회차 ":""}확정 예상 Peak ${absolute(comparison.predictions.curve).toFixed(2)} ${unit}${comparisonModel?` (${comparisonModel})`:""} · 실제 Peak ${absolute(comparison.actual_peak).toFixed(2)} ${unit} · 실제−예상 ${difference.toFixed(2)} ${unit}`;
+        summary+=` · ${differentRound?"이전 회차 ":""}확정 예상 Peak ${absolute(afhPrimaryPeak(comparison)).toFixed(2)} ${unit}${comparisonModel?` (${comparisonModel})`:""} · 실제 Peak ${absolute(comparison.actual_peak).toFixed(2)} ${unit} · 실제−예상 ${difference.toFixed(2)} ${unit}`;
       }
       summary += cooling
         ? (english ? " · Blue dashed line shows common cooling saved at peak confirmation (reference only)" : " · 파란 점선: 최고점 확정 시 저장한 공통 냉각 예측 (비교용)")

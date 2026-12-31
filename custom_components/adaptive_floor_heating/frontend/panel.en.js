@@ -1,5 +1,7 @@
 // English panel copy; related: panel.js, panel.py.
 export default {
+  // Separate the stored representative from the independent runtime estimate; related: panel.js.
+  "가동시간 예측 (보조)": "Runtime forecast (secondary)",
   // Use the same signed error definitions on dashboard points and prediction cards.
   // Related: panel.js drawDashboardCycleCharts and test_cycle_frontend.cjs.
   "정지 오차 (실제 − 기준)": "Stop error (measured − threshold)",

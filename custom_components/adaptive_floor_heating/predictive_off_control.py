@@ -9,7 +9,7 @@ import time
 from .controller import Decision
 from .departure_cooling import last_run
 from .curve_learning import MIN_RUNTIME_SAMPLES, CurveCycle, CurveStandards
-from .peak_prediction import forecast_with_sunrise, heating_outdoor_bucket
+from .peak_prediction import forecast_with_sunrise, heating_outdoor_bucket, valid_peak_snapshot, primary_peak_snapshot
 from .extension_history import copy_evidence
 
 _LOGGER = logging.getLogger(f"{__package__}.runtime")
@@ -444,6 +444,14 @@ class PredictiveOffControl:
             elif dynamic > 0 and remaining <= 1e-8:
                 review["reason"] = review.get("limit_reason", "NO_REMAINING_TIME")
         runtime_decision = self._apply_runtime_off(decision, now, minimum_on, target, temperature, cycle, model)
+        # Preserve the independent runtime estimate before hybrid or morning decisions publish another peak.
+        # Related: peak_prediction.py primary_peak_snapshot and runtime.py display-only snapshots.
+        if self.off_prediction and self.off_prediction.get("off_model") == "runtime":
+            snapshot = dict(model="runtime", source="prediction",
+                            predicted_peak=self.off_prediction.get("predicted_peak"),
+                            generated_at=self.off_prediction.get("generated_at"))
+            if valid_peak_snapshot(snapshot):
+                self.off_prediction["runtime_forecast"] = snapshot
         plan = self.runtime_off_plan
 
         # Keep the runtime cutoff authoritative; related: peak_prediction.py, storage.py and frontend/panel.js.
@@ -517,6 +525,11 @@ class PredictiveOffControl:
             self.off_prediction["off_control"] = control
             if forecast is not None and self.off_prediction.get("peak_forecast") is not forecast:
                 self.off_prediction["residual_preview"] = forecast
+            # Representative publication is independent of common-curve control admission.
+            # Related: runtime.py final publication, storage.py and frontend/panel.js.
+            primary = primary_peak_snapshot(self.off_prediction)
+            if primary is not None:
+                self.off_prediction["primary_forecast"] = primary
         return runtime_decision
 
     # Use saving-only runtime support or a demand-scaled provisional floor; related: curve_storage.py.

@@ -354,6 +354,53 @@ const path = require("node:path");
       },english);
       assert.deepEqual(result,[true,english?"Early stop 20:41 (-5m 46s)":"조기 종료 20:41 (-5분 46초)"]);
     }
+    // Keep primary peaks consistent across cards, chart references and units; preserve legacy records.
+    // Related: runtime.py frozen snapshots, panel.js primary helpers and export whitelists.
+    for(const unit of ["°C","°F"]){
+      const result=await page.evaluate(unit=>{
+        const p=window.panel,s=p.selectedState(),attrs=s.attributes,config=p._hass.config,events=p.operationEvents;
+        const at=p.historyEnd/1000-600;
+        const primary={model:"hybrid",source:"residual_preview",predicted_peak:23.4,generated_at:at};
+        const runtime={model:"runtime",source:"prediction",predicted_peak:24.8,generated_at:at};
+        const raw={model:"curve",off_model:"runtime",predicted_peak:24.8,generated_at:at,
+          primary_forecast:primary,runtime_forecast:runtime};
+        p._hass.config={...config,unit_system:{temperature:unit}};
+        s.attributes={...attrs,heater_confirmed_on:true,active_off_model:"runtime",off_prediction:raw};
+        p.operationEvents=[];p.renderPrediction(s,false,unit);p.drawHistory();
+        const root=p.shadowRoot;
+        const live=root.querySelector('[data-prediction="live-peak"]').textContent;
+        const auxiliary=root.querySelector('[data-prediction="runtime-peak"]').textContent;
+        const card=root.querySelector('[data-direction="off"]').textContent;
+        const summary=root.querySelector('#dashboard .history-chart').parentElement.textContent;
+        s.attributes={...s.attributes,heater_confirmed_on:false,last_off_prediction:{...raw,off_at:at,predictions:{curve:24.8}}};
+        p.renderPrediction(s,false,unit);
+        const stopped=root.querySelector('[data-prediction="live-peak"]').textContent;
+        const reference=p.savedPredictionSeries().reference;
+        const old={off_at:at,off_model:"runtime",predictions:{curve:24.8}};
+        const legacy=p.savedPredictionSeries(old,null).reference;
+        const invalid=p.savedPredictionSeries({...old,primary_forecast:{...primary,predicted_peak:null}},null).reference;
+        const exported=p.compactPredictionHistory({test:[{s:"auto",lu:at,a:{off_prediction:raw,last_off_prediction:s.attributes.last_off_prediction}}]},"test").test[0].a;
+        const view=p.predictionCycleView({peak_temperature:23.3},s.attributes.last_off_prediction,unit);
+        const historical=JSON.stringify(view.groups);
+        s.attributes=attrs;p._hass.config=config;p.operationEvents=events;p.renderPrediction(s,false,config.unit_system.temperature);p.drawHistory();
+        return {live,auxiliary,card,summary,stopped,historical,exported,reference:reference?.points[0].value,legacy:legacy?.points[0].value,invalid:invalid?.points[0].value};
+      },unit);
+      const primary=unit==="°F"?74.12:23.4, runtime=unit==="°F"?76.64:24.8;
+      assert.ok(result.live.includes(primary.toFixed(1)),JSON.stringify(result));
+      assert.ok(result.stopped.includes(primary.toFixed(1)));
+      assert.ok(result.auxiliary.includes(runtime.toFixed(1)));
+      assert.ok(result.card.includes(primary.toFixed(1)));
+      assert.ok(result.summary.includes(primary.toFixed(2)));
+      assert.ok(Math.abs(result.reference-primary)<1e-8);
+      assert.ok(Math.abs(result.legacy-runtime)<1e-8);
+      assert.equal(result.invalid,result.legacy);
+      assert.ok(result.historical.includes(primary.toFixed(1)));
+      assert.ok(result.historical.includes(runtime.toFixed(1)));
+      for(const key of ["off_prediction","last_off_prediction"]){
+        assert.equal(result.exported[key].primary_forecast.predicted_peak,23.4);
+        assert.equal(result.exported[key].runtime_forecast.predicted_peak,24.8);
+      }
+    }
     await page.evaluate(()=>{window.hass.connection.connected=false;window.panel.hass={...window.hass};});
     assert.equal(await graph.locator(".history-chart svg").count(),0);
     await page.evaluate(()=>window.panel.remove());

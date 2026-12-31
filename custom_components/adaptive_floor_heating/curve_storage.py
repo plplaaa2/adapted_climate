@@ -25,7 +25,7 @@ from .start_feedback import feedback_result
 from .start_learning import cooling_bins, delay_errors, finite, load_starts, start_result, start_summary
 from .start_minimum import minimum_errors
 from . import operation_history_storage
-from .peak_prediction import control_holds, heating_outdoor_bucket, long_term_control_supported, solar_excess
+from .peak_prediction import control_holds, heating_outdoor_bucket, long_term_control_supported, solar_excess, valid_peak_snapshot
 from .peak_prediction import sample as peak_sample
 from .off_response import MAX_OFF_PROFILES, valid_profile
 from .history import PEAK_CONFIRM_DROP, PEAK_CONFIRM_EXTRA_DROP, PEAK_CONFIRM_REPORTS
@@ -927,14 +927,21 @@ COALESCE(heating_duration_minutes,(julianday(off_at)-julianday(started_at))*1440
                              ("on_result", result.ended_at, json.dumps(_safe_evidence(on_result), allow_nan=False)))
             # Accumulate absolute error once in the same cycle transaction; related: panel.js, curve_api.py.
             comparison = evidence.get("prediction_comparison") or {}
-            predicted = comparison.get("predictions", {}).get("curve")
+            # Score the explicitly frozen representative; legacy rows retain their original forecast.
+            # Related: runtime.py primary_forecast and frontend/panel.js historical accuracy.
+            primary = comparison.get("primary_forecast")
+            primary = primary if valid_peak_snapshot(primary) else None
+            predicted = primary["predicted_peak"] if primary else comparison.get("predictions", {}).get("curve")
             actual = comparison.get("actual_peak")
             if (not result.sunrise_saving and result.invalid_reason != "SUNRISE_PEAK_EXCESS"
                     and type(predicted) in (int, float) and type(actual) in (int, float)
                     and isfinite(predicted) and isfinite(actual)):
-                model = comparison.get("off_model")
+                model = primary["model"] if primary else comparison.get("off_model")
                 labels = ("curve", model) if model in OFF_MODELS else ("curve",)
                 errors = [(label, abs(predicted - actual)) for label in labels]
+                runtime = comparison.get("runtime_forecast")
+                if model != "runtime" and valid_peak_snapshot(runtime) and runtime["model"] == "runtime":
+                    errors.append(("runtime", abs(runtime["predicted_peak"] - actual)))
                 summary_peak = comparison.get("hybrid_summary_peak")
                 if model == "hybrid" and type(summary_peak) in (int, float) and isfinite(summary_peak):
                     errors.extend((("hybrid_paired", abs(predicted - actual)),
