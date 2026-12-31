@@ -18,6 +18,33 @@ from custom_components.adaptive_floor_heating.curve_storage import (
 
 
 class CurveStorageTests(unittest.IsolatedAsyncioTestCase):
+    # Score new representative snapshots once, preserve independent runtime and legacy errors.
+    # Related: runtime.py frozen forecasts and frontend/panel.js cycle comparison.
+    async def test_primary_and_runtime_accuracy_survive_reopen_and_duplicate(self):
+        start = datetime.now(UTC).timestamp()-7200
+        result = CurveResult("primary", "WARM_HEATING", "THRESHOLD_START", "PREDICTIVE_STOP",
+                             "PEAK_CONFIRMED", "BALANCED", start, start+1800, start+2400, start+3000,
+                             {i: .1 for i in range(8)}, .4, None,
+                             start_temperature=22, off_temperature=23, peak_temperature=23.3)
+        comparison = dict(off_at=start+1800, actual_peak=23.3, predictions={"curve": 24.8},
+                          errors={"curve": 1.5}, off_model="runtime",
+                          primary_forecast=dict(model="hybrid", source="residual_preview", predicted_peak=23.4, generated_at=start+1800),
+                          runtime_forecast=dict(model="runtime", source="prediction", predicted_peak=24.8, generated_at=start+1800))
+        self.assertTrue((await self.store.save(result, comparison))[0])
+        self.assertFalse((await self.store.save(result, comparison))[0])
+        legacy = {key: value for key, value in comparison.items() if key not in ("primary_forecast", "runtime_forecast")}
+        await self.store.save(replace(result, cycle_id="legacy-primary"), legacy)
+        await self.store.open()
+        history = await self.store.read_cycles(100, heating_only=True)
+        self.assertEqual(history["accuracy"]["count"], 2)
+        self.assertAlmostEqual(history["accuracy"]["mean_absolute_error"], .8)
+        self.assertAlmostEqual(history["accuracy_by_model"]["hybrid"]["mean_absolute_error"], .1)
+        self.assertEqual(history["accuracy_by_model"]["runtime"]["count"], 2)
+        self.assertAlmostEqual(history["accuracy_by_model"]["runtime"]["mean_absolute_error"], 1.5)
+        rows = {row["id"]: row for row in history["cycles"]}
+        self.assertEqual(rows["primary"]["analysis"]["prediction_comparison"], comparison)
+        self.assertNotIn("primary_forecast", rows["legacy-primary"]["analysis"]["prediction_comparison"])
+
     # Preserve original OFF metadata in confirmed comparisons without changing accuracy or legacy data.
     # Related: runtime.py _record_peak_comparison, storage.py and frontend/panel.js exports.
     @patch("custom_components.adaptive_floor_heating.curve_storage.RAW_RETENTION_DAYS", 14)

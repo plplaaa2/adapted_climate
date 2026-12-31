@@ -107,10 +107,18 @@ class SnapshotTests(unittest.IsolatedAsyncioTestCase):
         record = next(e["data"] for e in events if e["kind"] == "morning_v19")
         self.assertFalse(record["applied"])
         self.assertEqual(record["simulation"]["seconds"], 118)
-        self.assertEqual(record["simulation"]["granted_seconds"], 118)
+        # Monotonic deadline subtraction retains floating-point noise; related: morning_live.py.
+        self.assertAlmostEqual(record["simulation"]["granted_seconds"], 118)
         self.assertEqual(record["simulation"]["trace"][0], [wall+1200, 23.5])
         self.assertEqual(record["simulation"]["trace"][-1], [wall+7200, 22.4])
         self.assertNotIn("trace", r.morning_plan["simulation"])
+        # Re-simulation receives the remaining grant, never the original full maximum allowance.
+        # Related: runtime.py persisted _morning_limit and morning_live.py simulate.
+        from custom_components.adaptive_floor_heating.morning_live import simulate
+        with patch("custom_components.adaptive_floor_heating.morning_live.simulate", wraps=simulate) as simulation:
+            again = r._live_morning_off(run, stop, now+30, wall+30, cycle)
+            self.assertLessEqual(simulation.call_args.kwargs["maximum"], 88/60+1e-6)
+            self.assertLessEqual(again.deadline, grant.deadline)
 
     async def asyncSetUp(self):
         folder = tempfile.TemporaryDirectory()

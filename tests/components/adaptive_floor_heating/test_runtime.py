@@ -4100,8 +4100,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 live = r.off_prediction
                 self.assertEqual(live["off_control"]["action"], "plan_off")
                 self.assertEqual(live["off_model"], "runtime" if age else "hybrid")
+                # Display selection must not override stale-evidence control admission or runtime evidence.
+                # Related: peak_prediction.py primary_peak_snapshot and curve_storage.py accuracy.
+                self.assertEqual(live["primary_forecast"]["model"], "hybrid")
+                self.assertEqual(live["runtime_forecast"]["model"], "runtime")
                 if age:
                     self.assertIn("residual_preview", live)
+                    self.assertEqual(live["primary_forecast"]["predicted_peak"], live["residual_preview"]["predicted_peak"])
+                    self.assertEqual(live["runtime_forecast"]["predicted_peak"], live["predicted_peak"])
                     continue
                 self.assertNotIn("residual_preview", live)
                 self.assertTrue(valid_forecast(live["peak_forecast"]))
@@ -4133,7 +4139,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         control = dict(action="plan_off", reason="EXTENSION_LIMIT", comparable_cycles=0,
                        planned_minutes=40, extension_minutes=5, forecast_available=False)
         live = dict(model="curve", off_model="runtime", predicted_peak=24.8, generated_at=wall,
-                    off_control=control, advance_minutes=0)
+                    off_control=control, advance_minutes=0,
+                    residual_preview=dict(kind="weighted_residual_v1", temperature=22.3, base_residual=1.1,
+                                          predicted_peak=23.4, sample_count=3, nearby_samples=3, weight_sum=3),
+                    primary_forecast=dict(model="hybrid", source="residual_preview", predicted_peak=23.4, generated_at=wall),
+                    runtime_forecast=dict(model="runtime", source="prediction", predicted_peak=24.8, generated_at=wall))
         self.confirm_commands = False
         def scheduled_stop(*args):
             r.off_prediction = deepcopy(live)
@@ -4158,6 +4168,13 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         off_at = r.last_off_prediction["off_at"]
         r._record_peak_comparison(23.5, off_at, off_at+300, completed_at=wall+600)
         self.assertEqual(r.last_peak_comparison["off_control"], confirmed)
+        # Freeze representative and auxiliary forecasts at request time across delayed OFF/restart.
+        # Related: storage.py snapshot validation and curve_storage.py representative accuracy.
+        for key in ("primary_forecast", "runtime_forecast"):
+            self.assertEqual(r.last_off_prediction[key], live[key])
+            self.assertEqual(decode_state(r.snapshot())["last_off_prediction"][key], live[key])
+            self.assertEqual(r.last_peak_comparison[key], live[key])
+        self.assertEqual(r.last_off_prediction["predictions"]["curve"], 24.8)
 
     # Reproduce a stale cached report at a real cutoff with a fresher HA value and report time.
     # Related: runtime.py evaluate, predictive_off_control.py _common_curve_evidence/_hybrid_peak.

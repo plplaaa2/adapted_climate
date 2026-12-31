@@ -31,6 +31,124 @@ from tests.components.adaptive_floor_heating.test_runtime import FakeBus, bounda
 
 
 class RestartResumeTests(unittest.IsolatedAsyncioTestCase):
+    # Keep absolute grants across monotonic-clock changes and unresolved entity restoration.
+    # Related: runtime.py _restore_operating_state/_morning_limit_snapshot and storage.py.
+    def test_morning_grant_round_trip_never_adds_time(self):
+        from custom_components.adaptive_floor_heating.controller import Decision
+        wall, now = time.time(), self.hass.loop.time()
+        grant = dict(cycle_id="grant-cycle", started_at=wall-1800, target=23., lower=22.5,
+                     upper=23.7, departure_at=wall+7200, until=wall+118)
+        state = dict(actuator_observed=True, actuator_changed_at=wall-1800, confirmed_on_since=wall-1800,
+                     maximum_on_deadline=wall+1800, held_on=True, morning_limit=grant)
+        primary = dict(model="hybrid", source="residual_preview", predicted_peak=23.4, generated_at=wall-10)
+        auxiliary = dict(model="runtime", source="prediction", predicted_peak=24.8, generated_at=wall-10)
+        state.update(runtime_off_started_at=wall-1800, runtime_off_planned_at=wall+600,
+                     runtime_off_plan=dict(model="runtime", planned_minutes=40, planned_off_at=wall+600,
+                         off_learning_source="global", stop_forecast=dict(model="curve", off_model="runtime",
+                             predicted_peak=24.8, generated_at=wall-10,
+                             primary_forecast=primary, runtime_forecast=auxiliary)))
+        deadline = grant["until"]
+        for restart in range(4):
+            mono, epoch = now+10000*restart, wall+10*restart
+            r = self.make_runtime()
+            r.controller.mode, r.controller.target = "auto", 23.
+            r.actuator.observed = True
+            r._wall_clock_offset = epoch-mono
+            with patch("time.time", return_value=epoch), patch.object(self.hass.loop, "time", return_value=mono):
+                decoded = decode_state(dict(schema_version=1, mode="auto", target=23., preset="home",
+                                            faults=[], operating_state=state))["operating_state"]
+                r._restore_operating_state(decoded, mono, epoch, True, reset_off_wait=False)
+                self.assertEqual(r.off_prediction["primary_forecast"], primary)
+                self.assertEqual(r.off_prediction["runtime_forecast"], auxiliary)
+                self.assertAlmostEqual(r._morning_limit[1]-mono, deadline-epoch, places=5)
+                decision = r._apply_morning_limit(Decision(True, "HEATING", mono+900), mono, None)
+                self.assertEqual(decision.deadline, r._morning_limit[1])
+                self.assertFalse(r._apply_morning_limit(Decision(True, "HEATING"), r._morning_limit[1], None).heating)
+                saved = r.snapshot()["operating_state"]
+                self.assertLessEqual(saved["morning_limit"]["until"], deadline)
+                self.assertGreater(saved["morning_limit"]["until"], deadline-.2)
+                deadline = saved["morning_limit"]["until"]
+                state = saved
+        waiting = self.make_runtime()
+        waiting.controller.mode, waiting.controller.target = "auto", 23.
+        waiting._restore_operating_state(state, now, wall, None, reset_off_wait=False)
+        self.assertEqual(waiting.snapshot()["operating_state"], state)
+
+    # Corrupt optional grants must not drop a valid reservation, safety timer or AUTO intent.
+    # Related: storage.py _decode_morning_limit and runtime.py ON-edge binding.
+    def test_morning_grant_corruption_and_other_run_are_isolated(self):
+        from custom_components.adaptive_floor_heating.controller import Decision
+        wall, now = time.time(), self.hass.loop.time()
+        grant = dict(cycle_id="old", started_at=wall-1800, target=23., lower=22.5,
+                     upper=23.7, departure_at=wall+7200, until=wall+118)
+        for bad in (True, float("nan"), float("inf"), 10**400, -1, "bad"):
+            state = decode_state(dict(schema_version=1, mode="auto", target=23, preset="home", faults=[],
+                operating_state=dict(morning_limit={**grant, "until": bad}, maximum_on_deadline=wall+1800)))
+            self.assertEqual(state["mode"], "auto")
+            self.assertIsNone(state["operating_state"]["morning_limit"])
+            self.assertEqual(state["operating_state"]["maximum_on_deadline"], wall+1800)
+        r = self.make_runtime()
+        r.controller.mode, r.controller.target, r.actuator.observed = "auto", 23., True
+        r.actuator.changed_at = now
+        r._morning_limit = ("old", now-1800, 23., 22.5, 23.7, wall+7200), now-1
+        cycle = SimpleNamespace(id="new", off_at=None)
+        decision = Decision(True, "HEATING")
+        self.assertEqual(r._apply_morning_limit(decision, now, cycle), decision)
+        self.assertIsNone(r._morning_limit)
+        # Learning may replace a gap-damaged tracker cycle while the physical ON edge is unchanged.
+        r.actuator.changed_at = now-1800
+        r._morning_limit = ("old", now-1800, 23., 22.5, 23.7, wall+7200), now-1
+        self.assertFalse(r._apply_morning_limit(decision, now, cycle).heating)
+
+    # Exercise actual shutdown/startup, display restoration and deadline-driven OFF without fresh forecasts.
+    # Related: runtime.py evaluate/startup branches, storage.py and actuator.py dispatch.
+    async def test_restart_restores_grant_and_both_forecasts_until_original_deadline(self):
+        self.hass.saved["adaptive_floor_heating.room2.runtime"] = dict(
+            schema_version=1, mode="auto", target=23., preset="home", faults=[])
+        self.write("sensor.room", "18.0", sample=False)
+        r = self.make_runtime()
+        await r.async_start()
+        await self.settle()
+        now, wall = self.hass.loop.time(), time.time()
+        r.actuator.changed_at = r._confirmed_on_since = now-1800
+        cycle = r.curve_tracker.cycle
+        cycle.started_at = wall-1800
+        r._maximum_on_deadline = now+1800
+        r._runtime_off_started_at, r._runtime_off_planned_at = now-1800, now-1
+        primary = dict(model="hybrid", source="residual_preview", predicted_peak=23.4, generated_at=wall-10)
+        auxiliary = dict(model="runtime", source="prediction", predicted_peak=24.8, generated_at=wall-10)
+        forecast = dict(model="curve", off_model="runtime", predicted_peak=24.8, generated_at=wall-10,
+                        primary_forecast=primary, runtime_forecast=auxiliary)
+        r.off_prediction = forecast
+        r.runtime_off_plan = dict(model="runtime", planned_minutes=30, planned_off_at=wall-1,
+                                 off_learning_source="global", stop_forecast=forecast)
+        r._morning_limit = (cycle.id, r.actuator.changed_at, 23., 22.5, 23.7, wall+7200), now+118
+        await r._shutdown(None)
+        original = self.hass.saved["adaptive_floor_heating.room2.runtime"]["operating_state"]["morning_limit"]["until"]
+        resumed = self.make_runtime()
+        await resumed.async_start()
+        await self.settle()
+        self.assertTrue(resumed.actuator.observed)
+        self.assertTrue(resumed.decision.heating)
+        for key, expected in (("primary_forecast", primary), ("runtime_forecast", auxiliary)):
+            self.assertEqual(resumed.off_prediction[key], expected)
+        self.assertEqual(resumed.off_prediction["generated_at"], wall-10)
+        cap = resumed._morning_limit[1]
+        self.assertAlmostEqual(resumed._mono_to_wall(cap), original, places=1)
+        # The HA-started wait must wake at the grant itself, rather than after another retry interval.
+        resumed._ha_started = False
+        with patch("time.time", return_value=original-.5), patch.object(self.hass.loop, "time", return_value=cap-.5):
+            resumed.evaluate()
+            self.assertLessEqual(resumed._timer.when(), cap+1e-6)
+        with patch("time.time", return_value=original+.1), patch.object(self.hass.loop, "time", return_value=cap+.1):
+            resumed.evaluate()
+            self.assertEqual(resumed.decision.state, "PREDICTIVE_OFF")
+        await self.settle()
+        self.assertFalse(resumed.actuator.observed)
+        self.assertIn(("switch", "turn_off", {"entity_id": "switch.heater"}), self.calls)
+        self.assertEqual(resumed.last_off_prediction["primary_forecast"], primary)
+        self.assertEqual(resumed.last_off_prediction["runtime_forecast"], auxiliary)
+
     # Accept legacy controls and bound optional schedule evidence without resetting valid intent.
     # Related: storage.py _valid_off_control and runtime.py frozen stop schedules.
     def test_frozen_stop_schedule_validation_preserves_thermostat_intent(self):

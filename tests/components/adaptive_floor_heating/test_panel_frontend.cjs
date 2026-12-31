@@ -194,7 +194,8 @@ const fs = require("node:fs");
         candidates:[{minutes:30,minimum:22.65,samples:4}]};
       window.panel.hass={...window.hass};
     });
-    assert.match(await controls.locator(".departure-status").textContent(), /마지막 난방 단축.*30.0분 22.65°C \(4회\)/);
+    // Match the variable-OFF branch's existing candidate label; related: panel.js morning status.
+    assert.match(await controls.locator(".departure-status").textContent(), /가동시간별 예상 최저.*30.0분 22.65°C \(4회\)/);
     assert.equal(await controls.locator(".start-prediction-info").isVisible(),false);
     await saving.click();
     await page.waitForFunction(() => !window.panel.commandBusy);
