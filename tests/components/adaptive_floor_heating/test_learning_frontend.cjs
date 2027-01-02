@@ -70,6 +70,23 @@ const assert=require("node:assert/strict");const path=require("node:path");
     assert.equal(await common.evaluate(element=>element.open),true);
     assert.match(await panel.locator(".common-on-content").textContent(),/5분.*0\.30 °C.*1.*0\.20 °C.*0\.40 °C/);
     assert.equal(await panel.locator(".common-on-content svg").count(),1);
+    // Keep original elapsed positions and separate measured segments after a restart.
+    // Related: curve_api.py _heating_rises and panel.js drawCommonHeating.
+    const segments=await page.evaluate(()=>{
+      const p=window.panel,original=p.learningData;
+      p.learningData={...original,last_heating:{baseline:22.9,rises:[-.1,-.2,null,-.5,-.6]}};
+      p.drawCommonHeating();
+      const root=p.shadowRoot.querySelector(".common-on-content");
+      const path=root.querySelector('path[stroke="var(--warning-color,#e78227)"]');
+      const result={moves:(path.getAttribute("d").match(/M/g)||[]).length,
+        titles:[...root.querySelectorAll("circle title")].map(n=>n.textContent),
+        notice:p.shadowRoot.querySelector(".common-notice").textContent};
+      p.learningData=original;p.drawCommonHeating();return result;
+    });
+    assert.equal(segments.moves,2);
+    assert.ok(segments.titles.some(text=>/직전 난방.*25분.*−?\-0\.60/.test(text)));
+    assert.ok(!segments.titles.some(text=>/직전 난방.*15분/.test(text)));
+    assert.match(segments.notice,/누락된 관측/);
     await common.locator("summary").click();
     assert.equal(await common.evaluate(element=>element.open),false);
     await panel.locator("#tab-learning").click();

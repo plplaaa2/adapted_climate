@@ -20,6 +20,30 @@ def predict(rows=None, **changes):
 
 
 class HybridPeakTests(unittest.TestCase):
+    # Prefer valid display evidence without mutating control or rewriting legacy records.
+    # Related: peak_prediction.py, storage.py and runtime.py frozen OFF snapshots.
+    def test_primary_snapshot_prefers_hybrid_and_preserves_runtime(self):
+        from custom_components.adaptive_floor_heating.peak_prediction import primary_peak_snapshot, valid_peak_snapshot
+        hybrid = predict()
+        runtime = dict(model="runtime", source="prediction", predicted_peak=24.8, generated_at=1000)
+        live = dict(off_model="runtime", predicted_peak=24.8, generated_at=1000,
+                    residual_preview=hybrid, runtime_forecast=runtime)
+        original = deepcopy(live)
+        primary = primary_peak_snapshot(live)
+        self.assertEqual(primary, dict(model="hybrid", source="residual_preview",
+                                      predicted_peak=hybrid["predicted_peak"], generated_at=1000))
+        self.assertEqual(live, original)
+        for bad in (None, {}, {**hybrid, "predicted_peak": 99}):
+            self.assertEqual(primary_peak_snapshot({**live, "residual_preview": bad}), runtime)
+        for bad in (float("nan"), float("inf"), True, 10**400):
+            self.assertFalse(valid_peak_snapshot({**runtime, "predicted_peak": bad}))
+        saved = dict(off_at=1000, predictions={"curve": 24.8}, confidences={"curve": None},
+                     comparison_counts={"curve": 0}, selected_model="curve", off_model="runtime")
+        self.assertEqual(_decode_off_prediction(saved), saved)
+        enriched = {**saved, "primary_forecast": primary, "runtime_forecast": runtime}
+        self.assertEqual(_decode_off_prediction(enriched), enriched)
+        self.assertEqual(_decode_off_prediction({**saved, "primary_forecast": {"broken": True}}), saved)
+
     # Reject every malformed numeric path without float-conversion exceptions or legacy rewrites.
     # Related: peak_prediction.py valid_forecast and storage.py _decode_off_prediction.
     def test_forecast_validation_bounds_numbers_before_float_conversion(self):

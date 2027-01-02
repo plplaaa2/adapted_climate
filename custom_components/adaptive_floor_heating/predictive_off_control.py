@@ -9,7 +9,7 @@ import time
 from .controller import Decision
 from .departure_cooling import last_run
 from .curve_learning import MIN_RUNTIME_SAMPLES, CurveCycle, CurveStandards
-from .peak_prediction import forecast_with_sunrise, heating_outdoor_bucket
+from .peak_prediction import forecast_with_sunrise, heating_outdoor_bucket, valid_peak_snapshot, primary_peak_snapshot
 from .extension_history import copy_evidence
 
 _LOGGER = logging.getLogger(f"{__package__}.runtime")
@@ -187,12 +187,6 @@ class PredictiveOffControl:
         if result:
             morning.update(candidates=result["candidates"], floor=floor)
             self._saving_review_reason = "cutoff_not_confirmed"
-            # A current hold can size an extension before it is safe to stop.
-            # Related: departure_cooling.py, runtime.py, frontend/panel.js.
-            current = result["candidates"][0]
-            if morning.get("kind") == "workday" and current["minutes"] == elapsed:
-                morning["extension_target"] = min(self.controller.stop_target("auto"),
-                                                  max(self.controller.target, current["required_peak"]))
             if result["stop_now"]:
                 required = max(self.controller.target, result["candidates"][0]["required_peak"])
                 if required <= self.controller.stop_target("auto") and min(forecast["predicted_peak"],
@@ -344,10 +338,12 @@ class PredictiveOffControl:
         # Related: departure_cooling.py, runtime.py.
         morning_target = None
         # Never reuse a previous interval's estimate. Related: runtime.py, departure_cooling.py.
-        self.morning_plan.pop("extension_target", None)
+        self.morning_plan.pop("live_peak", None)
         workday = (self.automatic_saving and self.morning_plan.get("kind") == "workday"
                    and self.morning_plan.get("status") == "ready" and not self.sunrise_control_active)
-        if (deficit or self.morning_plan.get("review") or workday) and not minimum_on:
+        if workday and forecast:
+            self.morning_plan["live_peak"] = forecast["predicted_peak"]
+        if not workday and (deficit or self.morning_plan.get("review")) and not minimum_on:
             try:
                 morning_target = self._morning_cutoff(now, cycle, plan, forecast, temperature)
             except Exception as err:
@@ -357,20 +353,12 @@ class PredictiveOffControl:
         # Related: runtime.py, departure_cooling.py.
         if morning_target is not None:
             deficit = 0.0
-        # Use the reviewed workday goal only for extension sizing. An early stop still
-        # needs last_run confirmation. Related: runtime.py, storage.py, frontend/panel.js.
-        extension_target = self.morning_plan.get("extension_target") if workday else None
-        if (workday and not minimum_on and extension_target is None and forecast and self.morning_plan.get("review")
-                and self._saving_review_reason not in ("review_error", "ineligible")):
-            extension_target = self.morning_plan["review"]["required_peak"]
-        if extension_target is not None and morning_target is None:
-            deficit = max(0.0, extension_target - forecast["predicted_peak"])
         extra = 0.0
         # Capture the review's inputs once; final command and persistence are handled by runtime.py.
         # Related: extension_history.py, storage.py, curve_storage.py.
         review = self._extension_review_context = {
             "status": "not_evaluated", "reason": "NO_RUNTIME_PLAN", "dynamic_reason": "NOT_REVIEWED",
-            "path": "none", "target": extension_target if extension_target is not None else target,
+            "path": "none", "target": target,
             "predicted_peak": forecast.get("predicted_peak") if forecast else None, "deficit": deficit,
             "outdoor_status": forecast.get("outdoor_status") if forecast else None,
             "peak_samples": forecast.get("nearby_samples") if forecast else None,
@@ -407,8 +395,7 @@ class PredictiveOffControl:
                        if due and morning_target is None and not minimum_on else 0.0)
             if due and morning_target is None and not minimum_on:
                 review["reason"] = review["dynamic_reason"]
-            if (due and morning_target is None and not dynamic and "dynamic_extension" not in plan
-                    and (extension_target is None or deficit)):
+            if due and morning_target is None and not dynamic and "dynamic_extension" not in plan:
                 lag = self._common_lag(cycle, temperature, evidence=common_details)
             if lag and (lag[0] <= plan.get("common_report", 0) or lag[1] <= plan.get("common_bucket", 0)):
                 lag = None
@@ -457,15 +444,20 @@ class PredictiveOffControl:
             elif dynamic > 0 and remaining <= 1e-8:
                 review["reason"] = review.get("limit_reason", "NO_REMAINING_TIME")
         runtime_decision = self._apply_runtime_off(decision, now, minimum_on, target, temperature, cycle, model)
+        # Preserve the independent runtime estimate before hybrid or morning decisions publish another peak.
+        # Related: peak_prediction.py primary_peak_snapshot and runtime.py display-only snapshots.
+        if self.off_prediction and self.off_prediction.get("off_model") == "runtime":
+            snapshot = dict(model="runtime", source="prediction",
+                            predicted_peak=self.off_prediction.get("predicted_peak"),
+                            generated_at=self.off_prediction.get("generated_at"))
+            if valid_peak_snapshot(snapshot):
+                self.off_prediction["runtime_forecast"] = snapshot
         plan = self.runtime_off_plan
 
         # Keep the runtime cutoff authoritative; related: peak_prediction.py, storage.py and frontend/panel.js.
         planned_minutes = plan.get("planned_minutes") if plan else None
         at_cutoff = runtime_decision is not None and runtime_decision.state == "PREDICTIVE_OFF"
         control = self._reservation_control(plan, at_cutoff, deficit)
-        if extension_target is not None:
-            control["workday_target"] = extension_target
-            control["normal_target"] = self.controller.stop_target("auto")
         control.update(comparable_cycles=evidence.get("comparable_cycles", comparable), forecast_available=forecast is not None)
         if extra:
             control["action"] = "extend_plan"
@@ -533,6 +525,11 @@ class PredictiveOffControl:
             self.off_prediction["off_control"] = control
             if forecast is not None and self.off_prediction.get("peak_forecast") is not forecast:
                 self.off_prediction["residual_preview"] = forecast
+            # Representative publication is independent of common-curve control admission.
+            # Related: runtime.py final publication, storage.py and frontend/panel.js.
+            primary = primary_peak_snapshot(self.off_prediction)
+            if primary is not None:
+                self.off_prediction["primary_forecast"] = primary
         return runtime_decision
 
     # Use saving-only runtime support or a demand-scaled provisional floor; related: curve_storage.py.

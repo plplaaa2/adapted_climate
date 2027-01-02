@@ -286,6 +286,55 @@ const path = require("node:path");
       return plan.final===(decision+120)*1000 && plan.final-plan.initial===180000;
     }),true);
     // Confirm actual OFF timing and localized labels. Related: panel.js stopPlans and drawStopPlans.
+    // Runtime stops have no hybrid decision_forecast; keep both deadlines across delayed confirmation.
+    // Related: runtime.py frozen off_control and storage.py _valid_off_control.
+    const runtimeSchedules=await page.evaluate(()=>{
+      const p=window.panel,end=p.historyEnd/1000-1200;
+      const control={action:"plan_off",planned_minutes:62.7,extension_minutes:7.7,
+        decision_at:end,initial_off_at:end-462,planned_off_at:end};
+      const record={off_at:end+60,off_control:control};
+      const frozen=p.stopPlans({last_off_prediction:record},false);
+      const legacy={...record,off_control:{action:"plan_off",planned_minutes:62.7,extension_minutes:7.7,
+        extension_history:{reviews:[{at:end,deadline_after:end,planned_minutes:62.7,extension_minutes:7.7},
+          {at:end+120,deadline_after:end+1000,planned_minutes:62.7}]}}};
+      const recovered=p.stopPlans({last_off_prediction:legacy},false);
+      const unknown=p.stopPlans({last_off_prediction:{off_at:end+60,advance_minutes:0,
+        off_control:{action:"plan_off",planned_minutes:62.7}}},false);
+      return {frozen,recovered,unknown,end};
+    });
+    for(const plans of [runtimeSchedules.frozen,runtimeSchedules.recovered]){
+      assert.equal(plans.length,1);
+      assert.equal(plans[0].final,runtimeSchedules.end*1000);
+      assert.equal(plans[0].initial,(runtimeSchedules.end-462)*1000);
+      assert.equal(plans[0].early,null);
+    }
+    assert.deepEqual(runtimeSchedules.unknown,[]);
+    // A thermostat stop can precede both stored deadlines, beyond the current history range.
+    // Keep actual OFF separate from frozen initial/final reservations on desktop and mobile.
+    for(const width of [1024,390]){
+      await page.setViewportSize({width,height:1200});
+      const futurePlans=await page.evaluate(()=>{
+        const p=window.panel,state=p.selectedState(),attrs=state.attributes,events=p.operationEvents;
+        const off=p.historyEnd/1000-10;
+        state.attributes={...attrs,heater_confirmed_on:false,runtime_off_plan:null,
+          last_off_prediction:{off_at:off,off_control:{action:"base_control",planned_minutes:null,
+            decision_at:off-1,initial_off_at:off+300,planned_off_at:off+600}}};
+        p.operationEvents=[];
+        p.drawHistory();
+        const chart=p.shadowRoot.querySelector("#dashboard .history-chart");
+        const counts=Object.fromEntries(["initial-stop-plan","revised-stop-plan","early-stop"].map(name=>
+          [name,chart.querySelectorAll('[data-series="'+name+'"]').length]));
+        const early=chart.querySelector('[data-series="early-stop"]');
+        const final=chart.querySelector('[data-series="revised-stop-plan"]');
+        const result={counts,off:early?Number(early.dataset.time):null,expected:off*1000,
+          finalVisible:!!final && Number(final.getAttribute("x1"))<=chart.clientWidth};
+        state.attributes=attrs;p.operationEvents=events;p.drawHistory();
+        return result;
+      });
+      assert.deepEqual(futurePlans.counts,{"initial-stop-plan":1,"revised-stop-plan":1,"early-stop":1});
+      assert.equal(futurePlans.off,futurePlans.expected);
+      assert.equal(futurePlans.finalVisible,true);
+    }
     assert.equal(await graph.locator('[data-series="early-stop"]').count(),0);
     for (const english of [false,true]) {
       const result=await page.evaluate(english=>{
@@ -304,6 +353,53 @@ const path = require("node:path");
         return [Number(line.dataset.time)===record.off_at*1000,svg.querySelector('text[y="52"]').textContent];
       },english);
       assert.deepEqual(result,[true,english?"Early stop 20:41 (-5m 46s)":"조기 종료 20:41 (-5분 46초)"]);
+    }
+    // Keep primary peaks consistent across cards, chart references and units; preserve legacy records.
+    // Related: runtime.py frozen snapshots, panel.js primary helpers and export whitelists.
+    for(const unit of ["°C","°F"]){
+      const result=await page.evaluate(unit=>{
+        const p=window.panel,s=p.selectedState(),attrs=s.attributes,config=p._hass.config,events=p.operationEvents;
+        const at=p.historyEnd/1000-600;
+        const primary={model:"hybrid",source:"residual_preview",predicted_peak:23.4,generated_at:at};
+        const runtime={model:"runtime",source:"prediction",predicted_peak:24.8,generated_at:at};
+        const raw={model:"curve",off_model:"runtime",predicted_peak:24.8,generated_at:at,
+          primary_forecast:primary,runtime_forecast:runtime};
+        p._hass.config={...config,unit_system:{temperature:unit}};
+        s.attributes={...attrs,heater_confirmed_on:true,active_off_model:"runtime",off_prediction:raw};
+        p.operationEvents=[];p.renderPrediction(s,false,unit);p.drawHistory();
+        const root=p.shadowRoot;
+        const live=root.querySelector('[data-prediction="live-peak"]').textContent;
+        const auxiliary=root.querySelector('[data-prediction="runtime-peak"]').textContent;
+        const card=root.querySelector('[data-direction="off"]').textContent;
+        const summary=root.querySelector('#dashboard .history-chart').parentElement.textContent;
+        s.attributes={...s.attributes,heater_confirmed_on:false,last_off_prediction:{...raw,off_at:at,predictions:{curve:24.8}}};
+        p.renderPrediction(s,false,unit);
+        const stopped=root.querySelector('[data-prediction="live-peak"]').textContent;
+        const reference=p.savedPredictionSeries().reference;
+        const old={off_at:at,off_model:"runtime",predictions:{curve:24.8}};
+        const legacy=p.savedPredictionSeries(old,null).reference;
+        const invalid=p.savedPredictionSeries({...old,primary_forecast:{...primary,predicted_peak:null}},null).reference;
+        const exported=p.compactPredictionHistory({test:[{s:"auto",lu:at,a:{off_prediction:raw,last_off_prediction:s.attributes.last_off_prediction}}]},"test").test[0].a;
+        const view=p.predictionCycleView({peak_temperature:23.3},s.attributes.last_off_prediction,unit);
+        const historical=JSON.stringify(view.groups);
+        s.attributes=attrs;p._hass.config=config;p.operationEvents=events;p.renderPrediction(s,false,config.unit_system.temperature);p.drawHistory();
+        return {live,auxiliary,card,summary,stopped,historical,exported,reference:reference?.points[0].value,legacy:legacy?.points[0].value,invalid:invalid?.points[0].value};
+      },unit);
+      const primary=unit==="°F"?74.12:23.4, runtime=unit==="°F"?76.64:24.8;
+      assert.ok(result.live.includes(primary.toFixed(1)),JSON.stringify(result));
+      assert.ok(result.stopped.includes(primary.toFixed(1)));
+      assert.ok(result.auxiliary.includes(runtime.toFixed(1)));
+      assert.ok(result.card.includes(primary.toFixed(1)));
+      assert.ok(result.summary.includes(primary.toFixed(2)));
+      assert.ok(Math.abs(result.reference-primary)<1e-8);
+      assert.ok(Math.abs(result.legacy-runtime)<1e-8);
+      assert.equal(result.invalid,result.legacy);
+      assert.ok(result.historical.includes(primary.toFixed(1)));
+      assert.ok(result.historical.includes(runtime.toFixed(1)));
+      for(const key of ["off_prediction","last_off_prediction"]){
+        assert.equal(result.exported[key].primary_forecast.predicted_peak,23.4);
+        assert.equal(result.exported[key].runtime_forecast.predicted_peak,24.8);
+      }
     }
     await page.evaluate(()=>{window.hass.connection.connected=false;window.panel.hass={...window.hass};});
     assert.equal(await graph.locator(".history-chart svg").count(),0);

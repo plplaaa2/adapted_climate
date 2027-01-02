@@ -614,6 +614,115 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.runtime._set_minimum_off_deadline(3000.0)
         self.assertEqual(self.runtime._minimum_off_until, 3000.0)
 
+    # Use real runtime/actuator dispatch with a virtual Climate and deterministic acknowledgements.
+    # Related: runtime.py maximum cutoff/Climate buffering, actuator.py request.
+    async def _start_climate_maximum_case(self):
+        self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
+        self.entry.data["heater"] = "climate.boiler"
+        self.entry.options.update(climate_low=18, climate_high=30)
+        self.write("sensor.room", "18")
+        self.write("climate.boiler", "heat", {"temperature":18, "hvac_action":"idle"})
+        commands = []
+        async def send(domain, action, data, blocking):
+            value = data["temperature"]
+            commands.append(value)
+            self.write("climate.boiler", "heat", {"temperature":value,
+                       "hvac_action":"heating" if value == 30 else "idle"}, sample=False)
+        self.hass.services.async_call = send
+        self.assertTrue(await self.integration.async_setup_entry(self.hass, self.entry))
+        self.runtime = self.entry.runtime_data
+        r = self.runtime
+        r.actuator._confirmation_delay = r.actuator._stability_seconds = 0
+        r.actuator._timeout = 1
+        r.set_mode("heat")
+        await self.settle()
+        self.assertTrue(r.actuator.observed)
+        self.assertFalse(r.actuator.busy)
+        self.assertEqual(commands, [30])
+        return r, commands
+
+    # The maximum deadline must remain scheduled even when an ordinary OFF is target-buffered.
+    # Related: runtime.py evaluate final priority, scheduler and protective_stop.
+    async def test_climate_maximum_runtime_preempts_target_buffer_at_exact_deadline(self):
+        r, commands = await self._start_climate_maximum_case()
+        r.set_target(20.1)
+        self.assertIsNotNone(r._climate_target_timer)
+        self.write("sensor.room", "25", sample=False)
+        deadline = self.hass.loop.time()+2
+        r._maximum_on_deadline = deadline
+        r.evaluate()
+        self.assertEqual(r.decision.state, "IDLE")
+        self.assertFalse(r._runtime_limit_stop_pending)
+        self.assertEqual(commands, [30])
+        self.assertAlmostEqual(r._timer.when(), deadline, delta=.02)
+        with patch.object(self.hass.loop, "time", return_value=deadline):
+            r.evaluate()
+        self.assertEqual(r.decision.state, "MAXIMUM_RUNTIME_LIMIT")
+        self.assertTrue(r._runtime_limit_stop_pending)
+        await self.settle()
+        self.assertEqual(commands, [30,18])
+        self.assertFalse(r.actuator.observed)
+        self.assertEqual(r.curve_tracker.cycle.off_reason, "MAXIMUM_RUNTIME_LIMIT")
+        r._climate_target_timer.cancel()
+        r._climate_target_ready()
+        await self.settle()
+        self.assertEqual(commands, [30,18])
+
+    # A pre-existing thermostat OFF cannot leave a pending ON stability task above the hard cap.
+    # Related: runtime.py maximum priority and actuator.py OFF preemption/coalescing.
+    async def test_climate_maximum_runtime_cancels_pending_on_after_thermostat_stop(self):
+        r, commands = await self._start_climate_maximum_case()
+        r.actuator._stability_seconds = .2
+        r.actuator.request(True, force=True)
+        on_task = r.actuator._task
+        await self.settle()
+        self.assertTrue(r.actuator.observed)
+        self.assertTrue(r.actuator.busy)
+        self.assertEqual(commands, [30,30])
+        self.write("sensor.room", "25", sample=False)
+        r._maximum_on_deadline = self.hass.loop.time()-1
+        r.evaluate()
+        self.assertEqual(r.decision.state, "MAXIMUM_RUNTIME_LIMIT")
+        await self.settle()
+        self.assertTrue(on_task.cancelled())
+        self.assertEqual(commands, [30,30,18])
+        off_task = r.actuator._task
+        r.evaluate()
+        self.assertIs(r.actuator._task, off_task)
+        await off_task
+        await self.settle()
+        self.assertFalse(r.actuator.observed)
+        self.assertEqual(commands, [30,30,18])
+
+    # Cover both sides of the hard boundary independently of pre-existing decisions and buffers.
+    # Related: runtime.py evaluate final command gate; real Climate dispatch is covered above.
+    async def test_maximum_runtime_prioritizes_all_existing_stop_decisions(self):
+        from custom_components.adaptive_floor_heating.controller import Decision
+        await self.start_heating()
+        r = self.runtime
+        deadline = self.hass.loop.time()+10
+        r._maximum_on_deadline = deadline
+        r._next_sensor_check = deadline+300
+        for state in ("HEATING","IDLE","PREDICTIVE_OFF","FAULT"):
+            for target_buffer, response_buffer in ((False,False),(True,False),(False,True),(True,True)):
+                for offset in (-.01,0,.01):
+                    r._runtime_limit_stop_pending = False
+                    with self.subTest(state=state,target_buffer=target_buffer,response_buffer=response_buffer,offset=offset), \
+                            patch.object(r,"climate_targets",(18,30)), \
+                            patch.object(r,"_climate_target_timer",object() if target_buffer else None), \
+                            patch.object(type(r.actuator),"busy",new_callable=PropertyMock,return_value=response_buffer), \
+                            patch.object(r.controller,"decide",return_value=Decision(state=="HEATING",state)), \
+                            patch.object(self.hass.loop,"time",return_value=deadline+offset), \
+                            patch.object(r.actuator,"request") as request:
+                        r.evaluate()
+                        if offset < 0:
+                            self.assertNotEqual(r.decision.state,"MAXIMUM_RUNTIME_LIMIT")
+                            self.assertFalse(r._runtime_limit_stop_pending)
+                        else:
+                            self.assertEqual(r.decision.state,"MAXIMUM_RUNTIME_LIMIT")
+                            self.assertTrue(r._runtime_limit_stop_pending)
+                            self.assertFalse(request.call_args.args[0])
+
     async def test_climate_maximum_runtime_preempts_response_stability(self):
         self.hass.config = SimpleNamespace(units=SimpleNamespace(temperature_unit="°C"))
         self.entry.data["heater"] = "climate.boiler"
@@ -1980,16 +2089,97 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(runtime._sensor_samples["weather.home"])
         self.assertTrue(runtime.actuator.observed)
 
-    async def test_overheat_is_applied_at_the_next_sensor_check(self):
+    # Stop on a fresh HA report before the scheduled sample, without extra learning observations.
+    # Related: runtime.py _read_current_temperature and controller.py.
+    async def test_fresh_stop_temperature_does_not_wait_for_learning_sample(self):
+        await self.start_heating()
+        runtime = self.runtime
+        runtime.controller.mode = "auto"
+        deadline = runtime._next_sensor_check
+        learning = runtime._next_learning_sample
+        wall = datetime.now(UTC).timestamp()
+        runtime.runtime_off_plan = dict(model="runtime", planned_minutes=40, planned_off_at=wall+600,
+                                       original_planned_minutes=35, extension_minutes=5, off_learning_source="global")
+        runtime._runtime_off_started_at = runtime.actuator.changed_at
+        runtime._runtime_off_planned_at = self.hass.loop.time()+600
+        buckets = dict(runtime.curve_tracker.cycle.heating_buckets)
+        self.write("sensor.room", "21", sample=False)
+        reported = self.states["sensor.room"].last_reported
+        with patch.object(self.hass.loop, "time", return_value=deadline - 1), \
+                patch.object(runtime, "_report_learning_temperature", wraps=runtime._report_learning_temperature) as learn:
+            runtime.evaluate()
+            learn.assert_not_called()
+        self.assertEqual(runtime.controller.temperature, 21)
+        self.assertEqual(runtime.temperature_last_reported, reported)
+        self.assertEqual(runtime._next_sensor_check, deadline)
+        self.assertEqual(runtime._next_learning_sample, learning)
+        self.assertEqual(runtime.curve_tracker.cycle.heating_buckets, buckets)
+        self.assertFalse(runtime.decision.heating)
+        await self.settle()
+        self.assertFalse(runtime.actuator.observed)
+        # Both OFF observers must use the fresh control reading without extra ON samples.
+        # Related: runtime.py _state_event and curve_tracker.py switch.
+        self.assertEqual(runtime.curve_tracker.cycle.off_temperature, 21)
+        self.assertEqual(runtime.observation.off_temperature, 21)
+        self.assertEqual(runtime.curve_tracker.cycle.off_reports[0][1], 21)
+        self.assertEqual(runtime.last_off_prediction["off_control"]["initial_off_at"], wall+300)
+        self.assertEqual(runtime.last_off_prediction["off_control"]["planned_off_at"], wall+600)
+
+    # Close elapsed ON bins with their held readings before setting the confirmed OFF anchor.
+    # Related: runtime.py _state_event, curve_tracker.py advance and residual learning.
+    async def test_fresh_off_anchor_preserves_elapsed_buckets_and_residual(self):
+        await self.start_heating()
+        r = self.runtime
+        r.actuator._timeout = 1
+        self.confirm_commands = False
+        wall = datetime.now(UTC).timestamp()
+        cycle = r.curve_tracker.cycle
+        cycle.started_at, cycle.last_tick, cycle.next_tick = wall-290, wall-290, wall+10
+        original_history = cycle.on_history.dump()
+        r._next_sensor_check = self.hass.loop.time()+300
+        self.write("sensor.room", "21", sample=False)
+        r.evaluate()
+        frozen = dict(r._predictive_stop.forecast)
+        self.assertEqual(cycle.off_at, None)
+        await self.settle()
+        with patch("time.time", return_value=wall+11):
+            self.write("switch.heater", "off", sample=False)
+        self.assertEqual(cycle.heating_buckets, {0: 0})
+        self.assertEqual(cycle.on_history.dump(), original_history)
+        self.assertEqual(cycle.off_temperature, 21)
+        self.assertEqual(r.observation.off_temperature, 21)
+        self.assertEqual(cycle.peak_tracker.peak_temperature, 21)
+        self.assertEqual(r.last_off_prediction["decision_target"], r.controller.stop_target())
+        self.assertEqual(frozen["stop_state"], "IDLE")
+        off = cycle.off_at
+        for seconds, temperature in ((600,21.4),(900,21.2),(1200,21.1)):
+            r.curve_tracker.report_temperature(temperature, off+seconds)
+        result = next(row for row in r.curve_tracker.take_results() if row.cycle_id == cycle.id)
+        self.assertEqual(result.off_temperature, 21)
+        self.assertAlmostEqual(result.residual_rise, .4)
+
+    # Identical values can have a newer HA report; never replace its provenance with the poll time.
+    # Related: predictive_off_control.py _common_curve_evidence.
+    async def test_unchanged_temperature_refreshes_actual_report_time(self):
+        await self.start_heating()
+        r = self.runtime
+        deadline = r._next_sensor_check
+        previous = r.temperature_last_reported
+        self.write("sensor.room", "18", sample=False)
+        reported = self.states["sensor.room"].last_reported
+        r._read_current_temperature(deadline - 1)
+        self.assertGreater(reported, previous)
+        self.assertEqual(r.temperature_last_reported, reported)
+        self.assertEqual(r.controller.temperature, 18)
+        self.assertEqual(r._next_sensor_check, deadline)
+        self.assertTrue(r.actuator.observed)
+
+    async def test_overheat_is_applied_from_fresh_report_before_sensor_check(self):
         await self.start_heating()
         runtime = self.runtime
         deadline = runtime._next_sensor_check
         self.write("sensor.room", "36", sample=False)
         with patch.object(self.hass.loop, "time", return_value=deadline - 1):
-            runtime.evaluate()
-        self.assertNotIn("overheat", runtime.controller.faults)
-        self.assertTrue(runtime.actuator.observed)
-        with patch.object(self.hass.loop, "time", return_value=deadline):
             runtime.evaluate()
         await self.settle()
         self.assertIn("overheat", runtime.controller.faults)
@@ -3590,7 +3780,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(r._apply_curve_prediction(Decision(True, "HEATING"), now+90).heating)
             r.runtime_off_plan = plan = initial
             r._runtime_off_planned_at = now
-            for step, (offset, goal, total) in enumerate([(0, 23.2, 51), (300, 23.1, 52), (360, 23.1, 52)]):
+            for step, offset in enumerate((0, 300, 360)):
                 clock.return_value = wall + offset
                 r.morning_plan = dict(kind="workday", status="ready", deadline=wall+3000)
                 r.temperature_last_reported = datetime.fromtimestamp(wall+offset, UTC)
@@ -3601,11 +3791,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                     forecast["predicted_peak"] = 23.2
                 result = r._apply_curve_prediction(Decision(True, "HEATING"), now+offset)
                 support = r.hybrid_control_support
-                self.assertEqual(support.get("workday_target"), goal)
-                self.assertAlmostEqual(plan["planned_minutes"], total)
+                self.assertNotIn("workday_target", support)
+                self.assertEqual(plan["planned_minutes"], 51)
                 self.assertTrue(_valid_off_control(support))
                 self.assertIsNotNone(_decode_runtime_off_plan(plan))
-                self.assertEqual(result.heating, step < 2)
+                self.assertEqual(result.heating, step == 0)
         r.curve_store = None
 
     # Exercise fresh inverse grants and bounded fallback. Related: predictive_off_control.py, storage.py.
@@ -3910,8 +4100,14 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 live = r.off_prediction
                 self.assertEqual(live["off_control"]["action"], "plan_off")
                 self.assertEqual(live["off_model"], "runtime" if age else "hybrid")
+                # Display selection must not override stale-evidence control admission or runtime evidence.
+                # Related: peak_prediction.py primary_peak_snapshot and curve_storage.py accuracy.
+                self.assertEqual(live["primary_forecast"]["model"], "hybrid")
+                self.assertEqual(live["runtime_forecast"]["model"], "runtime")
                 if age:
                     self.assertIn("residual_preview", live)
+                    self.assertEqual(live["primary_forecast"]["predicted_peak"], live["residual_preview"]["predicted_peak"])
+                    self.assertEqual(live["runtime_forecast"]["predicted_peak"], live["predicted_peak"])
                     continue
                 self.assertNotIn("residual_preview", live)
                 self.assertTrue(valid_forecast(live["peak_forecast"]))
@@ -3922,6 +4118,103 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.curve_store = None
 
     # Verify final requests across restart and shifting weather; related: runtime.py, storage.py.
+    # Freeze runtime-only schedules before delayed OFF, then retain them in saved comparisons.
+    # Related: storage.py _valid_off_control and panel.js stopPlans.
+    async def test_runtime_stop_schedule_survives_delayed_off_and_comparison(self):
+        import time
+        from copy import deepcopy
+        from custom_components.adaptive_floor_heating.controller import Decision
+        from custom_components.adaptive_floor_heating.storage import decode_state
+
+        await self.start_heating()
+        r = self.runtime
+        r.actuator._timeout = 1
+        r.controller.mode = "auto"
+        now, wall = self.hass.loop.time(), time.time()
+        r._next_sensor_check = now + 300
+        r.runtime_off_plan = dict(model="runtime", planned_minutes=40, planned_off_at=wall,
+                                 original_planned_minutes=35, extension_minutes=5, off_learning_source="global")
+        r._runtime_off_started_at = r.actuator.changed_at
+        r._runtime_off_planned_at = now
+        control = dict(action="plan_off", reason="EXTENSION_LIMIT", comparable_cycles=0,
+                       planned_minutes=40, extension_minutes=5, forecast_available=False)
+        live = dict(model="curve", off_model="runtime", predicted_peak=24.8, generated_at=wall,
+                    off_control=control, advance_minutes=0,
+                    residual_preview=dict(kind="weighted_residual_v1", temperature=22.3, base_residual=1.1,
+                                          predicted_peak=23.4, sample_count=3, nearby_samples=3, weight_sum=3),
+                    primary_forecast=dict(model="hybrid", source="residual_preview", predicted_peak=23.4, generated_at=wall),
+                    runtime_forecast=dict(model="runtime", source="prediction", predicted_peak=24.8, generated_at=wall))
+        self.confirm_commands = False
+        def scheduled_stop(*args):
+            r.off_prediction = deepcopy(live)
+            return Decision(False, "PREDICTIVE_OFF")
+        with patch.object(r, "_apply_curve_prediction", side_effect=scheduled_stop), \
+                patch("time.time", return_value=wall):
+            r.evaluate()
+        frozen = deepcopy(r._predictive_stop.forecast["off_control"])
+        self.assertEqual(frozen["initial_off_at"], wall-300)
+        self.assertEqual(frozen["planned_off_at"], wall)
+        self.assertEqual(frozen["decision_at"], wall)
+        persisted = decode_state(r.snapshot())["operating_state"]["predictive_stop"]["forecast"]["off_control"]
+        self.assertEqual(persisted, frozen)
+        await self.settle()
+        with patch("time.time", return_value=wall+60):
+            self.write("switch.heater", "off", sample=False)
+        await self.settle()
+        confirmed = r.last_off_prediction["off_control"]
+        self.assertEqual({key: confirmed[key] for key in frozen}, frozen)
+        self.assertNotIn("decision_forecast", r.last_off_prediction)
+        self.assertEqual(decode_state(r.snapshot())["last_off_prediction"]["off_control"], confirmed)
+        off_at = r.last_off_prediction["off_at"]
+        r._record_peak_comparison(23.5, off_at, off_at+300, completed_at=wall+600)
+        self.assertEqual(r.last_peak_comparison["off_control"], confirmed)
+        # Freeze representative and auxiliary forecasts at request time across delayed OFF/restart.
+        # Related: storage.py snapshot validation and curve_storage.py representative accuracy.
+        for key in ("primary_forecast", "runtime_forecast"):
+            self.assertEqual(r.last_off_prediction[key], live[key])
+            self.assertEqual(decode_state(r.snapshot())["last_off_prediction"][key], live[key])
+            self.assertEqual(r.last_peak_comparison[key], live[key])
+        self.assertEqual(r.last_off_prediction["predictions"]["curve"], 24.8)
+
+    # Reproduce a stale cached report at a real cutoff with a fresher HA value and report time.
+    # Related: runtime.py evaluate, predictive_off_control.py _common_curve_evidence/_hybrid_peak.
+    async def test_latest_sensor_value_reaches_real_hybrid_cutoff(self):
+        import time
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+        from custom_components.adaptive_floor_heating.peak_prediction import sample
+        await self.start_heating()
+        r = self.runtime
+        now, wall = self.hass.loop.time(), time.time()
+        r.controller.mode, r.controller.target, r.controller.temperature = "auto", 22.5, 22.3
+        r._next_sensor_check = now+300
+        r._curve_cleanup_at = now+86400
+        r.actuator.changed_at = now-46*60
+        model = CurveStandards()
+        model.peak_samples = [sample(22.6, 22.6, 23.4, d, None, wall-8000-d) for d in (35,40,45,50,55)]
+        model.load_runtime_samples([(35,.7),(45,1.1),(55,1.4)])
+        r.curve_store = SimpleNamespace(model=model, common_on_curve=[
+            dict(index=i, samples=21, observed_mean=.205) for i in range(9)])
+        cycle = r.curve_tracker.cycle = CurveCycle("fresh-cutoff",wall-46*60,"THRESHOLD_START","BALANCED",
+            "WARM_HEATING",22.6,22.6,wall,wall+300)
+        cycle.heating_buckets = dict.fromkeys(range(9),0.)
+        r.runtime_off_plan = dict(model="runtime",planned_minutes=46,planned_off_at=wall,
+            original_planned_minutes=41,extension_minutes=5,off_learning_source="global",outdoor_temperature=None)
+        r._runtime_off_started_at, r._runtime_off_planned_at = r.actuator.changed_at, now
+        r._maximum_on_deadline = now+3600
+        r.temperature_last_reported = datetime.fromtimestamp(wall-2064,UTC)
+        self.write("sensor.room","22.6",sample=False)
+        self.states["sensor.room"].last_reported = datetime.fromtimestamp(wall-10,UTC)
+        try:
+            with patch("time.time",return_value=wall), patch.object(r.actuator,"request") as request:
+                r.evaluate()
+                self.assertFalse(request.call_args.args[0])
+            self.assertEqual(r.off_prediction["off_model"],"hybrid")
+            self.assertEqual(r.off_prediction["peak_forecast"]["temperature"],22.6)
+            self.assertAlmostEqual(r.off_prediction["predicted_peak"],23.195)
+            self.assertEqual(r._next_sensor_check,now+300)
+        finally:
+            r.curve_store = None
+
     async def test_weather_shift_cannot_reopen_a_completed_extension(self):
         import time
         from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
@@ -4019,6 +4312,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.workday_sensor, r.departure_time = "binary_sensor.today", clock(8)
         r.automatic_saving = True
         model = CurveStandards()
+        model.peak_delay.update(WARM_HEATING=(20, 4), PREDICTIVE_WARM_HEATING=(20, 4))
+        model.buckets["COOLING"].update({i: (-.01, 4) for i in range(60)})
         model.load_runtime_samples([(15, .3), (30, .7), (35, .8)] * 4)
         holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.2,
                       lag=60, outdoor=4, cooling={}, target_temperature=23,
@@ -4041,7 +4336,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                   patch.object(r, "_hybrid_peak", return_value=(forecast, 3)),
                   patch.object(r, "_morning_cutoff", wraps=r._morning_cutoff) as cutoff):
                 if validation != "normal":
-                    patcher = patch("custom_components.adaptive_floor_heating.predictive_off_control.last_run",
+                    patcher = patch("custom_components.adaptive_floor_heating.morning_live.simulate",
                                     **({"side_effect": ValueError("review unavailable")} if validation == "error"
                                        else {"return_value": None}))
                     with patcher as validation_result:
@@ -4049,11 +4344,11 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                         self.assertGreater(validation_result.call_count, 0)
                 else:
                     self.write("sensor.room", str(temperature))
-                self.assertIn("review", r.morning_plan)
+                self.assertNotIn("review", r.morning_plan)
                 self.assertEqual(r._predictive_off_target(), 23.5)
                 self.assertEqual(r.decision.state, expected)
                 if expected == "PREDICTIVE_OFF" and forecast is not None:
-                    self.assertGreater(cutoff.call_count, 0)
+                    cutoff.assert_not_called()
                     self.assertEqual(r.morning_plan["status"], "saving_off")
                     self.assertEqual(r._predictive_stop.target, 23)
                     self.confirm_commands = False
@@ -4084,7 +4379,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "missing_forecast": {},
             "rejected_cooling": dict(forecast={"predicted_peak": 23.2}, validation="reject"),
             "review_error": dict(forecast={"predicted_peak": 23.2}, validation="error"),
-            "before_review": dict(forecast={"predicted_peak": 23.2}, elapsed=15),
+            "before_review": dict(forecast={"predicted_peak": 23.2}, elapsed=10),
             "minimum_on": dict(forecast={"predicted_peak": 23.2}, minimum_on=1801),
             "ordinary_minimum_on": dict(temperature=23.5, minimum_on=1801, expected="WAIT_MIN_ON"),
             "existing_reservation": dict(planned=40),
@@ -4111,6 +4406,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.sunrise_enabled = True
         r.automatic_saving = True
         model = CurveStandards()
+        model.peak_delay.update(WARM_HEATING=(20, 4), PREDICTIVE_WARM_HEATING=(20, 4))
+        model.buckets["COOLING"].update({i: (-.01, 4) for i in range(60)})
         model.load_runtime_samples([(15, .3), (30, .7), (35, .8)] * 4)
         holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.2,
                       lag=60, outdoor=4, cooling={}, target_temperature=23,
@@ -4128,8 +4425,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                 r.departure_time = clock(8)
                 r.evaluate()
                 self.assertEqual(r.morning_plan["priority"], "automatic")
-                self.assertAlmostEqual(r.morning_plan["review"]["minutes"], 30)
-                self.assertEqual(r.morning_plan["review"]["required_peak"], 23.2)
+                self.assertNotIn("review", r.morning_plan)
                 self.assertNotIn("decision_target", r.morning_plan)
                 self.assertEqual(r._predictive_off_target(), 23.5)
                 current.return_value += 1800
@@ -4169,6 +4465,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.sunrise_enabled = True
         r.automatic_saving = True
         model = CurveStandards()
+        model.peak_delay.update(WARM_HEATING=(20, 4), PREDICTIVE_WARM_HEATING=(20, 4))
+        model.buckets["COOLING"].update({i: (-.01, 4) for i in range(60)})
         model.load_runtime_samples([(20, .5), (40, 1)] * 5)
         holds = [dict(completed=True, peak_confirmed=True, start=22.5, off=22.9, peak=23.5,
                       lag=90, outdoor=4, cooling={}, target_temperature=23,
@@ -4226,6 +4524,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r._solar_sunrise = wall - 2700
         days = [r._solar_sunrise-i*86400 for i in range(1, 4)]
         model = CurveStandards()
+        model.peak_delay.update(WARM_HEATING=(20, 4), PREDICTIVE_WARM_HEATING=(20, 4))
+        model.buckets["COOLING"].update({i: (-.01, 4) for i in range(60)})
         model.load_runtime_samples([(25, .9), (30, 1.2), (35, 1.6)] * 4)
         model.peak_samples = [sample(22, 22.8, 23.2, m, 4, wall-86400-i)
                               for i, m in enumerate((25, 27, 33, 35))]
@@ -4287,7 +4587,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             "cloudy_holiday": dict(day="off", weather="cloudy"),
         })
 
-    async def test_morning_off_reduces_final_run_only_with_matching_history(self):
+    async def test_morning_off_overrides_ordinary_extension_with_live_cooling(self):
         import time
         from datetime import time as clock
         from custom_components.adaptive_floor_heating.controller import Decision
@@ -4300,6 +4600,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         r.actuator.observed = True
         r.actuator.changed_at = now - 1800
         model = CurveStandards()
+        model.peak_delay.update(WARM_HEATING=(20, 4), PREDICTIVE_WARM_HEATING=(20, 4))
+        model.buckets["COOLING"].update({i: (-.01, 4) for i in range(60)})
         model.load_runtime_samples([(25, .9), (30, 1.2), (35, 1.6)] * 4)
         r.curve_store = SimpleNamespace(model=model, morning_holds=[])
         r.prediction_mode = "balanced"
@@ -4329,7 +4631,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(request.call_args.args[0])
             self.assertEqual(r.morning_plan["status"], "saving_off")
             self.assertEqual(r._predictive_stop.target, 23.0)
-            self.assertNotIn("extension_minutes", r.runtime_off_plan)
+            self.assertEqual(r.runtime_off_plan["extension_minutes"], 5)
+            self.assertEqual(r.morning_plan["simulation"]["reason"], "covered")
         r.curve_store = None
 
     async def test_hybrid_can_advance_supported_plan_at_auto_peak_target(self):

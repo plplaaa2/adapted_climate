@@ -78,6 +78,40 @@ class CurveApiTests(unittest.TestCase):
             self.runtime.actuator.observed, cycle.off_at, cycle.invalid_reason = observed, off_at, invalid
             self.assertIsNone(curve_snapshot(self.runtime)["active_heating"])
 
+    # Resume only measured post-gap endpoints and retain the original time indices.
+    # Related: curve_tracker.py restart persistence, frontend/panel.js drawCommonHeating.
+    def test_heating_display_resumes_after_restart_without_bridging_gap(self):
+        from custom_components.adaptive_floor_heating.curve_learning import CurveTracker
+        from custom_components.adaptive_floor_heating.curve_api import _active_heating_curve, _last_heating_curve
+        tracker = CurveTracker()
+        tracker.seed(False, 22.9, 1000)
+        tracker.switch(True, 1000)
+        tracker.report_temperature(22.8, 1299)
+        tracker.advance(1300)
+        tracker.report_temperature(22.7, 1599)
+        tracker.advance(1600)
+        payload = tracker.dump_state(1600)
+        # Cross the 15-minute tick while unavailable. Resume with a new absolute anchor.
+        resumed = CurveTracker()
+        resumed.restore_state(payload, now=1911, heater=True, temperature=22.5, max_gap=900)
+        resumed.report_temperature(22.5, 1911)
+        resumed.report_temperature(22.4, 2199)
+        resumed.advance(2200)
+        # An exact-boundary report applies after advance closes that bucket.
+        resumed.report_temperature(22.0, 2200)
+        resumed.report_temperature(22.3, 2499)
+        resumed.advance(2500)
+        runtime = SimpleNamespace(curve_tracker=resumed, actuator=SimpleNamespace(observed=True))
+        self.assertNotIn(2, resumed.cycle.heating_buckets)
+        self.assertEqual(_active_heating_curve(runtime)["rises"], [-.1, -.2, None, -.5, -.6])
+        restored = CurveTracker()
+        restored.restore_state(resumed.dump_state(2500), now=2501, heater=True, temperature=22.3, max_gap=900)
+        restored.report_temperature(22.3, 2501)
+        restored.switch(False, 2600)
+        runtime.curve_tracker = restored
+        runtime.actuator.observed = False
+        self.assertEqual(_last_heating_curve(runtime)["rises"], [-.1, -.2, None, -.5, -.6])
+
     def test_common_on_snapshot_is_detached(self):
         self.runtime.curve_store.common_on_curve = [{"index": 0, "rise": .3, "samples": 1}]
         result = curve_snapshot(self.runtime, now=1000)

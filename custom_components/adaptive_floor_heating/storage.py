@@ -5,7 +5,7 @@ import logging
 from math import isfinite
 from sys import float_info
 from typing import Any
-from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, valid_forecast
+from .peak_prediction import HYBRID_VERSION, WEIGHTED_VERSION, valid_forecast, valid_peak_snapshot
 from .extension_history import restored_plan_changes, restored_extension_history, valid_extension_history
 from .departure_cooling import restored_departure_state
 from .natural_cooling import NaturalCooling
@@ -73,11 +73,17 @@ def _valid_off_control(value) -> bool:
     # Keep workday and ordinary peak goals together. Related: predictive_off_control.py, frontend/panel.js.
     goals = {"workday_target", "normal_target"}
     optional = {"runtime_shutdown_limits", "reserved_runtime_shutdown_limits"}
+    # Optional frozen request-time schedule, also copied into completed comparisons.
+    # Related: runtime.py and frontend/panel.js stopPlans.
+    schedule = {"decision_at", "initial_off_at", "planned_off_at"}
     # Optional for older stop records. Related: predictive_off_control.py.
     extension = {"extension_minutes", "original_planned_minutes", "extension_limit", "extension_remaining",
                  "peak_deficit", "early_minimum_minutes", "common_gap", "common_extension", "dynamic_extension"}
     return (isinstance(value, dict)
-            and required <= set(value) <= required | optional | extension | goals | {"automatic_saving", "extension_history"}
+            and required <= set(value) <= required | optional | extension | goals | schedule | {"automatic_saving", "extension_history"}
+            and (not schedule.intersection(value) or (schedule <= value.keys()
+                 and all(_valid_wall_time(value[key]) for key in schedule)
+                 and value["initial_off_at"] <= value["planned_off_at"]))
             and ("extension_history" not in value or valid_extension_history(value["extension_history"]))
             and (not goals.intersection(value) or (goals <= value.keys()
                  and all(_finite_number(value[k], -10, 50) for k in goals)
@@ -164,9 +170,22 @@ def _valid_stop_metadata(data: dict) -> bool:
                 and valid_forecast(data["decision_forecast"]["forecast"]))))
 
 
+# Isolate optional presentation evidence from valid intent, control forecasts and reservations.
+# Related: peak_prediction.py, runtime.py and frontend/panel.js primary/runtime display.
+def _restore_peak_snapshots(data):
+    if not isinstance(data, dict):
+        return data
+    restored = dict(data)
+    for key in ("primary_forecast", "runtime_forecast"):
+        if key in restored and (not valid_peak_snapshot(restored[key])
+                or (key == "runtime_forecast" and restored[key]["model"] != "runtime")):
+            restored.pop(key)
+    return restored
+
+
 def _decode_off_prediction(data: Any) -> dict | None:
     """Discard corrupt historical diagnostics without resetting valid heating intent."""
-    data = _restore_extension_evidence(data)
+    data = _restore_peak_snapshots(_restore_extension_evidence(data))
     if data is None:
         return None
     if (isinstance(data, dict)
@@ -184,7 +203,7 @@ def _decode_off_prediction(data: Any) -> dict | None:
                                     "hybrid_summary_peak", "off_learning_source", "sunrise_saving",
                                     "decision_target", "outdoor_conditioned", "advance_minutes", "off_control",
                                     "residual_preview", "heating_start_temperature", "diagnostic_forecast", "sunrise_anticipated",
-                                    "sunrise_daylight_at_decision"})
+                                    "sunrise_daylight_at_decision", "primary_forecast", "runtime_forecast"})
             and ("diagnostic_forecast" not in data or _valid_diagnostic_forecast(data["diagnostic_forecast"]))
             and all(key not in data or type(data[key]) is bool
                     for key in ("sunrise_anticipated", "sunrise_daylight_at_decision"))
@@ -338,7 +357,7 @@ def _decode_runtime_off_plan(data: Any) -> dict | None:
     if limits is not None:
         restored["runtime_shutdown_limits"] = dict(limits)
     if "stop_forecast" in data:
-        restored["stop_forecast"] = dict(_restore_extension_evidence(data["stop_forecast"]))
+        restored["stop_forecast"] = _restore_peak_snapshots(_restore_extension_evidence(data["stop_forecast"]))
     if data.get("sunrise_anticipated") is True:
         restored["sunrise_anticipated"] = True
     if data.get("sunrise_no_extension") is True:
@@ -373,7 +392,7 @@ def _decode_predictive_stop(data: Any) -> dict | None:
             or (response is not None and (not _finite_number(response, 0, 720) or response <= 0))):
         return None
     return {
-        "cycle_id": cycle_id, "target": float(target), "forecast": dict(_restore_extension_evidence(forecast)),
+        "cycle_id": cycle_id, "target": float(target), "forecast": _restore_peak_snapshots(_restore_extension_evidence(forecast)),
         "sunrise_saving": sunrise_saving,
         "sunrise_response_minutes": float(response) if response is not None else None,
     }
@@ -386,6 +405,20 @@ def _decode_external_override_recovery(data: Any) -> dict | None:
     if data["mode"] not in ("heat", "auto") or not _valid_wall_time(data["deadline"]):
         return None
     return {"mode": data["mode"], "deadline": float(data["deadline"])}
+
+
+# Restore a granted morning deadline as absolute time, never as a fresh duration.
+# Related: runtime.py _morning_limit_snapshot/_apply_morning_limit and restart regression tests.
+def _decode_morning_limit(value):
+    required = {"cycle_id", "started_at", "target", "lower", "upper", "departure_at", "until"}
+    if (not isinstance(value, dict) or set(value) != required
+            or not isinstance(value["cycle_id"], str) or not 0 < len(value["cycle_id"]) <= 256
+            or not all(_valid_wall_time(value[key]) for key in ("started_at", "departure_at", "until"))
+            or not all(_finite_number(value[key], -10, 50) for key in ("target", "lower", "upper"))
+            or not value["lower"] <= value["target"] <= value["upper"]
+            or not value["started_at"] <= value["until"] <= value["departure_at"]):
+        return None
+    return dict(value)
 
 
 def _decode_operating_state(data: Any) -> dict | None:
@@ -408,6 +441,7 @@ def _decode_operating_state(data: Any) -> dict | None:
         "runtime_off_started_at": wall("runtime_off_started_at"),
         "runtime_off_planned_at": wall("runtime_off_planned_at"),
         "runtime_off_plan": _decode_runtime_off_plan(data.get("runtime_off_plan")),
+        "morning_limit": _decode_morning_limit(data.get("morning_limit")),
         "extension_history": restored_extension_history(data.get("extension_history")),
         "plan_changes": restored_plan_changes(data.get("plan_changes")),
         "plan_change_dropped": (data["plan_change_dropped"] if type(data.get("plan_change_dropped")) is int
@@ -422,7 +456,7 @@ def _decode_operating_state(data: Any) -> dict | None:
 # Restore measured comparisons as optional diagnostics, retaining their original stop evidence.
 # Related: runtime.py _record_peak_comparison and test_restart_resume.py.
 def _decode_peak_comparison(data: Any) -> dict | None:
-    comparison = _restore_extension_evidence(data)
+    comparison = _restore_peak_snapshots(_restore_extension_evidence(data))
     if comparison is None:
         return None
     if (not isinstance(comparison, dict)
@@ -432,7 +466,7 @@ def _decode_peak_comparison(data: Any) -> dict | None:
                                            "hybrid_summary_peak", "off_learning_source", "sunrise_saving",
                                            "off_control", "forecast_kind", "diagnostic_forecast",
                                            "advance_minutes", "decision_target", "decision_forecast",
-                                           "peak_forecast", "heating_start_temperature"})
+                                           "peak_forecast", "heating_start_temperature", "primary_forecast", "runtime_forecast"})
             or not _valid_stop_metadata(comparison)
             or ("diagnostic_forecast" in comparison and not _valid_diagnostic_forecast(comparison["diagnostic_forecast"]))
             or ("off_control" in comparison and not _valid_off_control(comparison["off_control"]))

@@ -3,7 +3,7 @@ const {chromium}=require(process.argv[2]||"playwright");
 const assert=require("node:assert/strict");
 const path=require("node:path");
 (async()=>{
-  const browser=await chromium.launch({channel:"msedge",headless:true});
+  const browser=await chromium.launch({...(process.env.CHROMIUM_PATH?{executablePath:process.env.CHROMIUM_PATH}:{channel:"msedge"}),headless:true});
   try {
     const page=await browser.newPage({viewport:{width:1100,height:1000}});
     const errors=[];page.on("pageerror",e=>errors.push(e.message));
@@ -27,6 +27,10 @@ const path=require("node:path");
               support:14,restart_minutes:51.28,penalty:10,candidates:[0,.2,.3,.4,.5].map((extra,i)=>({
                 extra,minutes:60+extra*40,risk:.35-i*.07,peak:23.7+extra,end:22.8+extra,low:22.8+extra,
                 reason:i===4?"above_target":"ok",trace:window.mode==="legacy"?null:[[0,22.7],[60,23.7+extra],[300,22.8+extra]]}))};
+            if(window.mode==="live")Object.assign(data,{heating:true,actual_heating:true,simulation:{
+              action:"continue",reason:"coverage",base:"PREDICTIVE_OFF",elapsed:60,review_seconds:118,seconds:118,
+              evaluated_at:at,peak_at:at+3600,departure_at:start+21600,peak:23.5,lower:22.5,target:23,upper:23.7,
+              departure:22.4,minimum:22.4,cooling_minutes:240,projected_peak:23.58,trace:[[at+3600,23.5],[start+21600,22.4]]}});
             return {status:"ready",events:[{kind:"heater",at:start,data:{on:true}},
               {kind:"morning_v19",at:at-300,data:{...data,heating:true,action:"abstain",reason:"insufficient",candidates:[]}},
               // Exercise both live and legacy reviews. Related: runtime.py, frontend/panel.js.
@@ -83,6 +87,14 @@ const path=require("node:path");
     await page.evaluate(async()=>{window.mode="legacy";await panel.loadV19()});
     assert.equal(await root.locator('[data-series="forecast"]').count(),0);
     assert.equal(await root.locator("tbody tr").count(),5);
+    await page.evaluate(async()=>{window.mode="live";await panel.loadV19()});
+    const card=root.locator(".morning-result");
+    assert.match(await card.innerText(),/가동 연장/);
+    assert.match(await card.innerText(),/1분 58초/);
+    assert.match(await card.innerText(),/22.40 °C/);
+    assert.equal(await root.locator("table").count(),0);
+    assert.equal(await root.locator('[data-series="forecast"]').count(),1);
+    assert.ok(await root.evaluate(n=>n.scrollWidth<=n.clientWidth+2));
     await page.evaluate(async()=>{window.mode="empty";await panel.loadV19()});
     assert.equal(await root.locator("table").count(),0);
     assert.equal(await page.evaluate(()=>commands),0);

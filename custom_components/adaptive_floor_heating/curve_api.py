@@ -95,20 +95,48 @@ def _rises_from_buckets(buckets) -> list[float]:
     return rises
 
 
-# Compare only contiguous, completed ON intervals. Related: curve_tracker.py, frontend/panel.js.
+# Display measured endpoints after restart gaps without summing across missing deltas.
+# Related: curve_tracker.py restore_state/on_history, frontend/panel.js drawCommonHeating.
+def _heating_rises(cycle):
+    buckets = cycle.heating_buckets
+    if not buckets:
+        return []
+    limit = min(max(buckets) + 1, 288)
+    if cycle.off_at is not None:
+        limit = min(limit, int((cycle.off_at - cycle.started_at) / 300))
+    prefix = _rises_from_buckets(buckets)[:limit]
+    history = getattr(getattr(cycle, "on_history", None), "samples", ())
+    if len(prefix) == limit or not history:
+        return prefix
+    rises = prefix + [None] * (limit - len(prefix))
+    position = 0
+    held = None
+    for index in range(len(prefix), limit):
+        end = cycle.started_at + (index + 1) * 300
+        while position < len(history) and history[position].timestamp < end:
+            held = history[position]
+            position += 1
+        if (index in buckets and held is not None and held.timestamp >= end - 300
+                and isfinite(held.temperature)):
+            rises[index] = round(held.temperature - cycle.baseline, 3)
+    return rises
+
+
+# Keep gaps visible in display-only snapshots; control still requires contiguous buckets.
+# Related: predictive_off_control.py _common_curve_evidence, frontend/panel.js.
 def _active_heating_curve(runtime):
     cycle = getattr(getattr(runtime, "curve_tracker", None), "cycle", None)
     if (cycle is None or getattr(getattr(runtime, "actuator", None), "observed", None) is not True
             or cycle.invalid_reason or cycle.off_at is not None):
         return None
-    return {"baseline": cycle.baseline, "rises": _rises_from_buckets(cycle.heating_buckets)}
+    return {"baseline": cycle.baseline, "rises": _heating_rises(cycle)}
 
 
 def _last_heating_curve(runtime):
     cycle = getattr(getattr(runtime, "curve_tracker", None), "cycle", None)
     if cycle is None or cycle.off_at is None or cycle.invalid_reason:
         return None
-    rises = _rises_from_buckets(cycle.heating_buckets)
+    rises = _heating_rises(cycle)
     if not rises:
         return None
     return {"baseline": cycle.baseline, "rises": rises}
