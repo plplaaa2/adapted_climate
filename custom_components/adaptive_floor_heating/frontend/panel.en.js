@@ -272,6 +272,8 @@ export default {
   "예측 ON 설정": "Predictive ON setting",
   "예측 ON 판단": "Predictive ON decision",
   "이번 난방의 OFF 모델": "Current predictive OFF model",
+  // Identify the retained confirmed stop separately from the live model; related: panel.js.
+  "직전 난방 OFF 모델": "Previous heating OFF model",
   "정지 판단": "Stop decision",
   "마지막 정지 예측 모델": "Previous predictive OFF model",
   "마지막 정지 예측": "Previous stop prediction",
