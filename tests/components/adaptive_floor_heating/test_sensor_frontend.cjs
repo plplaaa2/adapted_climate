@@ -285,7 +285,9 @@ const assert=require("node:assert/strict"),path=require("node:path");
   });
   assert.match(await panel.locator('[data-prediction="live-peak"]').textContent(),/23.9 °C · 마지막 정지 예측/);
   assert.match(await sum.textContent(),/최종 예상 Peak23\.9 °C/);
-  assert.equal(await field("active-off-model").textContent(),"해당 없음");
+  // A confirmed stop retains its saved model despite stale active attributes; related: panel.js.
+  assert.equal(await field("active-off-model").textContent(),"가동합산 모델");
+  assert.equal(await panel.locator('[data-prediction-label="off-model"]').textContent(),"직전 난방 OFF 모델");
   assert.equal(await field("last-off-model").textContent(),"가동합산 모델");
   assert.equal(await field("last-off-decision").textContent(),"초기 예약 대비1.5분 늦게 정지 요청");
   assert.equal(await field("comparison-count").textContent(),"4회");

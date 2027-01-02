@@ -401,6 +401,55 @@ const path = require("node:path");
         assert.equal(result.exported[key].runtime_forecast.predicted_peak,24.8);
       }
     }
+    // Keep confirmed-stop model labels independent of live forecasts, missing data and language.
+    // Related: panel.js renderPrediction, panel.en.js and runtime.py frozen OFF metadata.
+    await page.addScriptTag({content:require("node:fs").readFileSync(path.resolve(__dirname,
+      "../../../custom_components/adaptive_floor_heating/frontend/panel.en.js"),"utf8")
+      .replace("export default", "window.offModelEnglishCopy =")});
+    for (const language of ["ko", "en"]) {
+      const results=await page.evaluate(async language=>{
+        const p=window.panel,s=p.selectedState(),attrs=s.attributes,oldLanguage=p._hass.language;
+        p.panelEnglishCopy=window.offModelEnglishCopy;
+        p._hass.language=language;
+        await p.syncPanelLanguage();
+        const at=p.historyEnd/1000-600;
+        const saved={off_model:"runtime",predictions:{curve:24.8},primary_forecast:{
+          model:"hybrid",source:"peak_forecast",predicted_peak:23.5,generated_at:at}};
+        const cases=[
+          {heater_confirmed_on:true,active_off_model:"runtime",runtime_off_plan:{planned_minutes:60},last_off_prediction:saved},
+          {heater_confirmed_on:false,active_off_model:"additive",runtime_off_plan:{planned_minutes:99},last_off_prediction:saved},
+          {heater_confirmed_on:false,last_off_prediction:{off_model:"additive"}},
+          {heater_confirmed_on:false,last_off_prediction:{peak_forecast:{kind:"hybrid_v1"}}},
+          {heater_confirmed_on:false,last_off_prediction:{}},
+          {heater_confirmed_on:false,last_off_prediction:saved,unavailable:true},
+          {heater_confirmed_on:null,last_off_prediction:saved},
+          {heater_confirmed_on:true,last_off_prediction:saved},
+        ];
+        const output=[];
+        for(const item of cases){
+          s.attributes={...attrs,off_prediction:null,active_off_model:null,runtime_off_plan:null,...item};
+          p.renderPrediction(s,!!item.unavailable,"°C");
+          await new Promise(resolve=>setTimeout(resolve,0));
+          output.push({label:p.shadowRoot.querySelector('[data-prediction-label="off-model"]').textContent,
+            model:p.shadowRoot.querySelector('[data-prediction="active-off-model"]').textContent});
+        }
+        s.attributes=attrs;p._hass.language=oldLanguage;await p.syncPanelLanguage();
+        p.renderPrediction(s,false,"°C");
+        return output;
+      },language);
+      const copy=language==="en";
+      const current=copy?"Current predictive OFF model":"이번 난방의 OFF 모델";
+      const previous=copy?"Previous heating OFF model":"직전 난방 OFF 모델";
+      const missing=copy?"Not applicable":"해당 없음";
+      assert.equal(results[0].label,current);
+      assert.match(results[0].model,/60\.0/);
+      assert.equal(results[1].label,previous);
+      assert.equal(results[1].model,copy?"Hybrid runtime model":"가동합산 모델");
+      assert.equal(results[2].model,copy?"Additive residual heat model":"합산 잔열 모델");
+      assert.equal(results[3].model,results[1].model);
+      for(const i of [4,5,6,7])assert.equal(results[i].model,missing);
+      for(const i of [5,6,7])assert.equal(results[i].label,current);
+    }
     await page.evaluate(()=>{window.hass.connection.connected=false;window.panel.hass={...window.hass};});
     assert.equal(await graph.locator(".history-chart svg").count(),0);
     await page.evaluate(()=>window.panel.remove());

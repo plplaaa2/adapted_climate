@@ -762,7 +762,7 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
               <h2>예측 OFF · 난방 종료</h2><p class="decision-result"></p>
               <ol></ol><p class="decision-command"></p>
               <details><summary>종료 판단 근거</summary>
-                <dl><dt>이번 난방의 OFF 모델</dt><dd data-prediction="active-off-model"></dd><dt>정지 판단</dt><dd data-prediction="off-decision"></dd></dl>
+                <dl><dt data-prediction-label="off-model">이번 난방의 OFF 모델</dt><dd data-prediction="active-off-model"></dd><dt>정지 판단</dt><dd data-prediction="off-decision"></dd></dl>
                 <div class="prediction-highlight"><span data-prediction-label="live-runtime"></span><strong data-prediction="live-runtime"></strong></div>
                 <div class="prediction-highlight"><span>예상 최고 온도</span><strong data-prediction="live-peak"></strong></div>
                 <div class="prediction-highlight runtime-peak" hidden><span>가동시간 예측 (보조)</span><strong data-prediction="runtime-peak"></strong></div>
@@ -1459,8 +1459,14 @@ class AdaptiveFloorHeatingPanel extends HTMLElement {
     put("start-evidence", afhStartPredictionText(unavailable ? null : attrs.start_prediction, unit, attrs.start_learning, /^en/i.test(this._hass?.language || this._hass?.locale?.language || "")));
     // Show the retained runtime plan alongside the active decision model; related: climate.py, runtime.py.
     const initialMinutes = attrs.runtime_off_plan?.original_planned_minutes ?? attrs.runtime_off_plan?.planned_minutes;
-    const activeLabel = AFH_OFF_MODEL_LABELS[activeModel] || "해당 없음";
-    put("active-off-model", activeModel && numeric(initialMinutes)
+    // Retain the last confirmed stop's model without changing live control or forecast selection.
+    // Related: panel.en.js, runtime.py last_off_prediction, test_history_frontend.cjs.
+    const stopped = !unavailable && attrs.heater_confirmed_on === false;
+    const displayedModel = stopped ? afhForecastModel(off) : activeModel;
+    root.querySelector('[data-prediction-label="off-model"]').textContent =
+      stopped ? "직전 난방 OFF 모델" : "이번 난방의 OFF 모델";
+    const activeLabel = AFH_OFF_MODEL_LABELS[displayedModel] || "해당 없음";
+    put("active-off-model", !stopped && activeModel && numeric(initialMinutes)
       ? `${activeLabel} · 초기 가동 계획 ${initialMinutes.toFixed(1)}분` : activeLabel);
     const english = /^en(?:-|$)/i.test(this._hass?.language || this._hass?.locale?.language || "");
     put("observation", !unavailable && phaseLabels[observation] || "확인 불가");
