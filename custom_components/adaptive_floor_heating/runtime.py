@@ -456,11 +456,13 @@ class HeatingRuntime(PredictiveOffControl):
         self._next_learning_sample = now + BUCKET_SECONDS
         self._read_current_temperature(now, learn=False)
 
-        # Re-evaluate a held start when the schedule or weather changes. Related: config_flow.py.
+        # Re-evaluate solar weather even without a workday schedule.
+        # Related: config_flow.py, predictive_off_control.py, test_runtime.py.
         schedule_entities = {"sun.sun"}
+        if self.sunrise_weather_entity:
+            schedule_entities.add(self.sunrise_weather_entity)
         if self.workday_sensor:
-            schedule_entities.update(x for x in (self.workday_sensor, self.tomorrow_workday_sensor,
-                                                   self.sunrise_weather_entity) if x)
+            schedule_entities.update(x for x in (self.workday_sensor, self.tomorrow_workday_sensor) if x)
 
         @callback
         def event_filter(data):
@@ -1373,9 +1375,10 @@ class HeatingRuntime(PredictiveOffControl):
             kind = "holiday"
             sunrise = self._solar_sunrise
             weather = self.hass.states.get(self.sunrise_weather_entity) if self.sunrise_weather_entity else None
+            # Clear nights may prepare for the learned morning rise. Related: departure_cooling.py.
             if (not sunrise or datetime.fromtimestamp(sunrise, zone).date() != day
                     or self._sensor_misses.get(self.outdoor_sensor, 0)
-                    or getattr(weather, "state", None) != "sunny"
+                    or getattr(weather, "state", None) not in ("sunny", "clear-night")
                     or self._solar_finished == sunrise
                     or getattr(self._solar_observation, "rise_started_at", None) is not None):
                 return {"kind": kind, "status": "solar_unavailable"}
@@ -2055,10 +2058,19 @@ class HeatingRuntime(PredictiveOffControl):
         model = getattr(self.curve_store, "model", None)
         return len(model.runtime_samples) if model is not None else 0
 
+    # Accept standard clear-night conditions for control, without relabeling solar learning.
+    # Related: predictive_off_control.py, solar_observation.py, test_runtime.py.
+    def _sunrise_weather_allows(self) -> bool:
+        if not self.sunrise_weather_entity:
+            return True
+        weather = self.hass.states.get(self.sunrise_weather_entity)
+        return getattr(weather, "state", None) in ("sunny", "clear-night")
+
     # Offset only the daylight cap, never solar learning or departure forecasts. Related: controller.py.
     # Find a future saving window without changing actual daylight state; related: predictive_off_control.py.
     def _saving_window_overlaps(self, start: float, end: float) -> bool:
-        if not self.sunrise_enabled or not isfinite(start) or not isfinite(end) or end < start:
+        if (not self.sunrise_enabled or not self._sunrise_weather_allows()
+                or not isfinite(start) or not isfinite(end) or end < start):
             return False
         from homeassistant.helpers.sun import get_astral_event_date
 
@@ -2080,7 +2092,8 @@ class HeatingRuntime(PredictiveOffControl):
 
     def _saving_daylight(self, now: float) -> bool:
         sun = self.hass.states.get("sun.sun")
-        if not self.sunrise_enabled or getattr(sun, "state", None) != "above_horizon":
+        if (not self.sunrise_enabled or not self._sunrise_weather_allows()
+                or getattr(sun, "state", None) != "above_horizon"):
             return False
         settings = self.controller.settings
         if not (settings.sunrise_delay_minutes or settings.sunset_advance_minutes):
@@ -2106,7 +2119,10 @@ class HeatingRuntime(PredictiveOffControl):
 
     def _sunrise_response_minutes(self) -> float | None:
         """Use the nearest-rank P75 of the last ten usable regular response delays."""
-        delays = [row[2] for row in self.curve_store.model.runtime_samples
+        # Missing response evidence retains the existing OFF-time overlap check.
+        # Related: predictive_off_control.py, test_runtime.py.
+        model = getattr(self.curve_store, "model", None)
+        delays = [row[2] for row in getattr(model, "runtime_samples", ())
                   if row[2] is not None and isfinite(row[2]) and row[2] > 0]
         return sorted(delays[-10:])[7] if len(delays) >= 10 else None
 
@@ -2457,7 +2473,10 @@ class HeatingRuntime(PredictiveOffControl):
             self.curve_tracker.advance(time.time())
         self._queue_curve_results()
         # Restore the anticipated policy only for its still-active reservation; related: storage.py.
-        self._sunrise_anticipated = bool(self.actuator.observed is True and self.runtime_off_plan
+        # Recheck live weather after restart and during a retained reservation.
+        # Related: storage.py, predictive_off_control.py, test_runtime.py.
+        self._sunrise_anticipated = bool(self._sunrise_weather_allows()
+                                         and self.actuator.observed is True and self.runtime_off_plan
                                          and self.runtime_off_plan.get("sunrise_anticipated"))
         wall_now = time.time()
         solar_deadline = self._observe_solar_gain(now, wall_now)
@@ -2571,11 +2590,17 @@ class HeatingRuntime(PredictiveOffControl):
                 actual_reprice = bool(plan and self.sunrise_saving_active
                                       and (plan.get("runtime_shutdown_limits") or {}).get("mode") == "regular")
                 if (plan and (not self.sunrise_control_active or actual_reprice) and self.sunrise_enabled
+                        and self._sunrise_weather_allows()
                         and self.actuator.observed is True and self.actuator.pending is None
                         and not self._restored_runtime_off_plan
                         and self._sunrise_ready(wall_now)):
                     try:
-                        overlaps = actual_reprice or self._saving_window_overlaps(wall_now, plan["planned_off_at"])
+                        # Include the learned ON-to-rise delay even when OFF precedes daylight.
+                        # Related: curve_learning.py runtime_lag_from_buckets, predictive_off_control.py.
+                        response = self._sunrise_response_minutes()
+                        rise_at = wall_now + self.actuator.changed_at - now + (response or 0) * 60
+                        overlaps = actual_reprice or self._saving_window_overlaps(
+                            wall_now, max(plan["planned_off_at"], rise_at))
                     except (ImportError, ValueError, KeyError, TypeError, OverflowError, OSError, AttributeError):
                         overlaps = False
                     if overlaps:
