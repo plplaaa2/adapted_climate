@@ -1112,6 +1112,130 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             r.sunrise_enabled = False
             self.assertFalse(r._saving_window_overlaps(start, start + 3600))
 
+    # Apply provider-independent weather gates to actual and anticipated saving windows.
+    # Related: runtime.py, solar_observation.py; raw solar learning remains sunny-only.
+    async def test_clear_night_saving_window_weather_boundaries(self):
+        r = self.runtime
+        r.sunrise_enabled = True
+        r.sunrise_weather_entity = "weather.generic"
+        rise = datetime(2026, 1, 1, 7, tzinfo=UTC)
+        solar = SimpleNamespace(get_astral_event_date=lambda _, event, day:
+                                rise + timedelta(hours=10 if event == "sunset" else 0))
+        self.states["sun.sun"] = SimpleNamespace(state="above_horizon")
+        with patch.dict(sys.modules, {"homeassistant.helpers.sun": solar}):
+            for weather, expected in (("clear-night", True), ("sunny", True), ("cloudy", False),
+                                      ("partlycloudy", False), ("rainy", False), ("snowy", False),
+                                      ("unknown", False), ("unavailable", False), (None, False)):
+                with self.subTest(weather=weather):
+                    self.states[r.sunrise_weather_entity] = SimpleNamespace(state=weather)
+                    self.assertEqual(r._saving_daylight(rise.timestamp()+3600), expected)
+                    self.assertFalse(r._saving_window_overlaps(rise.timestamp(), rise.timestamp()+3599))
+                    self.assertEqual(r._saving_window_overlaps(rise.timestamp(), rise.timestamp()+3600), expected)
+                    self.assertFalse(r._saving_window_overlaps(rise.timestamp()+32400, rise.timestamp()+36000))
+
+    # Include ON-to-rise lag, revoke a retained saving reservation when the sky changes.
+    # Related: runtime.py, predictive_off_control.py, storage.py.
+    async def test_clear_night_response_overlap_and_cloudy_reprice(self):
+        import time
+        await self.start_heating()
+        r = self.runtime
+        r.controller.mode, r.sunrise_enabled = "auto", True
+        r.sunrise_weather_entity = "weather.generic"
+        self.states[r.sunrise_weather_entity] = SimpleNamespace(state="clear-night")
+        calls, horizons = [], []
+        def calculate(model, decision, now):
+            saving = r.sunrise_control_active
+            calls.append(saving)
+            if r.runtime_off_plan is None:
+                minutes = 20 if saving else 30
+                r._runtime_off_started_at = r.actuator.changed_at
+                r._runtime_off_planned_at = now + minutes*60
+                r.runtime_off_plan = dict(model="runtime", planned_minutes=minutes,
+                    planned_off_at=time.time()+minutes*60, off_learning_source="global",
+                    runtime_shutdown_limits={"mode": "sunrise_saving" if saving else "regular"})
+            return decision
+        def overlap(start, end):
+            horizons.append((end-start)/60)
+            return end-start >= 59*60
+        with patch.object(r, "_sunrise_ready", return_value=True), \
+             patch.object(r, "_saving_daylight", return_value=False), \
+             patch.object(r, "_sunrise_response_minutes", return_value=60), \
+             patch.object(r, "_saving_window_overlaps", side_effect=overlap), \
+             patch.object(r, "_safe_model_prediction", side_effect=calculate):
+            r.evaluate()
+            self.assertEqual(calls, [False, True])
+            self.assertGreater(horizons[0], 59)
+            self.assertTrue(r.runtime_off_plan["sunrise_anticipated"])
+            self.assertEqual(r._predictive_off_target(), r.controller.target)
+            calls.clear()
+            # Include the restart restoration path: changed weather invalidates its saving policy.
+            r._restored_runtime_off_plan = True
+            self.states[r.sunrise_weather_entity].state = "cloudy"
+            r.evaluate()
+            self.assertFalse(r.sunrise_control_active)
+            self.assertEqual(calls, [False])
+            self.assertEqual(r.runtime_off_plan["runtime_shutdown_limits"]["mode"], "regular")
+            self.assertNotIn("sunrise_anticipated", r.runtime_off_plan)
+            self.assertEqual(r._predictive_off_target(), r.controller.stop_target("auto"))
+
+    # Weather-only installations must reevaluate on generic weather state changes.
+    # Related: runtime.py async_start event subscriptions and predictive_off_control.py.
+    async def test_solar_weather_events_without_workday_schedule(self):
+        r = self.runtime
+        r.sunrise_weather_entity = "weather.generic"
+        self.write(r.sunrise_weather_entity, "clear-night")
+        await r.async_start()
+        self.assertFalse(r.workday_sensor)
+        with patch.object(r, "evaluate") as evaluate:
+            self.write(r.sunrise_weather_entity, "cloudy")
+            evaluate.assert_called_once_with()
+
+    # Drive a real learned reservation across sunrise using lag rather than the OFF timestamp.
+    # Related: runtime.py, predictive_off_control.py, curve_learning.py, actuator.py.
+    async def test_clear_night_learned_rise_stops_with_minimum_on_protection(self):
+        import time
+        from custom_components.adaptive_floor_heating.curve_learning import CurveCycle, CurveStandards
+        await self.start_heating()
+        r = self.runtime
+        now, wall = self.hass.loop.time(), time.time()
+        r.controller.mode, r.controller.target, r.sunrise_enabled = "auto", 20, True
+        r.controller.settings = replace(r.controller.settings, minimum_on_time=3600, hot_tolerance=.5)
+        r.actuator.changed_at = now - 3000
+        r.sunrise_weather_entity = "weather.generic"
+        self.write(r.sunrise_weather_entity, "clear-night", sample=False)
+        self.write("sensor.room", "19.2", sample=False)
+        r._next_sensor_check = 0
+        model = CurveStandards()
+        model.load_runtime_samples([(20, .5, 80), (40, 1.0, 80), (60, 1.5, 80)] * 5)
+        r.curve_store = SimpleNamespace(model=model)
+        r.curve_tracker.cycle = CurveCycle("clear-night", wall-3000, "THRESHOLD_START", "BALANCED",
+                                          "WARM_HEATING", 19, 19.2, wall, wall+300)
+        # The configured one-hour sunrise delay starts saving 20 minutes from now.
+        rise = datetime.fromtimestamp(wall-2400, UTC)
+        solar = SimpleNamespace(get_astral_event_date=lambda _, event, day:
+                                rise + timedelta(hours=10 if event == "sunset" else 0))
+        try:
+            with patch.dict(sys.modules, {"homeassistant.helpers.sun": solar}), \
+                 patch.object(r, "_sunrise_ready", return_value=True), \
+                 patch.object(r, "_saving_daylight", return_value=False), \
+                 patch.object(r, "_hybrid_peak", return_value=(None, 0)):
+                r.evaluate()
+                self.assertTrue(r.runtime_off_plan.get("sunrise_anticipated"))
+                self.assertTrue(r.actuator.observed)
+                self.assertTrue(r.decision.heating)
+                # Check a separate reservation at the normal minimum, without retaining the 60-minute floor.
+                r._clear_runtime_off_schedule(reason="TEST_NEXT_RESERVATION")
+                r.controller.settings = replace(r.controller.settings, minimum_on_time=0)
+                r.evaluate()
+                self.assertLess(r.runtime_off_plan["planned_minutes"], 60)
+                self.assertEqual(r.runtime_off_plan["runtime_shutdown_limits"]["mode"], "sunrise_saving")
+                self.assertEqual(r.decision.state, "PREDICTIVE_OFF")
+                await self.settle()
+                self.assertFalse(r.actuator.observed)
+                self.assertTrue(r.last_off_prediction["sunrise_anticipated"])
+        finally:
+            r.curve_store = None
+
     # Reprice before the actual daylight boundary and preserve the plan across decoding.
     # Related: runtime.py, predictive_off_control.py, storage.py.
     async def test_anticipated_sunrise_reprices_and_restores_reservation(self):
@@ -5096,6 +5220,8 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
                  solar_samples=[dict(at=d+7200, outdoor_temperature=2, sunny=1)]) for d in days])
         with patch.object(r, "_optional_temperature", return_value=1):
             self.assertEqual(r._morning_plan(sunrise+6000)["deadline"], sunrise+7200)
+            weather.state = "clear-night"
+            self.assertEqual(r._morning_plan(sunrise-600).get("deadline"), sunrise+7200)
             weather.state = "cloudy"
             self.assertEqual(r._morning_plan(sunrise+6000)["status"], "solar_unavailable")
         r.curve_store = None
